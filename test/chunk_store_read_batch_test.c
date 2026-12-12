@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_remote.h"
+#include "prolly_btree_int.h"
 #include "lib/c_test_common.h"
 
 static const sqlite3_io_methods *pMethods;
@@ -436,6 +437,292 @@ static void testStagingHTAndMemSlab(void){
   check("slab_no_leak", sqlite3_memory_used()==memBefore);
 }
 
+static int execSql(sqlite3 *db, const char *zSql){
+  char *zErr = 0;
+  int rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
+  if( zErr ){
+    fprintf(stderr, "SQL error (%d): %s\n  %s\n", rc, zErr, zSql);
+    sqlite3_free(zErr);
+  }
+  return rc;
+}
+
+static i64 queryI64(sqlite3 *db, const char *zSql){
+  sqlite3_stmt *pStmt = 0;
+  i64 v = -1;
+  if( sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0)==SQLITE_OK ){
+    if( sqlite3_step(pStmt)==SQLITE_ROW ){
+      v = sqlite3_column_int64(pStmt, 0);
+    }
+    sqlite3_finalize(pStmt);
+  }
+  return v;
+}
+
+/* Verify ChunkIndex defers Dir (16 lookups) and Bloom (16 misses) even when
+** nIndex >= 1024, and resets cleanly on index replacement. */
+static void testDeferredIndexDirAndBloom(void){
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_chunk_index_lazy_dir_bloom.db";
+  ChunkStore cs;
+  ProllyHash *aHash = 0;
+  ProllyHash hExtra;
+  u8 buf[64];
+  ChunkIndexEntry e;
+  int nChunks = 1100;
+  int i, found, rc;
+
+  dlTestRemoveDb(zPath);
+  aHash = (ProllyHash*)sqlite3_malloc((int)((size_t)nChunks * sizeof(ProllyHash)));
+  check("lazy_idx_alloc_hashes", aHash!=0);
+  if( !aHash ) return;
+
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), zPath,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  check("lazy_idx_open_create", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_free(aHash); return; }
+
+  for(i=0; i<nChunks; i++){
+    memset(buf, (u8)(i & 0xff), sizeof(buf));
+    memcpy(buf, &i, sizeof(i));
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aHash[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("lazy_idx_put_all", rc==SQLITE_OK);
+  check("lazy_idx_commit", chunkStoreCommit(&cs)==SQLITE_OK);
+  chunkStoreClose(&cs);
+
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), zPath, SQLITE_OPEN_READWRITE);
+  check("lazy_idx_reopen", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ){ sqlite3_free(aHash); return; }
+  check("lazy_idx_loaded_clean",
+        cs.index.nIndex>=1024 && cs.index.aDir==0 && cs.index.aBloom==0
+        && cs.index.nDirLookups==0 && cs.index.nBloomMisses==0);
+
+  /* First 15 hits must use binary search without allocating Dir or Bloom. */
+  for(i=0; i<15; i++){
+    found = 0;
+    rc = csIndexLookup(&cs, &aHash[i * 50], &e, &found);
+    if( rc!=SQLITE_OK || !found ) break;
+  }
+  check("lazy_idx_15_hits_deferred",
+        i==15 && cs.index.aDir==0 && cs.index.nDirLookups==15
+        && cs.index.aBloom==0 && cs.index.nBloomMisses==0);
+
+  /* 16th lookup triggers Dir build; hits still do not build Bloom. */
+  found = 0;
+  rc = csIndexLookup(&cs, &aHash[15 * 50], &e, &found);
+  check("lazy_idx_16th_builds_dir",
+        rc==SQLITE_OK && found && cs.index.aDir!=0
+        && cs.index.pDirFor==cs.index.aIndex
+        && cs.index.nDirFor==cs.index.nIndex
+        && cs.index.aBloom==0 && cs.index.nBloomMisses==0);
+
+  /* Lookups via Dir still find hits accurately. */
+  for(i=0; i<16; i++){
+    found = 0;
+    rc = csIndexLookup(&cs, &aHash[nChunks - 1 - i], &e, &found);
+    if( rc!=SQLITE_OK || !found ) break;
+  }
+  check("lazy_idx_dir_hits_ok", i==16 && cs.index.aBloom==0);
+
+  /* First 15 misses must NOT build Bloom yet. */
+  for(i=0; i<15; i++){
+    ProllyHash hMiss;
+    int tag = 0x70000000 + i;
+    prollyHashCompute(&tag, sizeof(tag), &hMiss);
+    found = 1;
+    rc = csIndexLookup(&cs, &hMiss, &e, &found);
+    if( rc!=SQLITE_OK || found ) break;
+  }
+  check("lazy_idx_15_misses_deferred",
+        i==15 && cs.index.aBloom==0 && cs.index.nBloomMisses==15);
+
+  /* 16th miss reaches threshold; next lookup builds Bloom. */
+  {
+    ProllyHash hMiss16, hMiss17;
+    int t16 = 0x70000100, t17 = 0x70000101;
+    prollyHashCompute(&t16, sizeof(t16), &hMiss16);
+    prollyHashCompute(&t17, sizeof(t17), &hMiss17);
+    found = 1;
+    rc = csIndexLookup(&cs, &hMiss16, &e, &found);
+    check("lazy_idx_16th_miss_threshold",
+          rc==SQLITE_OK && !found && cs.index.nBloomMisses==16);
+    found = 1;
+    rc = csIndexLookup(&cs, &hMiss17, &e, &found);
+    check("lazy_idx_17th_builds_bloom",
+          rc==SQLITE_OK && !found && cs.index.aBloom!=0
+          && cs.index.pBloomFor==cs.index.aIndex
+          && cs.index.nBloomFor==cs.index.nIndex);
+  }
+
+  /* Hits still work with both Bloom and Dir active. */
+  found = 0;
+  rc = csIndexLookup(&cs, &aHash[0], &e, &found);
+  check("lazy_idx_bloom_and_dir_hit", rc==SQLITE_OK && found);
+
+  /* Merging > 32 new chunks forces csMergeIndex + chunkIndexReplaceEntries,
+  ** invalidating Dir and resetting warmup counter. */
+  for(i=0; i<40; i++){
+    memset(buf, (u8)(0x80 + i), sizeof(buf));
+    memcpy(buf, &i, sizeof(i));
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &hExtra);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("lazy_idx_put_extra", rc==SQLITE_OK);
+  check("lazy_idx_commit_extra", chunkStoreCommit(&cs)==SQLITE_OK);
+  check("lazy_idx_dir_reset_on_replace",
+        cs.index.pDirFor==0 && cs.index.nDirLookups==0);
+  found = 0;
+  rc = csIndexLookup(&cs, &hExtra, &e, &found);
+  check("lazy_idx_extra_found_after_merge", rc==SQLITE_OK && found);
+
+  chunkStoreClose(&cs);
+  sqlite3_free(aHash);
+  dlTestRemoveDb(zPath);
+}
+
+/* Verify bHasPendingSeq O(1) fast path + dirty clear and BtreeSharedSeqCache
+** hit/invalidation across commits, rollbacks, savepoints, renames, branches. */
+static void testPendingSeqAndSharedSeqCache(void){
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_pending_seq_cache.db";
+  sqlite3 *db = 0;
+  Btree *pBt;
+  int rc;
+
+  dlTestRemoveDb(zPath);
+  rc = sqlite3_open_v2(zPath, &db,
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, 0);
+  check("seq_open", rc==SQLITE_OK && db!=0);
+  if( rc!=SQLITE_OK || !db ) return;
+  pBt = db->aDb[0].pBt;
+
+  /* Clean btree fast path: ClearPendingSequence & FlushPendingSequences. */
+  check("seq_clean_initial", pBt->bHasPendingSeq==0);
+  doltliteBtreeClearPendingSequence(pBt, 0);
+  check("seq_clean_flush", doltliteBtreeFlushPendingSequences(pBt)==SQLITE_OK);
+
+  check("seq_create_tables",
+        execSql(db,
+          "CREATE TABLE t1(a INT, b TEXT);"
+          "CREATE TABLE t2(a INT, b TEXT);"
+          "CREATE TABLE t3(a INT, b TEXT);"
+          "INSERT INTO t1 VALUES(1,'a'),(2,'b');"
+          "INSERT INTO t2 VALUES(10,'x');")==SQLITE_OK);
+  check("seq_after_commit_cleared", pBt->bHasPendingSeq==0);
+
+  /* Repeated inserts into t1 populate & hit BtreeSharedSeqCache. */
+  check("seq_cache_populate_and_hit",
+        execSql(db,
+          "BEGIN;"
+          "INSERT INTO t1 VALUES(3,'c');"
+          "INSERT INTO t1 VALUES(4,'d');"
+          "INSERT INTO t1 VALUES(5,'e');"
+          "COMMIT;")==SQLITE_OK);
+  check("seq_t1_max_rowid", queryI64(db, "SELECT max(rowid) FROM t1")==5);
+
+  /* Bulk REPLACE INTO ... SELECT hits cache repeatedly on a single cursor. */
+  check("seq_bulk_replace_begin",
+        execSql(db, "BEGIN; REPLACE INTO t3 SELECT a, b FROM t1;")==SQLITE_OK);
+  check("seq_t3_cache_populated", pBt->sharedSeqCache.iTable!=0);
+  check("seq_bulk_replace_commit", execSql(db, "COMMIT;")==SQLITE_OK);
+  check("seq_t3_cache_invalidated_on_commit", pBt->sharedSeqCache.iTable==0);
+  check("seq_t3_max_rowid", queryI64(db, "SELECT max(rowid) FROM t3")==5);
+
+  /* Delete all rows from t1: shared high-water must prevent rowid reuse. */
+  check("seq_delete_t1", execSql(db, "DELETE FROM t1;")==SQLITE_OK);
+  check("seq_after_delete_no_reuse",
+        execSql(db, "INSERT INTO t1 VALUES(6,'f');")==SQLITE_OK);
+  check("seq_t1_rowid_gt_5", queryI64(db, "SELECT rowid FROM t1")==6);
+
+  /* Named ClearPendingSequence clears one table while keeping another pending. */
+  check("seq_begin_two",
+        execSql(db,
+          "BEGIN;"
+          "INSERT INTO t1 VALUES(7,'g');"
+          "INSERT INTO t2 VALUES(20,'y');")==SQLITE_OK);
+  check("seq_pending_flag_set", pBt->bHasPendingSeq==1);
+  doltliteBtreeClearPendingSequence(pBt, "t1");
+  check("seq_partial_clear_keeps_flag", pBt->bHasPendingSeq==1);
+  doltliteBtreeClearPendingSequence(pBt, "t2");
+  check("seq_full_clear_resets_flag", pBt->bHasPendingSeq==0);
+  check("seq_rollback_two", execSql(db, "ROLLBACK;")==SQLITE_OK);
+
+  /* Savepoint rollback invalidates sequence cache and restores high-water. */
+  check("seq_savepoint_rb",
+        execSql(db,
+          "BEGIN;"
+          "SAVEPOINT sp1;"
+          "INSERT INTO t1 VALUES(8,'h'),(9,'i');"
+          "ROLLBACK TO sp1;"
+          "RELEASE sp1;"
+          "COMMIT;")==SQLITE_OK);
+  check("seq_after_sp_rb_insert",
+        execSql(db, "INSERT INTO t1 VALUES(10,'j');")==SQLITE_OK);
+  check("seq_t1_rowid_after_sp_rb", queryI64(db, "SELECT max(rowid) FROM t1")==7);
+
+  /* ALTER TABLE RENAME invalidates cache via schema cookie & flush. */
+  check("seq_rename",
+        execSql(db, "ALTER TABLE t1 RENAME TO t1_ren;")==SQLITE_OK);
+  check("seq_after_rename_insert",
+        execSql(db, "INSERT INTO t1_ren VALUES(11,'k');")==SQLITE_OK);
+  check("seq_t1_ren_rowid", queryI64(db, "SELECT max(rowid) FROM t1_ren")==8);
+
+  /* Branch switch invalidates cache and preserves shared sequence across branches. */
+  check("seq_dolt_commit",
+        execSql(db, "SELECT dolt_commit('-Am', 'base');")==SQLITE_OK);
+  check("seq_dolt_checkout_b",
+        execSql(db, "SELECT dolt_checkout('-b', 'feat');")==SQLITE_OK);
+  check("seq_feat_insert",
+        execSql(db, "INSERT INTO t1_ren VALUES(12,'l');")==SQLITE_OK);
+  check("seq_feat_rowid", queryI64(db, "SELECT max(rowid) FROM t1_ren")==9);
+  check("seq_checkout_main",
+        execSql(db, "SELECT dolt_checkout('main');")==SQLITE_OK);
+  check("seq_main_insert_after_feat",
+        execSql(db, "INSERT INTO t1_ren VALUES(13,'m');")==SQLITE_OK);
+  check("seq_main_rowid_advances", queryI64(db, "SELECT max(rowid) FROM t1_ren")==10);
+
+  /* Temp table & sqlite_stat1 exercise the -2 / non-tracked sequence cache path. */
+  check("seq_temp_and_analyze",
+        execSql(db,
+          "CREATE TEMP TABLE tmp_seq(x INT);"
+          "INSERT INTO tmp_seq VALUES(1),(2);"
+          "ANALYZE;"
+          "INSERT INTO sqlite_stat1 VALUES('t1_ren', NULL, '10');")==SQLITE_OK);
+
+  /* Trigger interleaving two tables on one cursor hits cachedTabValid on cache miss. */
+  check("seq_trigger_interleave",
+        execSql(db,
+          "CREATE TABLE t_uk(id INT UNIQUE, v TEXT);"
+          "INSERT INTO t_uk VALUES(1,'a');"
+          "CREATE TRIGGER tr_uk_ins AFTER INSERT ON t_uk BEGIN "
+          "  INSERT INTO t2 VALUES(NEW.id + 100, NEW.v); "
+          "END;"
+          "BEGIN;"
+          "REPLACE INTO t_uk VALUES(1,'b'),(2,'c');"
+          "COMMIT;"
+          "DROP TRIGGER tr_uk_ins;")==SQLITE_OK);
+
+  /* Attached sibling branch exercises the multi-db shared sequence scan. */
+  {
+    char *zAttach = sqlite3_mprintf("ATTACH '%s/feat' AS aux;", zPath);
+    check("seq_attach_uri", zAttach!=0 && execSql(db, zAttach)==SQLITE_OK);
+    sqlite3_free(zAttach);
+    check("seq_attach_cross_branch_insert",
+          execSql(db,
+            "BEGIN;"
+            "INSERT INTO aux.t1_ren VALUES(14,'n');"
+            "INSERT INTO main.t1_ren VALUES(15,'o');"
+            "COMMIT;")==SQLITE_OK);
+    check("seq_attach_rowid_monotonic",
+          queryI64(db, "SELECT max(rowid) FROM main.t1_ren")
+          > queryI64(db, "SELECT max(rowid) FROM aux.t1_ren"));
+    check("seq_detach_aux", execSql(db, "DETACH aux;")==SQLITE_OK);
+  }
+
+  sqlite3_close(db);
+  dlTestRemoveDb(zPath);
+}
+
 int main(void){
   sqlite3_mem_methods methods;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &allocator)!=SQLITE_OK ) return 1;
@@ -448,6 +735,8 @@ int main(void){
   testMemory();
   testDeferredOpenGet();
   testStagingHTAndMemSlab();
+  testDeferredIndexDirAndBloom();
+  testPendingSeqAndSharedSeqCache();
   sqlite3_shutdown();
   return dlTestSummary();
 }

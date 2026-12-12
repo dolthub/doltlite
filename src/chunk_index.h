@@ -79,9 +79,11 @@ struct ChunkIndex {
   const ChunkIndexEntry *pBloomFor;
   int nBloomFor;
   u64 bloomTag;
+  u32 nBloomMisses;
   u32 *aDir;
   const ChunkIndexEntry *pDirFor;
   int nDirFor;
+  u32 nDirLookups;
 };
 
 void chunkIndexGetEntries(const ChunkIndex *idx, int *pn, const ChunkIndexEntry **par);

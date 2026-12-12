@@ -16,11 +16,11 @@
 #define CS_INDEX_CACHE_WAYS 4
 #define CS_INDEX_BLOOM_MIN 64
 #define CS_INDEX_BLOOM_MAX_WORDS (1U << 22)
+#define CS_INDEX_BLOOM_WARMUP 16
 #define CS_INDEX_DIR_BITS 10
 #define CS_INDEX_DIR_SIZE (1U << CS_INDEX_DIR_BITS)
 #define CS_INDEX_DIR_MIN 64
-#define CS_INDEX_DIR_EAGER_MIN 1024
-#define CS_INDEX_DIR_WARMUP 4
+#define CS_INDEX_DIR_WARMUP 16
 
 static SQLITE_INLINE int csHashCmpTail(const ProllyHash *a, const ProllyHash *b){
   u64 wa = PROLLY_GET_BE64(a->data + 8);
@@ -50,11 +50,13 @@ static void csIndexDirFree(ChunkIndex *idx){
   idx->aDir = 0;
   idx->pDirFor = 0;
   idx->nDirFor = 0;
+  idx->nDirLookups = 0;
 }
 
 static void csIndexDirInvalidate(ChunkIndex *idx){
   idx->pDirFor = 0;
   idx->nDirFor = 0;
+  idx->nDirLookups = 0;
 }
 
 static void csIndexDirRebuild(ChunkIndex *idx){
@@ -138,12 +140,14 @@ static void csIndexBloomFree(ChunkIndex *idx){
   idx->pBloomFor = 0;
   idx->nBloomFor = 0;
   idx->bloomTag = 0;
+  idx->nBloomMisses = 0;
 }
 
 static void csIndexBloomInvalidate(ChunkIndex *idx){
   idx->pBloomFor = 0;
   idx->nBloomFor = 0;
   idx->bloomTag = 0;
+  idx->nBloomMisses = 0;
 }
 
 static void csIndexBloomRebuild(ChunkIndex *idx){
@@ -186,6 +190,7 @@ static SQLITE_INLINE int csIndexBloomMayContain(
   u64 w0, w1, mask;
   if( idx->nIndex < CS_INDEX_BLOOM_MIN ) return 1;
   if( idx->pBloomFor!=idx->aIndex || idx->nBloomFor!=idx->nIndex ){
+    if( idx->nBloomMisses < CS_INDEX_BLOOM_WARMUP ) return 1;
     csIndexBloomRebuild(idx);
   }
   if( !idx->aBloom ) return 1;
@@ -448,11 +453,8 @@ static SQLITE_INLINE int csIndexSearchDir(
 ){
   if( idx->nIndex >= CS_INDEX_DIR_MIN ){
     if( idx->pDirFor!=idx->aIndex || idx->nDirFor!=idx->nIndex ){
-      if( idx->nIndex < CS_INDEX_DIR_EAGER_MIN && idx->pDirFor==0 ){
-        idx->nDirFor--;
-        if( idx->nDirFor > -CS_INDEX_DIR_WARMUP ){
-          return csSearchIndex(idx->aIndex, idx->nIndex, pHash);
-        }
+      if( ++idx->nDirLookups < CS_INDEX_DIR_WARMUP ){
+        return csSearchIndex(idx->aIndex, idx->nIndex, pHash);
       }
       csIndexDirRebuild(idx);
     }
@@ -934,6 +936,9 @@ int csIndexLookup(
       *pEntry = cs->index.aIndex[idx];
       *pFound = 1;
       return SQLITE_OK;
+    }
+    if( cs->index.nBloomMisses < CS_INDEX_BLOOM_WARMUP ){
+      cs->index.nBloomMisses++;
     }
   }
   if( !pLazy->active ) return SQLITE_OK;

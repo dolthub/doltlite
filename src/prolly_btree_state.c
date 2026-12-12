@@ -1248,10 +1248,7 @@ int doltliteLoadWorkingSet(sqlite3 *db, const char *zBranch){
   return rc;
 }
 
-static const char *sharedSeqTableName(
-  Btree *pBtree,
-  const struct TableEntry *pTE
-){
+static const char *sharedSeqTableName(Btree *pBtree, const struct TableEntry *pTE){
   sqlite3 *db;
   int i;
   if( !pBtree || !pTE || pTE->iTable<=1 ) return 0;
@@ -1267,11 +1264,9 @@ static const char *sharedSeqTableName(
       for(k=sqliteHashFirst(&pSchema->tblHash); k; k=sqliteHashNext(k)){
         Table *pTab = (Table*)sqliteHashData(k);
         if( pTab && pTab->tnum>0 && pTab->tnum==(Pgno)pTE->iTable ){
-          if( (pTab->tabFlags & TF_Autoincrement)!=0
-           || !HasRowid(pTab) || IsVirtual(pTab) || IsView(pTab)
-           || sqlite3StrNICmp(pTab->zName, "sqlite_", 7)==0 ){
-            return 0;
-          }
+          if( (pTab->tabFlags & TF_Autoincrement)!=0 || !HasRowid(pTab)
+           || IsVirtual(pTab) || IsView(pTab)
+           || sqlite3StrNICmp(pTab->zName, "sqlite_", 7)==0 ) return 0;
           return pTab->zName;
         }
       }
@@ -1290,47 +1285,41 @@ i64 doltliteBtreeSharedSeqMax(BtCursor *pCur){
   Schema *pBtreeSchema;
   ChunkStore *cs;
   const char *zName;
-  i64 maxSeq = 0;
+  i64 maxSeq = 0, storeSeq = 0;
   sqlite3 *db;
+  int bSingleDb;
   if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->pgnoRoot<=1 ) return 0;
   pBtree = pCur->pBtree;
   pTE = cursorTableEntry(pCur);
   if( !pTE ) return 0;
   if( pTE->bHasMaxInsertedRowid ) maxSeq = pTE->iMaxInsertedRowid;
-  pBtreeSchema = (Schema*)pBtree->pSchema;
-  if( pCur->cachedTabValid && pBtreeSchema
-   && pCur->pCachedSchema==pBtreeSchema
-   && pCur->cachedSchemaCookie==pBtreeSchema->schema_cookie
-   && pCur->cachedSchemaGen==pBtreeSchema->iGeneration
-   && pCur->pCachedTab ){
-    zName = pCur->pCachedTab->zName;
-  }else{
-    zName = sharedSeqTableName(pBtree, pTE);
-  }
-  if( zName && sqlite3StrNICmp(zName, "sqlite_", 7)==0 ){
-    return maxSeq;
-  }
   cs = pCur->pBt ? pCur->pBt->pStore : 0;
-  if( cs && zName ){
-    i64 storeSeq = chunkStoreGetSequenceValue(cs, zName);
+  db = pBtree->db;
+  bSingleDb = (!db || db->nDb<=2);
+  if( (!cs || cs->refs.nSequences==0) && bSingleDb ) return maxSeq;
+  pBtreeSchema = (Schema*)pBtree->pSchema;
+  if( cs && bSingleDb
+   && btreeSharedSeqCacheHit(pBtree, pCur, cs, pBtreeSchema, &storeSeq) ){
+    return storeSeq > maxSeq ? storeSeq : maxSeq;
+  }
+  zName = btreeSharedSeqCachedTabName(pCur, pBtreeSchema);
+  if( !zName ) zName = sharedSeqTableName(pBtree, pTE);
+  if( !zName || sqlite3StrNICmp(zName, "sqlite_", 7)==0 ) return maxSeq;
+  if( cs ){
+    storeSeq = btreeSharedSeqStoreLookup(pBtree, pCur, cs, pBtreeSchema, zName, bSingleDb);
     if( storeSeq > maxSeq ) maxSeq = storeSeq;
   }
-  db = pBtree->db;
-  if( db && db->nDb>2 && cs && zName ){
+  if( !bSingleDb && cs ){
     int i, j;
     for(i=0; i<db->nDb; i++){
       Btree *q = db->aDb[i].pBt;
-      if( !q || q==pBtree || !btreeIsProlly(q) || !q->pBt
-       || q->pBt->pStore!=cs ){
-        continue;
-      }
+      if( !q || q==pBtree || !btreeIsProlly(q) || !q->pBt || q->pBt->pStore!=cs ) continue;
       for(j=0; j<q->cat.n; j++){
         const struct TableEntry *pOther = &q->cat.a[j];
         const char *zOther;
         if( !pOther->bHasMaxInsertedRowid ) continue;
         zOther = sharedSeqTableName(q, pOther);
-        if( zOther && sqlite3StrICmp(zOther, zName)==0
-         && pOther->iMaxInsertedRowid > maxSeq ){
+        if( zOther && sqlite3StrICmp(zOther, zName)==0 && pOther->iMaxInsertedRowid > maxSeq ){
           maxSeq = pOther->iMaxInsertedRowid;
         }
       }
@@ -1342,16 +1331,14 @@ i64 doltliteBtreeSharedSeqMax(BtCursor *pCur){
 void doltliteBtreeNoteSharedSeq(BtCursor *pCur, i64 iRowid){
   sqlite3 *db;
   struct TableEntry *pTE;
-  if( !pCur || pCur->pCurOps!=&prollyCursorOps
-   || pCur->pgnoRoot<=1 || iRowid<=0 ){
-    return;
-  }
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->pgnoRoot<=1 || iRowid<=0 ) return;
   db = pCur->pBtree ? pCur->pBtree->db : 0;
   if( db && (db->mDbFlags & DBFLAG_Vacuum)!=0 ) return;
   pTE = cursorTableEntry(pCur);
   if( pTE && (!pTE->bHasMaxInsertedRowid || iRowid > pTE->iMaxInsertedRowid) ){
     pTE->iMaxInsertedRowid = iRowid;
     pTE->bHasMaxInsertedRowid = 1;
+    pCur->pBtree->bHasPendingSeq = 1;
   }
 }
 
@@ -1359,6 +1346,8 @@ int doltliteBtreeFlushPendingSequences(Btree *pBtree){
   ChunkStore *cs;
   int i;
   if( !pBtree || !btreeIsProlly(pBtree) || !pBtree->pBt ) return SQLITE_OK;
+  btreeInvalidateSharedSeqCache(pBtree);
+  if( !pBtree->bHasPendingSeq && !pBtree->bTxnWrote ){ btreeAssertNoPendingSeq(pBtree); return SQLITE_OK; }
   cs = pBtree->pBt->pStore;
   if( !cs ) return SQLITE_OK;
   for(i=0; i<pBtree->cat.n; i++){
@@ -1373,12 +1362,15 @@ int doltliteBtreeFlushPendingSequences(Btree *pBtree){
     pTE->bHasMaxInsertedRowid = 0;
     pTE->iMaxInsertedRowid = 0;
   }
+  pBtree->bHasPendingSeq = 0;
   return SQLITE_OK;
 }
 
 void doltliteBtreeClearPendingSequence(Btree *pBtree, const char *zName){
-  int i;
+  int i, bAnyLeft = 0;
   if( !pBtree || !btreeIsProlly(pBtree) ) return;
+  btreeInvalidateSharedSeqCache(pBtree);
+  if( !pBtree->bHasPendingSeq && !pBtree->bTxnWrote ){ btreeAssertNoPendingSeq(pBtree); return; }
   for(i=0; i<pBtree->cat.n; i++){
     struct TableEntry *pTE = &pBtree->cat.a[i];
     if( !pTE->bHasMaxInsertedRowid ) continue;
@@ -1391,9 +1383,12 @@ void doltliteBtreeClearPendingSequence(Btree *pBtree, const char *zName){
        || (pTE->zName && sqlite3StrICmp(pTE->zName, zName)==0) ){
         pTE->bHasMaxInsertedRowid = 0;
         pTE->iMaxInsertedRowid = 0;
+      }else{
+        bAnyLeft = 1;
       }
     }
   }
+  if( !bAnyLeft ) pBtree->bHasPendingSeq = 0;
 }
 
 #endif /* DOLTLITE_PROLLY */

@@ -354,8 +354,23 @@ struct Btree {
   u8 bSchemaChangedTxn;
   u8 bMasterRootChangedTxn;
   u8 bTxnWrote;
+  u8 bHasPendingSeq;
   u8 bHasDeferredVerify;
   u8 bTxnCheckout;
+  struct BtreeSharedSeqCache {
+    Pgno iTable;
+    int iSeqIdx;
+    int nSequences;
+    const SequenceRef *aSequences;
+    const char *zSeqName;
+    const ChunkStore *pStore;
+    const Schema *pSchema;
+    int schemaCookie;
+    int schemaGen;
+    u32 iWorkingStateVersion;
+    u32 reloadGen;
+    u64 refreshGen;
+  } sharedSeqCache;
   /* Branches an in-transaction checkout left with uncommitted writes, and
   ** the catalog the session arrived on. Each entry is the name, a tab, the
   ** hex catalog the branch had before this transaction wrote to it, and a
@@ -717,11 +732,104 @@ static inline void resetCursorTransientState(BtCursor *pC){
   clearMergeCursorState(pC);
 }
 
+static SQLITE_INLINE void btreeInvalidateSharedSeqCache(Btree *p){
+  p->sharedSeqCache.iTable = 0;
+}
+
+static SQLITE_INLINE void btreeAssertNoPendingSeq(const Btree *p){
+#ifdef SQLITE_DEBUG
+  int i;
+  for(i=0; i<p->cat.n; i++){
+    assert( !p->cat.a[i].bHasMaxInsertedRowid );
+  }
+#else
+  (void)p;
+#endif
+}
+
+static SQLITE_INLINE int btreeSharedSeqCacheHit(
+  const Btree *pBtree,
+  const BtCursor *pCur,
+  const ChunkStore *cs,
+  const Schema *pSchema,
+  i64 *piStoreSeq
+){
+  const struct BtreeSharedSeqCache *pC = &pBtree->sharedSeqCache;
+  if( pC->iTable==pCur->pgnoRoot
+   && pSchema!=0
+   && pC->pSchema==pSchema
+   && pC->schemaCookie==pSchema->schema_cookie
+   && pC->schemaGen==pSchema->iGeneration
+   && pC->pStore==cs
+   && pC->iWorkingStateVersion==pCur->pBt->iWorkingStateVersion
+   && pC->reloadGen==cs->reloadGen
+   && pC->refreshGen==cs->refreshGen
+   && pC->aSequences==cs->refs.aSequences
+   && pC->nSequences==cs->refs.nSequences
+   && (pC->iSeqIdx<0
+       || (pC->iSeqIdx<cs->refs.nSequences
+           && cs->refs.aSequences[pC->iSeqIdx].zTableName==pC->zSeqName)) ){
+    *piStoreSeq = pC->iSeqIdx>=0 ? cs->refs.aSequences[pC->iSeqIdx].iSeq : 0;
+    return 1;
+  }
+  return 0;
+}
+
+static SQLITE_INLINE void btreeSharedSeqCacheStore(
+  Btree *pBtree,
+  const BtCursor *pCur,
+  const ChunkStore *cs,
+  const Schema *pSchema,
+  int iSeqIdx
+){
+  struct BtreeSharedSeqCache *pC = &pBtree->sharedSeqCache;
+  if( !pSchema || !cs ) return;
+  pC->iTable = pCur->pgnoRoot;
+  pC->iSeqIdx = iSeqIdx;
+  pC->nSequences = cs->refs.nSequences;
+  pC->aSequences = cs->refs.aSequences;
+  pC->zSeqName = iSeqIdx>=0 ? cs->refs.aSequences[iSeqIdx].zTableName : 0;
+  pC->pStore = cs;
+  pC->pSchema = pSchema;
+  pC->schemaCookie = pSchema->schema_cookie;
+  pC->schemaGen = pSchema->iGeneration;
+  pC->iWorkingStateVersion = pCur->pBt->iWorkingStateVersion;
+  pC->reloadGen = cs->reloadGen;
+  pC->refreshGen = cs->refreshGen;
+}
+
+static SQLITE_INLINE const char *btreeSharedSeqCachedTabName(
+  const BtCursor *pCur,
+  const Schema *pSchema
+){
+  if( pCur->cachedTabValid && pSchema && pCur->pCachedSchema==pSchema
+   && pCur->cachedSchemaCookie==pSchema->schema_cookie
+   && pCur->cachedSchemaGen==pSchema->iGeneration && pCur->pCachedTab ){
+    return pCur->pCachedTab->zName;
+  }
+  return 0;
+}
+
+static SQLITE_INLINE i64 btreeSharedSeqStoreLookup(
+  Btree *pBtree,
+  const BtCursor *pCur,
+  ChunkStore *cs,
+  const Schema *pSchema,
+  const char *zName,
+  int bCache
+){
+  int iSeq = csFindNamedRef(cs->refs.aSequences, cs->refs.nSequences,
+                            (int)sizeof(SequenceRef), zName);
+  if( bCache ) btreeSharedSeqCacheStore(pBtree, pCur, cs, pSchema, iSeq);
+  return iSeq>=0 ? cs->refs.aSequences[iSeq].iSeq : 0;
+}
+
 /* Cursors alias the pending map of a TableEntry; a statement left open
 ** across a catalog swap would otherwise reach the freed entry. */
 static inline void btreeDetachCatalogCursors(Btree *p){
   BtCursor *pC;
   sqlite3BtreeClearSqlRowidCache(p, 0);
+  btreeInvalidateSharedSeqCache(p);
   memset(p->aOpenCur, 0, sizeof(p->aOpenCur));
   for(pC = p->pBt ? p->pBt->pCursor : 0; pC; pC = pC->pNext){
     if( pC->pBtree!=p ) continue;
