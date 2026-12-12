@@ -1,0 +1,15 @@
+CREATE TABLE t1(id INT PRIMARY KEY, v TEXT);
+INSERT INTO t1 VALUES(1,'base'),(2,'keep');
+SELECT dolt_commit('-A','-m','base');
+SELECT dolt_checkout('-b','other');
+UPDATE t1 SET v='theirs' WHERE id=1;
+SELECT dolt_commit('-A','-m','other');
+SELECT dolt_checkout('main');
+UPDATE t1 SET v='ours' WHERE id=1;
+SELECT dolt_commit('-A','-m','ours');
+SELECT dolt_merge('other');
+SELECT * FROM dolt_conflicts;
+SELECT * FROM dolt_conflicts_t1;
+SELECT dolt_conflicts_resolve('--ours','t1');
+SELECT dolt_commit('-A','-m','resolved');
+SELECT * FROM t1;

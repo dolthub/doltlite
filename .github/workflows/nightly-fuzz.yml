@@ -1,13 +1,14 @@
 name: Nightly fuzz
 
-# Runs the on-disk-format libFuzzer harnesses for hours each night — far
-# longer than the 30-second per-PR smoke run — to actually explore the input
-# space. Silent when clean; on a crash it uploads the reproducers and
+# Runs the libFuzzer harnesses (on-disk format decoders, SQLite's OSS-Fuzz
+# SQL+VDBE harness, and the dbfuzz2 corrupt-database harness) for hours each
+# night — far longer than the 30-second per-PR smoke run — to actually explore
+# the input space. Silent when clean; on a crash it uploads the reproducers and
 # opens/updates a per-target `fuzz-crash-<target>` issue via the shared
 # report-failure-issue action (GitHub then emails repo watchers).
 #
 # One matrix job per target so each gets its own time budget (a single job
-# caps at GitHub's 6-hour limit, so the six can't be serialized). Starts at
+# caps at GitHub's 6-hour limit, so the targets can't be serialized). Starts at
 # 1 hour per target and can be raised later. The discovered corpus is cached
 # per target, so each night compounds on the inputs earlier runs found instead
 # of restarting from the committed seeds.
@@ -93,6 +94,8 @@ jobs:
           - conflicts
           - constraint_violations
           - database
+          - sql_ossfuzz
+          - dbfuzz2
 
     steps:
     - uses: actions/checkout@v4
@@ -143,8 +146,13 @@ jobs:
         WS="$GITHUB_WORKSPACE"
         outdir="$WS/fuzz-artifacts/${{ matrix.target }}"
         mkdir -p "$outdir"
+        dict_args=()
+        if [ -f "$WS/test/fuzz-corpus/${{ matrix.target }}.dict" ]; then
+          dict_args=("-dict=$WS/test/fuzz-corpus/${{ matrix.target }}.dict")
+        fi
         if "$WS/build-fuzz/fuzz_${{ matrix.target }}" \
              "$WS/test/fuzz-corpus/${{ matrix.target }}" \
+             ${dict_args[@]+"${dict_args[@]}"} \
              -max_total_time="$DURATION" \
              -timeout=25 \
              -rss_limit_mb=2048 \

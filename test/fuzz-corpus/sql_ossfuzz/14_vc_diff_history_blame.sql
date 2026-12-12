@@ -1,0 +1,14 @@
+CREATE TABLE t1(id INT PRIMARY KEY, val TEXT);
+INSERT INTO t1 VALUES(1,'v1'),(2,'v2');
+SELECT dolt_commit('-A','-m','c1');
+UPDATE t1 SET val='v1b' WHERE id=1;
+INSERT INTO t1 VALUES(3,'v3');
+SELECT dolt_commit('-A','-m','c2');
+DELETE FROM t1 WHERE id=2;
+SELECT * FROM dolt_diff_t1;
+SELECT * FROM dolt_diff('HEAD~1','WORKING');
+SELECT * FROM dolt_diff_stat('HEAD~1','WORKING');
+SELECT * FROM dolt_diff_summary('HEAD~1','WORKING');
+SELECT * FROM dolt_history_t1;
+SELECT * FROM dolt_blame_t1;
+SELECT * FROM dolt_workspace_t1;
