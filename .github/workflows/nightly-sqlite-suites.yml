@@ -15,6 +15,13 @@ name: Nightly SQLite Suites
 #   4. tcl-extended: Unbucketed multi-threading, VFS crash-injection, and
 #      bounded OOM fault-sweep TCL suites (thread001..004, thread1..3,
 #      writecrash, pagerfault2) via test/run_nightly_tcl_extended.sh.
+#   5. valgrind-memcheck: Valgrind Memcheck (zero suppressions, lookaside
+#      disabled) across fuzzcheck-doltlite, curated native C unit tests,
+#      doltlite_regression_test_c cases, and testfixture valgrind suites via
+#      test/run_valgrind_memcheck.sh.
+#   6. static-analysis: GCC -fanalyzer across all DoltLite-owned C sources in
+#      src/ enforced against the baseline ratchet in
+#      test/static_analysis_baseline.txt via test/run_static_analysis.sh.
 #
 # Silent when green; on failure uploads logs and opens/updates a sticky
 # per-target GitHub issue via report-failure-issue.
@@ -38,6 +45,8 @@ on:
           - debug-memdebug
           - alt-configs
           - tcl-extended
+          - valgrind-memcheck
+          - static-analysis
       permutation:
         description: Specific permutation to run (only when job is all or permutations)
         type: choice
@@ -547,11 +556,185 @@ jobs:
         echo "::error::nightly SQLite extended TCL suite failed"
         exit 1
 
+  valgrind-memcheck:
+    name: Valgrind Memcheck
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.job == 'all' ||
+      inputs.job == 'valgrind-memcheck'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/install-apt-deps.sh \
+          build-essential tcl-dev zlib1g-dev valgrind libc6-dbg
+
+    - name: Build and run Valgrind Memcheck suite
+      id: valgrind
+      run: |
+        set -uo pipefail
+        WS="$GITHUB_WORKSPACE"
+        outdir="$WS/suite-artifacts/valgrind-memcheck"
+        mkdir -p "$outdir"
+        log="$outdir/run.log"
+        if bash "$WS/test/run_valgrind_memcheck.sh" \
+             --build-dir "$WS/build-valgrind" \
+             --jobs "$(nproc)" \
+             --slice 0 8 \
+             --log-dir "$outdir/vg-logs" \
+             2>&1 | tee "$log"; then
+          echo "failed=" >> "$GITHUB_OUTPUT"
+        else
+          echo "failed=1" >> "$GITHUB_OUTPUT"
+        fi
+        grep -E '^(Valgrind Memcheck Summary|  Stage (1|2a|2b|3)|  Total failed targets|  Failing targets|=== Valgrind Memcheck Suite)' "$log" \
+          >> "$GITHUB_STEP_SUMMARY" || true
+
+    - name: Compose failure report
+      if: steps.valgrind.outputs.failed == '1'
+      run: |
+        set -euo pipefail
+        WS="$GITHUB_WORKSPACE"
+        BODY="$RUNNER_TEMP/valgrind-memcheck-body.md"
+        {
+          echo "Nightly **Valgrind Memcheck** suite failed."
+          echo ""
+          echo "Full logs (including per-target Valgrind \`vg-*.log\` files) are attached as the \`nightly-sqlite-valgrind-memcheck\` artifact on the run."
+          echo ""
+          echo "Reproduce locally:"
+          echo '```bash'
+          echo "bash test/run_valgrind_memcheck.sh --build-dir build-valgrind --jobs \"\$(nproc)\" --slice 0 8 --log-dir suite-artifacts/valgrind-memcheck/vg-logs"
+          echo '```'
+          echo ""
+          echo "Last 80 lines of the log:"
+          echo ""
+          echo '```'
+          tail -n 80 "$WS/suite-artifacts/valgrind-memcheck/run.log" 2>/dev/null || echo "(no log)"
+          echo '```'
+        } > "$BODY"
+        cat "$BODY"
+
+    - name: Upload Valgrind Memcheck logs
+      if: steps.valgrind.outputs.failed == '1'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-sqlite-valgrind-memcheck
+        path: suite-artifacts/valgrind-memcheck/
+        if-no-files-found: warn
+        retention-days: 14
+
+    - name: Report failure as GitHub issue
+      if: steps.valgrind.outputs.failed == '1'
+      uses: ./.github/actions/report-failure-issue
+      with:
+        label: nightly-sqlite-valgrind-memcheck
+        title: "Nightly SQLite Valgrind Memcheck failure"
+        body-file: ${{ runner.temp }}/valgrind-memcheck-body.md
+        token: ${{ secrets.GITHUB_TOKEN }}
+        label-description: Nightly Valgrind Memcheck suite failure
+
+    - name: Fail the job if Valgrind Memcheck failed
+      if: steps.valgrind.outputs.failed == '1'
+      run: |
+        echo "::error::nightly Valgrind Memcheck suite failed"
+        exit 1
+
+  static-analysis:
+    name: GCC -fanalyzer static analysis
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.job == 'all' ||
+      inputs.job == 'static-analysis'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/install-apt-deps.sh \
+          build-essential tcl-dev zlib1g-dev python3
+
+    - name: Run GCC -fanalyzer static analysis
+      id: sa
+      run: |
+        set -uo pipefail
+        WS="$GITHUB_WORKSPACE"
+        outdir="$WS/suite-artifacts/static-analysis"
+        mkdir -p "$outdir"
+        log="$outdir/run.log"
+        if bash "$WS/test/run_static_analysis.sh" \
+             --cc gcc \
+             --jobs "$(nproc)" \
+             --timeout 120 \
+             --log-out "$outdir/fanalyzer.log" \
+             2>&1 | tee "$log"; then
+          echo "failed=" >> "$GITHUB_OUTPUT"
+        else
+          echo "failed=1" >> "$GITHUB_OUTPUT"
+        fi
+        grep -E '^(=== Static Analysis Summary|  Clean files:|  Files with warnings:|  Total -Wanalyzer-\*:|  Compile failures:|OK: static analysis|ERROR:|  REGRESSION:)' "$log" \
+          >> "$GITHUB_STEP_SUMMARY" || true
+
+    - name: Compose failure report
+      if: steps.sa.outputs.failed == '1'
+      run: |
+        set -euo pipefail
+        WS="$GITHUB_WORKSPACE"
+        BODY="$RUNNER_TEMP/static-analysis-body.md"
+        {
+          echo "Nightly **GCC -fanalyzer static analysis** check failed."
+          echo ""
+          echo "Full log and raw analyzer diagnostics (\`fanalyzer.log\`) are attached as the \`nightly-sqlite-static-analysis\` artifact on the run."
+          echo ""
+          echo "Reproduce locally:"
+          echo '```bash'
+          echo "bash test/run_static_analysis.sh --cc gcc --jobs \"\$(nproc)\" --timeout 120 --log-out suite-artifacts/static-analysis/fanalyzer.log"
+          echo '```'
+          echo ""
+          echo "Last 80 lines of the log:"
+          echo ""
+          echo '```'
+          tail -n 80 "$WS/suite-artifacts/static-analysis/run.log" 2>/dev/null || echo "(no log)"
+          echo '```'
+        } > "$BODY"
+        cat "$BODY"
+
+    - name: Upload static analysis logs
+      if: steps.sa.outputs.failed == '1'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-sqlite-static-analysis
+        path: suite-artifacts/static-analysis/
+        if-no-files-found: warn
+        retention-days: 14
+
+    - name: Report failure as GitHub issue
+      if: steps.sa.outputs.failed == '1'
+      uses: ./.github/actions/report-failure-issue
+      with:
+        label: nightly-sqlite-static-analysis
+        title: "Nightly GCC -fanalyzer static analysis failure"
+        body-file: ${{ runner.temp }}/static-analysis-body.md
+        token: ${{ secrets.GITHUB_TOKEN }}
+        label-description: Nightly GCC -fanalyzer static analysis failure
+
+    - name: Fail the job if static analysis failed
+      if: steps.sa.outputs.failed == '1'
+      run: |
+        echo "::error::nightly GCC -fanalyzer static analysis failed"
+        exit 1
+
   # A red or cancelled night must never be silent. Specific failures above
   # cut their own issues; this catches setup/build failures before a reporter
   # arms, or cancelled jobs while the run survives.
   watchdog:
-    needs: [permutations-build, permutations, debug-memdebug, alt-configs, tcl-extended]
+    needs: [permutations-build, permutations, debug-memdebug, alt-configs, tcl-extended, valgrind-memcheck, static-analysis]
     if: failure() || cancelled()
     runs-on: ubuntu-24.04
     steps:
