@@ -1121,9 +1121,12 @@ static int csCommitWithBusyHandler(
       csDetachSavedRefsState(cs, &savedRefs);
       cs->pDetachedRefs = &savedRefs;
     }
+    cs->bLockWaitOnBusy = 0;
     do {
       rc = chunkStoreLockAndRefresh(cs);
+      cs->bLockWaitOnBusy = 1;
     }while( rc==SQLITE_BUSY && xBusy && xBusy(pBusyArg) );
+    cs->bLockWaitOnBusy = 0;
     cs->pDetachedRefs = 0;
     if( rc==SQLITE_OK ){
       if( cs->bTailVerifiedUnderLock && !cs->movedReadOnly && cs->file.pFile ){

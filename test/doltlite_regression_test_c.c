@@ -29080,6 +29080,178 @@ static void run_json_diff_and_merge(void){
   removeDbFiles(zPath);
 }
 
+typedef struct FastLockFairWorkerCtx {
+  const char *zPath;
+  int id;
+  int nIter;
+  int bWaitHold;
+  int rc;
+  int nDone;
+  volatile int *pReady;
+  volatile int *pGo;
+} FastLockFairWorkerCtx;
+
+static int fastLockFairBusyCb(void *pArg, int n){
+  int sleepMs = *(int*)pArg;
+  if( n >= 500 ) return 0;
+  sqlite3_sleep(sleepMs);
+  return 1;
+}
+
+static void *fastLockFairWorker(void *pArg){
+  FastLockFairWorkerCtx *p = (FastLockFairWorkerCtx*)pArg;
+  sqlite3 *db = 0;
+  int sleepMs = p->bWaitHold ? 2 : 5;
+  int i;
+  p->rc = open_db(p->zPath, &db);
+  if( p->rc!=SQLITE_OK || !db ) return 0;
+  sqlite3_busy_handler(db, fastLockFairBusyCb, &sleepMs);
+  /* Warm up so CS_GRAPH_LOCK is cached open before contention starts. */
+  {
+    char zSql[128];
+    snprintf(zSql, sizeof(zSql), "INSERT INTO t VALUES(%d, -1);", p->id);
+    p->rc = execSql(db, zSql);
+  }
+  __sync_fetch_and_add(p->pReady, 1);
+  while( !__sync_fetch_and_add(p->pGo, 0) ){
+    sqlite3_sleep(1);
+  }
+  if( p->rc==SQLITE_OK ){
+    for(i=0; i<p->nIter; i++){
+      char zSql[128];
+      snprintf(zSql, sizeof(zSql), "INSERT INTO t VALUES(%d, %d);", p->id, i);
+      p->rc = execSql(db, zSql);
+      if( p->rc!=SQLITE_OK ) break;
+      p->nDone++;
+    }
+  }
+  sqlite3_close(db);
+  return 0;
+}
+
+static void run_fast_lock_wait_fairness(void){
+  sqlite3 *db1 = 0, *db2 = 0;
+  char zPath[512];
+  int rc;
+
+  make_dbpath(zPath, sizeof(zPath), "fast_lock_wait_fairness");
+  removeDbFiles(zPath);
+
+  check("flw_open1", open_db(zPath, &db1)==SQLITE_OK);
+  check("flw_open2", open_db(zPath, &db2)==SQLITE_OK);
+  if( db1 && db2 ){
+    check("flw_init", execSql(db1,
+        "CREATE TABLE t(tid INTEGER, seq INTEGER);"
+        "INSERT INTO t VALUES(0, 0);")==SQLITE_OK);
+    /* Warm up db2 so both handles cache CS_GRAPH_LOCK. */
+    check("flw_warm2", execSql(db2, "INSERT INTO t VALUES(0, 1);")==SQLITE_OK);
+
+    /* 1. Same-thread contention must return SQLITE_BUSY without self-deadlock. */
+    check("flw_same_begin", execSql(db1, "BEGIN IMMEDIATE; INSERT INTO t VALUES(0, 2);")==SQLITE_OK);
+    sqlite3_busy_timeout(db2, 10);
+    rc = execSql(db2, "INSERT INTO t VALUES(0, 3);");
+    check("flw_same_thread_busy", rc==SQLITE_BUSY);
+    check("flw_same_commit", execSql(db1, "COMMIT;")==SQLITE_OK);
+    sqlite3_close(db2);
+    db2 = 0;
+
+    /* 2. Multiple queued waiters hitting the 2ms timeout slice while holder
+    **    holds an explicit write transaction for 15ms, then all succeeding. */
+    {
+      pthread_t aTid[3];
+      FastLockFairWorkerCtx aCtx[3];
+      volatile int nReady = 0;
+      volatile int bGo = 0;
+      int i;
+      for(i=0; i<3; i++){
+        memset(&aCtx[i], 0, sizeof(aCtx[i]));
+        aCtx[i].zPath = zPath;
+        aCtx[i].id = 10 + i;
+        aCtx[i].nIter = 1;
+        aCtx[i].bWaitHold = 1;
+        aCtx[i].pReady = &nReady;
+        aCtx[i].pGo = &bGo;
+        check("flw_hold_spawn", pthread_create(&aTid[i], 0, fastLockFairWorker, &aCtx[i])==0);
+      }
+      while( __sync_fetch_and_add(&nReady, 0) < 3 ){
+        sqlite3_sleep(1);
+      }
+      check("flw_hold_begin", execSql(db1, "BEGIN IMMEDIATE; INSERT INTO t VALUES(0, 4);")==SQLITE_OK);
+      __sync_lock_test_and_set(&bGo, 1);
+      sqlite3_sleep(15);
+      check("flw_hold_commit", execSql(db1, "COMMIT;")==SQLITE_OK);
+      for(i=0; i<3; i++){
+        pthread_join(aTid[i], 0);
+        check("flw_hold_worker_ok", aCtx[i].rc==SQLITE_OK && aCtx[i].nDone==1);
+      }
+    }
+
+    /* 3. Concurrent writers make balanced progress under 5ms busy_handler
+    **    (no starvation behind a tight writer loop). */
+    {
+      pthread_t aTid[3];
+      FastLockFairWorkerCtx aCtx[3];
+      volatile int nReady = 0;
+      volatile int bGo = 0;
+      int i;
+      for(i=0; i<3; i++){
+        memset(&aCtx[i], 0, sizeof(aCtx[i]));
+        aCtx[i].zPath = zPath;
+        aCtx[i].id = 20 + i;
+        aCtx[i].nIter = 25;
+        aCtx[i].bWaitHold = 0;
+        aCtx[i].pReady = &nReady;
+        aCtx[i].pGo = &bGo;
+        check("flw_fair_spawn", pthread_create(&aTid[i], 0, fastLockFairWorker, &aCtx[i])==0);
+      }
+      while( __sync_fetch_and_add(&nReady, 0) < 3 ){
+        sqlite3_sleep(1);
+      }
+      __sync_lock_test_and_set(&bGo, 1);
+      for(i=0; i<3; i++){
+        pthread_join(aTid[i], 0);
+        check("flw_fair_worker_ok", aCtx[i].rc==SQLITE_OK && aCtx[i].nDone==25);
+      }
+      check("flw_fair_total_rows",
+            strcmp(queryScalarText(db1, "SELECT count(*) FROM t"), "88")==0);
+    }
+  }
+  if( db2 ) sqlite3_close(db2);
+  if( db1 ) sqlite3_close(db1);
+  removeDbFiles(zPath);
+
+#ifndef _WIN32
+  /* 4. Same-second moved-file stranger rejection (#1884 / pager4-1.4):
+  **    a seed-only DB renamed away while open must reject writes when an
+  **    independent DB is created at the vacated path within the same second. */
+  {
+    char zOrig[512], zMoved[512];
+    sqlite3 *m1 = 0, *m2 = 0;
+    make_dbpath(zOrig, sizeof(zOrig), "moved_same_sec_orig");
+    make_dbpath(zMoved, sizeof(zMoved), "moved_same_sec_away");
+    removeDbFiles(zOrig);
+    removeDbFiles(zMoved);
+    check("flw_moved_open1", open_db(zOrig, &m1)==SQLITE_OK);
+    if( m1 ){
+      check("flw_moved_seed1", execSql(m1,
+          "CREATE TABLE t1(a); INSERT INTO t1 VALUES(673);")==SQLITE_OK);
+      check("flw_moved_rename", rename(zOrig, zMoved)==0);
+      check("flw_moved_open2", open_db(zOrig, &m2)==SQLITE_OK);
+      if( m2 ){
+        check("flw_moved_seed2", execSql(m2,
+            "CREATE TABLE t2(x); INSERT INTO t2 VALUES(1);")==SQLITE_OK);
+      }
+      rc = execSql(m1, "UPDATE t1 SET a=948;");
+      check("flw_moved_write_readonly", (rc & 0xff)==SQLITE_READONLY);
+      if( m2 ) sqlite3_close(m2);
+      sqlite3_close(m1);
+    }
+    removeDbFiles(zOrig);
+    removeDbFiles(zMoved);
+  }
+#endif
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -29421,7 +29593,8 @@ static const RegressionCase aCases[] = {
   { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix },
   { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register },
   { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache },
-  { "json_diff_and_merge", "JSON Diff & Key-Level 3-Way JSON Merge Test", run_json_diff_and_merge }
+  { "json_diff_and_merge", "JSON Diff & Key-Level 3-Way JSON Merge Test", run_json_diff_and_merge },
+  { "fast_lock_wait_fairness", "Fast Exclusive Lock FIFO Waiter Fairness & Same-Second Moved DB Test", run_fast_lock_wait_fairness }
 };
 
 static int run_case_by_name(const char *zName){

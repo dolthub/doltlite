@@ -379,6 +379,7 @@ struct ChunkStore {
   ** its steps; the outermost step still reloads as it would alone. */
   u8 nOuterLockHold;
   u8 bLockHoldOnly;
+  u8 bLockWaitOnBusy;
   ChunkIndex index;
   ChunkIndexCache *pIndexCache;
   int nIndexCacheSlot;
