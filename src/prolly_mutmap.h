@@ -22,7 +22,8 @@ typedef struct ProllyMutMapOrderBlock ProllyMutMapOrderBlock;
 
 struct ProllyMutMapOrderBlock {
   u64 firstPrefix;
-  int iStart;
+  /* 1-based Fenwick tree (BIT) sum of nCount for (b+1 - lsb(b+1), b+1]. */
+  int iBit;
   int nCount;
   int *aPhys;
 };
@@ -85,6 +86,7 @@ struct ProllyMutMap {
   int nAlloc;
   int nOrderBlocks;
   int nOrderBlockAlloc;
+  int orderBitPow2;
   int iLastOrderIdx;
   int levelBase;
   ProllyMutMapEntry *aEntries;
@@ -159,6 +161,59 @@ struct ProllyMutMap {
   u8 aInlineArena[MUTMAP_INLINE_ARENA];
 };
 
+static SQLITE_INLINE int prollyMutMapOrderBlockStart(const ProllyMutMap *mm, int b){
+  int s = 0;
+  assert( b>=0 && b<=mm->nOrderBlocks );
+  for(; b > 0; b -= b & -b) s += mm->aOrder[b - 1].iBit;
+  return s;
+}
+
+static SQLITE_INLINE void prollyMutMapOrderBitAdd(ProllyMutMap *mm, int b, int delta){
+  int j, n = mm->nOrderBlocks;
+  for(j = b + 1; j <= n; j += j & -j) mm->aOrder[j - 1].iBit += delta;
+}
+
+static SQLITE_INLINE void prollyMutMapOrderBitAppendLast(ProllyMutMap *mm, int count){
+  int j = mm->nOrderBlocks, low = j - (j & -j), s = count, k = j - 1;
+  while( k > low ){ s += mm->aOrder[k - 1].iBit; k -= k & -k; }
+  mm->aOrder[j - 1].iBit = s;
+  if( (j & (j - 1)) == 0 ) mm->orderBitPow2 = j;
+}
+
+static SQLITE_INLINE void prollyMutMapOrderBitRebuild(ProllyMutMap *mm){
+  int i, n = mm->nOrderBlocks, pow2 = 0;
+  for(i = 0; i < n; i++) mm->aOrder[i].iBit = mm->aOrder[i].nCount;
+  for(i = 1; i <= n; i++){
+    int p = i + (i & -i);
+    if( p <= n ) mm->aOrder[p - 1].iBit += mm->aOrder[i - 1].iBit;
+  }
+  if( n > 0 ){
+    pow2 = 1;
+    while( (pow2 << 1) <= n ) pow2 <<= 1;
+  }
+  mm->orderBitPow2 = pow2;
+}
+
+static SQLITE_INLINE int prollyMutMapOrderFindBlockForRank(
+  const ProllyMutMap *mm, int idx, int *pBlkStart
+){
+  const ProllyMutMapOrderBlock *aBlk = mm->aOrder;
+  int pos = 0, sum = 0, bit = mm->orderBitPow2, n = mm->nOrderBlocks;
+  assert( bit>0 && (bit & (bit - 1))==0 && bit<=n && (bit<<1)>n );
+  while( bit > 0 ){
+    int next = pos + bit;
+    if( next <= n && sum + aBlk[next - 1].iBit <= idx ){
+      pos = next;
+      sum += aBlk[next - 1].iBit;
+    }
+    bit >>= 1;
+  }
+  if( pBlkStart ) *pBlkStart = sum;
+  return pos;
+}
+
+int prollyMutMapOrderPhysSlow(const ProllyMutMap *mm, int idx);
+
 static SQLITE_INLINE int prollyMutMapOrderPhys(const ProllyMutMap *mm, int idx){
   assert( idx>=0 && idx<mm->nEntries );
   if( mm->orderIdentity ) return idx;
@@ -167,20 +222,7 @@ static SQLITE_INLINE int prollyMutMapOrderPhys(const ProllyMutMap *mm, int idx){
     assert( idx<mm->aOrder[0].nCount );
     return mm->aOrder[0].aPhys[idx];
   }
-  {
-    const ProllyMutMapOrderBlock *aBlk = mm->aOrder;
-    int lo = 0, hi = mm->nOrderBlocks - 1;
-    while( lo < hi ){
-      int mid = lo + ((hi - lo + 1) >> 1);
-      if( aBlk[mid].iStart <= idx ){
-        lo = mid;
-      }else{
-        hi = mid - 1;
-      }
-    }
-    assert( idx>=aBlk[lo].iStart && idx<aBlk[lo].iStart+aBlk[lo].nCount );
-    return aBlk[lo].aPhys[idx - aBlk[lo].iStart];
-  }
+  return prollyMutMapOrderPhysSlow(mm, idx);
 }
 
 /* One row edit by tree key; a NULL pVal deletes. */
@@ -434,6 +476,7 @@ struct ProllyMutMapIter {
   int idx;
   int iBlk;
   int iOff;
+  int iBlkStart;
   u32 iterGen;
 };
 

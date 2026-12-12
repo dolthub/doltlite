@@ -896,14 +896,20 @@ static void verifyBlockInvariants(const char *tag, const ProllyMutMap *mm){
   int b, expectStart = 0;
   if( mm->orderDirty || mm->orderIdentity ) return;
   if( mm->nEntries==0 ){
-    check(tag, mm->nOrderBlocks==0);
+    check(tag, mm->nOrderBlocks==0 && mm->orderBitPow2==0);
     return;
   }
-  check(tag, mm->nOrderBlocks>=1 && mm->aOrder!=0);
+  check(tag, mm->nOrderBlocks>=1 && mm->aOrder!=0
+        && mm->orderBitPow2>0
+        && (mm->orderBitPow2 & (mm->orderBitPow2 - 1))==0
+        && mm->orderBitPow2<=mm->nOrderBlocks
+        && (mm->orderBitPow2 << 1)>mm->nOrderBlocks);
   for(b = 0; b < mm->nOrderBlocks; b++){
     const ProllyMutMapOrderBlock *pB = &mm->aOrder[b];
-    int k;
-    if( pB->iStart!=expectStart || pB->nCount<=0
+    int k, expectBit = 0, j1 = b + 1, low = j1 - (j1 & -j1);
+    for(k = low; k < j1; k++) expectBit += mm->aOrder[k].nCount;
+    if( prollyMutMapOrderBlockStart(mm, b)!=expectStart
+     || pB->iBit!=expectBit || pB->nCount<=0
      || pB->nCount>MUTMAP_ORDER_BLOCK_CAP || pB->aPhys==0
      || pB->firstPrefix!=mm->aEntries[pB->aPhys[0]].keyPrefix ){
       check(tag, 0);
@@ -1049,12 +1055,13 @@ static void testTwoLevelBlocksRandom50k(int isIntKey){
     int b;
     for(b=0; b<mm.nOrderBlocks; b++){
       const ProllyMutMapOrderBlock *pB = &mm.aOrder[b];
+      int blkStart = prollyMutMapOrderBlockStart(&mm, b);
       i64 kFirst = prollyMutMapEntryIntKey(&mm.aEntries[pB->aPhys[0]]);
       i64 kLast = prollyMutMapEntryIntKey(&mm.aEntries[pB->aPhys[pB->nCount-1]]);
       check("50k seek blk first", prollyMutMapIterSeek(&it, &mm, 0, 0, kFirst)==SQLITE_OK
-            && it.idx==pB->iStart && prollyMutMapEntryIntKey(prollyMutMapIterEntry(&it))==kFirst);
+            && it.idx==blkStart && prollyMutMapEntryIntKey(prollyMutMapIterEntry(&it))==kFirst);
       check("50k seek blk after last", prollyMutMapIterSeek(&it, &mm, 0, 0, kLast+1)==SQLITE_OK
-            && it.idx==pB->iStart + pB->nCount);
+            && it.idx==blkStart + pB->nCount);
     }
   }
 
@@ -1191,6 +1198,28 @@ static void testTwoLevelBlocksOom(void){
   check("blk-oom rollback retry ok", prollyMutMapRollbackToSavepoint(&mm, 1)==SQLITE_OK);
   verifyBlockInvariants("blk-oom rollback invariants", &mm);
   prollyMutMapFree(&mm);
+
+  /* 4. Sort scratch OOM on mutmapSortOrder & prollyMutMapSortSubset */
+  {
+    int aPhys[200];
+    prollyMutMapInitMode(&mm, 1, 0);
+    for(i = 0; i < 200; i++){
+      check("blk-oom sort seed", prollyMutMapInsert(&mm, 0, 0, 500 - i, v, 4)==SQLITE_OK);
+      aPhys[i] = i;
+    }
+    oomFailCountdown = 1;
+    rc = prollyMutMapEnsureOrder(&mm);
+    oomFailCountdown = 0;
+    check("blk-oom sortOrder scratch fail", rc==SQLITE_NOMEM && mm.orderDirty==1);
+    oomFailCountdown = 1;
+    rc = prollyMutMapSortSubset(&mm, aPhys, 200);
+    oomFailCountdown = 0;
+    check("blk-oom sortSubset scratch fail", rc==SQLITE_NOMEM);
+    check("blk-oom sortSubset retry ok", prollyMutMapSortSubset(&mm, aPhys, 200)==SQLITE_OK);
+    check("blk-oom sortOrder retry ok", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
+    verifyBlockInvariants("blk-oom sortOrder retry invariants", &mm);
+    prollyMutMapFree(&mm);
+  }
 
   check("blk-oom zero leaks", sqlite3_memory_used()==nBefore);
   check("blk-oom shutdown", sqlite3_shutdown()==SQLITE_OK);
@@ -1997,6 +2026,231 @@ static void testSqlDeleteOnlySeekAndUniquePrefixHash(void){
   sqlite3_close(db);
 }
 
+static void verifySortedStrict(const char *tag, ProllyMutMap *mm, int expectN){
+  ProllyMutMapIter it;
+  ProllyMutMapEntry *prev = 0;
+  int n = 0;
+  check(tag, prollyMutMapIterFirst(&it, mm)==SQLITE_OK);
+  while( prollyMutMapIterValid(&it) ){
+    ProllyMutMapEntry *cur = prollyMutMapIterEntry(&it);
+    if( prev && prollyKeyCmp(prev->pKey, prev->nKey, cur->pKey, cur->nKey)>=0 ){
+      check(tag, 0);
+      return;
+    }
+    prev = cur;
+    n++;
+    prollyMutMapIterNext(&it);
+  }
+  check(tag, n==expectN);
+  verifyBlockInvariants(tag, mm);
+}
+
+static void testMsdRadixAndOrderBit(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  ProllyMutMapIter it;
+  u8 kbuf[96], vbuf[4] = {1, 2, 3, 4};
+  int i, b, outIdx = -1;
+  u32 rng = 0x9e3779b9u;
+  sqlite3_int64 nMemBefore = sqlite3_memory_used();
+
+  /* 1. Single-byte, 2-byte, 3-byte, and 4+ byte diff patterns across all 8
+  ** byte positions (shifts 0, 8, 16, 24, 32, 40, 48, 56) with n >= 2048. */
+  for(b = 0; b < 8; b++){
+    prollyMutMapInitMode(&mm, 0, 0);
+    for(i = 0; i < 600; i++){
+      memset(kbuf, 0x40, 12);
+      kbuf[b] = (u8)((i * 73) & 0xff);
+      kbuf[8] = (u8)(i >> 8);
+      kbuf[9] = (u8)(i & 0xff);
+      check("msd single-byte ins", prollyMutMapInsert(&mm, kbuf, 12, 0, vbuf, 4)==SQLITE_OK);
+    }
+    verifySortedStrict("msd single-byte sorted", &mm, 600);
+    prollyMutMapFree(&mm);
+  }
+
+  /* 2. 2-byte diff (n=2200 -> fused 2-pass LSD) & 3-byte diff (n=2400 -> MSD+LSD)
+  ** & 5-byte diff (n=600 -> MSD + qsortInt small buckets). */
+  {
+    int mode;
+    for(mode = 0; mode < 3; mode++){
+      int nRows = mode==2 ? 600 : 2400;
+      prollyMutMapInitMode(&mm, 0, 0);
+      for(i = 0; i < nRows; i++){
+        rng = rng * 1664525u + 1013904223u;
+        memset(kbuf, 0x22, 16);
+        if( mode==0 ){
+          kbuf[2] = (u8)(rng >> 24); kbuf[5] = (u8)(rng >> 16);
+        }else if( mode==1 ){
+          kbuf[1] = (u8)(rng >> 24); kbuf[3] = (u8)(rng >> 16); kbuf[6] = (u8)(rng >> 8);
+        }else{
+          kbuf[0] = (u8)(rng >> 24); kbuf[1] = (u8)(rng >> 16);
+          kbuf[2] = (u8)(rng >> 8);  kbuf[3] = (u8)(rng);
+          kbuf[4] = (u8)((i * 37) & 0xff);
+        }
+        kbuf[12] = (u8)(i >> 8); kbuf[13] = (u8)(i & 0xff);
+        check("msd multi-byte ins", prollyMutMapInsert(&mm, kbuf, 16, 0, vbuf, 4)==SQLITE_OK);
+      }
+      verifySortedStrict("msd multi-byte sorted", &mm, nRows);
+      prollyMutMapFree(&mm);
+    }
+  }
+
+  /* 3. Skewed buckets (>2048 in one bucket, miss-hint histShift!=hiShift,
+  ** and deep recursion hitting MUTMAP_MSD_MAX_DEPTH fallback to fused LSD). */
+  prollyMutMapInitMode(&mm, 0, 0);
+  /* 1 outlier with byte 0 = 0x01 and byte 1 = 0x55 so parent remMask has byte 1 set,
+  ** while the 2500-entry bucket at byte 0 = 0x02 has constant byte 1 = 0xaa (miss-hint!). */
+  memset(kbuf, 0, 24);
+  kbuf[0] = 0x01; kbuf[1] = 0x55; kbuf[2] = 0x11; kbuf[3] = 0x22; kbuf[4] = 0x33;
+  check("msd skew outlier", prollyMutMapInsert(&mm, kbuf, 24, 0, vbuf, 4)==SQLITE_OK);
+  for(i = 0; i < 2500; i++){
+    rng = rng * 1664525u + 1013904223u;
+    memset(kbuf, 0xaa, 24);
+    kbuf[0] = 0x02;
+    kbuf[1] = 0xaa; /* constant inside bucket -> triggers histShift != hiShift */
+    kbuf[2] = (i < 2200) ? 0x10 : (u8)(0x11 + (i % 5));
+    kbuf[3] = (i < 1800) ? 0x20 : (u8)(0x21 + (i % 7));
+    kbuf[4] = (u8)(rng >> 24);
+    kbuf[5] = (u8)(rng >> 16);
+    kbuf[6] = (u8)(rng >> 8);
+    kbuf[7] = (u8)(rng);
+    kbuf[16] = (u8)(i >> 8); kbuf[17] = (u8)(i & 0xff);
+    check("msd skew bulk", prollyMutMapInsert(&mm, kbuf, 24, 0, vbuf, 4)==SQLITE_OK);
+  }
+  verifySortedStrict("msd skew sorted", &mm, 2501);
+  prollyMutMapFree(&mm);
+
+  /* 4. Deep skewed recursion (>12 bytes of skew -> hits MUTMAP_MSD_MAX_DEPTH cap)
+  ** AND identical 64+ byte prefixes + short zero-padded keys < offset. */
+  prollyMutMapInitMode(&mm, 0, 0);
+  for(i = 0; i < 700; i++){
+    int lvl = i % 15;
+    memset(kbuf, 0x30, 80);
+    if( i < 15 ){
+      kbuf[lvl] = 0x31;
+      kbuf[lvl + 1] = (u8)(i & 0xff);
+    }else if( i < 550 ){
+      /* All share first 70 bytes -> exceeds MUTMAP_RADIX_PREFIX_LIMIT (64)! */
+      kbuf[70] = (u8)((699 - i) >> 8);
+      kbuf[71] = (u8)((699 - i) & 0xff);
+    }else{
+      /* Equal 16-byte prefix with varying short/long lengths & trailing zeros! */
+      memset(kbuf, 0, 80);
+      kbuf[0] = 0x20; kbuf[1] = 0x21;
+      if( i < 620 ){
+        /* Lengths 2..71 all zero-padded -> tests ea->nKey < offset fallback in orderPairCmpOff */
+        int len = 2 + (i - 550);
+        check("msd short-zero ins", prollyMutMapInsert(&mm, kbuf, len, 0, vbuf, 4)==SQLITE_OK);
+        continue;
+      }else{
+        kbuf[24] = (u8)((700 - i) & 0xff);
+        kbuf[25] = (u8)((i * 19) & 0xff);
+      }
+    }
+    check("msd deep/prefix ins", prollyMutMapInsert(&mm, kbuf, 80, 0, vbuf, 4)==SQLITE_OK);
+  }
+  verifySortedStrict("msd deep/prefix sorted", &mm, 700);
+  prollyMutMapFree(&mm);
+
+  /* 5. prollyMutMapSortSubset with n >= 2400 (intkey and blobkey) */
+  {
+    int *aPhys = (int*)sqlite3_malloc64(2400 * sizeof(int));
+    check("subset alloc", aPhys!=0);
+    if( aPhys ){
+      prollyMutMapInitMode(&mm, 1, 0);
+      for(i = 0; i < 2400; i++){
+        rng = rng * 1664525u + 1013904223u;
+        check("subset int ins", prollyMutMapInsert(&mm, 0, 0, (i64)rng, vbuf, 4)==SQLITE_OK);
+        aPhys[i] = i;
+      }
+      check("subset int sort", prollyMutMapSortSubset(&mm, aPhys, 2400)==SQLITE_OK);
+      for(i = 1; i < 2400; i++){
+        check("subset int order",
+              prollyMutMapEntryIntKey(&mm.aEntries[aPhys[i-1]])
+              <= prollyMutMapEntryIntKey(&mm.aEntries[aPhys[i]]));
+      }
+      prollyMutMapFree(&mm);
+      sqlite3_free(aPhys);
+    }
+  }
+
+  /* 6. Order-block BIT boundary normalization, keepSorted FindRc, InsertAtOrderIdx
+  ** at block boundaries (blkPos==0, blkPos>0, hintIdx==nEntries), and OrderPhysSlow. */
+  prollyMutMapInitMode(&mm, 1, 1); /* keepSorted=1 */
+  /* Fill block 0 completely (256 entries: keys 10, 20, ..., 2560) and block 1 (keys 3000..5550) */
+  for(i = 1; i <= 256; i++){
+    check("bit fill blk0", prollyMutMapInsert(&mm, 0, 0, (i64)i * 10, vbuf, 4)==SQLITE_OK);
+  }
+  for(i = 1; i <= 100; i++){
+    check("bit fill blk1", prollyMutMapInsert(&mm, 0, 0, 3000 + (i64)i * 10, vbuf, 4)==SQLITE_OK);
+  }
+  check("bit 2 blocks built", mm.nOrderBlocks==2 && mm.aOrder[0].nCount==256 && mm.aOrder[1].nCount==100);
+  verifyBlockInvariants("bit pre-boundary invariants", &mm);
+  /* Insert key 2700 strictly between full block 0 (max 2560) and non-full block 1 (min 3010):
+  ** normalizeWriteBlock moves (blk=0, pos=256) -> (blk=1, pos=0) without splitting block 0! */
+  check("bit boundary normalize full blk0->blk1",
+        prollyMutMapInsert(&mm, 0, 0, 2700, vbuf, 4)==SQLITE_OK);
+  check("bit normalized avoided split", mm.nOrderBlocks==2 && mm.aOrder[0].nCount==256 && mm.aOrder[1].nCount==101);
+  verifyBlockInvariants("bit post-normalize invariants", &mm);
+  /* InsertAtOrderIdx at blkPos==0 of block 1 (hintIdx==256), mid-block, and right-edge */
+  check("bit insertAtOrderIdx blk1 pos0",
+        prollyMutMapInsertAtOrderIdx(&mm, 256, 0, 0, 2650, vbuf, 4, &e, &outIdx)==SQLITE_OK
+        && outIdx==256 && e!=0);
+  check("bit insertAtOrderIdx mid blk1",
+        prollyMutMapInsertAtOrderIdx(&mm, 260, 0, 0, 3025, vbuf, 4, &e, &outIdx)==SQLITE_OK
+        && outIdx==260 && e!=0);
+  check("bit insertAtOrderIdx right edge",
+        prollyMutMapInsertAtOrderIdx(&mm, mm.nEntries, 0, 0, 99999, vbuf, 4, &e, &outIdx)==SQLITE_OK
+        && outIdx==mm.nEntries-1 && e!=0);
+  verifyBlockInvariants("bit post-insertAtOrderIdx invariants", &mm);
+  /* keepSorted FindRc (hits mutMapFindSlow -> bsearch_key_loc direct phys) */
+  check("bit ks FindRc hit", prollyMutMapFindRc(&mm, 0, 0, 2650, &e)==SQLITE_OK && e!=0);
+  check("bit ks FindRc miss", prollyMutMapFindRc(&mm, 0, 0, 2651, &e)==SQLITE_OK && e==0);
+  /* IterSeek end-of-block miss (key 2600 > last of blk0, < first of blk1 -> lands at blk1 pos0) */
+  check("bit iterSeek end-of-blk0 miss",
+        prollyMutMapIterSeek(&it, &mm, 0, 0, 2600)==SQLITE_OK
+        && it.idx==256 && it.iBlk==1 && it.iOff==0
+        && prollyMutMapEntryIntKey(prollyMutMapIterEntry(&it))==2650);
+  /* Verify prollyMutMapOrderPhysSlow across EVERY single rank */
+  for(i = 0; i < mm.nEntries; i++){
+    int phys = prollyMutMapOrderPhys(&mm, i);
+    check("bit orderPhys in bounds", phys>=0 && phys<mm.nEntries);
+    if( i > 0 ){
+      int prevPhys = prollyMutMapOrderPhys(&mm, i - 1);
+      check("bit orderPhys monotonic",
+            prollyMutMapEntryIntKey(&mm.aEntries[prevPhys])
+            < prollyMutMapEntryIntKey(&mm.aEntries[phys]));
+    }
+  }
+  prollyMutMapFree(&mm);
+  /* 7. Cover mutMapAppendAbsentHint on keepSorted=1 (empty, append-end, found
+  ** replace/delete), InsertAtOrderIdx on empty/identity map, and Reserve! */
+  prollyMutMapInitMode(&mm, 1, 1);
+  check("bit ks absent empty",
+        prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 10, vbuf, 4, &e)==SQLITE_OK && e!=0);
+  check("bit ks absent append-end",
+        prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 20, vbuf, 4, &e)==SQLITE_OK && e!=0);
+  check("bit ks absent found replace",
+        prollyMutMapInsertAbsentGetEntry(&mm, 0, 0, 10, vbuf, 4, &e)==SQLITE_OK && e!=0);
+  check("bit ks absent found delete",
+        prollyMutMapDeleteAbsentEntry(&mm, 0, 0, 10, &e)==SQLITE_OK && e!=0 && e->op==PROLLY_EDIT_DELETE);
+  prollyMutMapFree(&mm);
+
+  prollyMutMapInitMode(&mm, 1, 0);
+  check("bit reserve with hash", prollyMutMapReserve(&mm, 128, 1)==SQLITE_OK && mm.nAlloc>=128 && mm.nHashAlloc>=256);
+  check("bit id seed 1", prollyMutMapInsert(&mm, 0, 0, 10, vbuf, 4)==SQLITE_OK);
+  check("bit id seed 2", prollyMutMapInsert(&mm, 0, 0, 30, vbuf, 4)==SQLITE_OK);
+  check("bit id ensureOrder", prollyMutMapEnsureOrder(&mm)==SQLITE_OK && mm.orderIdentity==1);
+  check("bit id insertAtOrderIdx",
+        prollyMutMapInsertAtOrderIdx(&mm, 1, 0, 0, 20, vbuf, 4, &e, &outIdx)==SQLITE_OK
+        && outIdx==1 && e!=0);
+  verifyBlockInvariants("bit id post-insertAtOrderIdx", &mm);
+  prollyMutMapFree(&mm);
+
+  check("msd and bit tests zero leaks", sqlite3_memory_used()==nMemBefore);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
@@ -2013,6 +2267,7 @@ int main(void){
   testPrefixHashAndSortKeyPrefixLen();
   testHashFirstNonStickyAndClearRetain();
   testSqlDeleteOnlySeekAndUniquePrefixHash();
+  testMsdRadixAndOrderBit();
   testTwoLevelBlocksRandom50k(1);
   testTwoLevelBlocksRandom50k(0);
   testTwoLevelBlocksOrderedAndKeepSorted();
