@@ -361,7 +361,7 @@ static int remoteExpandAnchorWave(
     int nBatch = 0;
     while( nBatch<CHUNK_READ_BATCH_MAX && ctx->pQueue->iHead<waveEnd ){
       ProllyHash hash;
-      syncQueuePop(ctx->pQueue, &hash);
+      if( !syncQueuePop(ctx->pQueue, &hash) ){ waveEnd = ctx->pQueue->iHead; break; }
       if( pPruned && prollyHashSetContains(pPruned, &hash) ) continue;
       aBatch[nBatch++] = hash;
     }

@@ -164,7 +164,7 @@ static int prollyLoadNodeMaybeSparse(
   }else{
     pEntry = prollyCachePutTransientOwned(pHash, pData, nData, nDataPhys, &rc);
   }
-  if( !pEntry ) return rc;
+  if( !pEntry ) return rc!=SQLITE_OK ? rc : SQLITE_NOMEM;
   cursorTagLoadedEntry(cur, pEntry);
   *ppEntry = pEntry;
   return SQLITE_OK;
@@ -233,7 +233,7 @@ static int loadNode(ProllyCursor *cur, const ProllyHash *hash,
   int i;
 
   rc = prollyLoadNodeMaybeSparse(cur, hash, ppEntry);
-  if( rc!=SQLITE_OK ) return rc;
+  if( rc!=SQLITE_OK || !*ppEntry ) return rc!=SQLITE_OK ? rc : SQLITE_CORRUPT;
   pNode = &(*ppEntry)->node;
   if( (pNode->flags & (PROLLY_NODE_INTKEY | PROLLY_NODE_BLOBKEY))
       != (cur->flags & (PROLLY_NODE_INTKEY | PROLLY_NODE_BLOBKEY)) ){

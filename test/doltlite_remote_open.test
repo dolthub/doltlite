@@ -196,6 +196,20 @@ if {[info commands sqlite3_memdebug_fail] ne ""} {
   } {0 1}
 }
 
+reset_db
+do_test remote-open-clone-null-url {
+  set rc [catch {execsql {SELECT dolt_clone(NULL)}} msg]
+  list $rc [db errorcode] $msg
+} {1 1 {invalid empty argument}}
+do_test remote-open-clone-empty-url {
+  set rc [catch {execsql {SELECT dolt_clone('')}} msg]
+  list $rc [db errorcode] $msg
+} {1 1 {failed to open remote (URL must start with file:// or http://)}}
+do_test remote-open-clone-bad-scheme {
+  set rc [catch {execsql {SELECT dolt_clone('bogus://remote')}} msg]
+  list $rc [db errorcode] $msg
+} {1 1 {failed to open remote (URL must start with file:// or http://)}}
+
 db close
 forcedelete $remoteDir
 sqlite3 db test.db
