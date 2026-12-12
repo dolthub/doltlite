@@ -2408,9 +2408,7 @@ void sqlite3Pragma(
           const char *zMod = pTab->u.vtab.azArg[0];
 #ifdef DOLTLITE_PROLLY
           if( sqlite3HashFind(&db->aModule, zMod)==0
-           && (!zMod || (zMod[0]!='d' && zMod[0]!='D')
-               || sqlite3StrNICmp(zMod, "dolt_", 5)!=0
-               || doltliteLazyModuleRegister(db, zMod)==0) ){
+           && doltliteLazyModuleRegister(db, zMod)==0 ){
             continue;
           }
 #else

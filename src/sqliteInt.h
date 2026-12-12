@@ -2007,6 +2007,7 @@ struct sqlite3 {
 #define DBFLAG_DoltliteDump   0x1000
 #define DBFLAG_MergeIndexNoUnique 0x2000 /* Defer UNIQUE check during merge index build */
 #define DBFLAG_CanonicalInternalDml 0x4000
+#define DBFLAG_DoltliteModulesDropped 0x8000 /* sqlite3_drop_modules() was called */
 #endif
 
 /*

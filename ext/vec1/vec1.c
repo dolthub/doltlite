@@ -115,6 +115,15 @@
 
 #endif
 
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+void doltliteRegisterBuiltinExtFunc(
+  const char*, int, int,
+  void (*)(sqlite3_context*,int,sqlite3_value**),
+  void (*)(sqlite3_context*)
+);
+void *doltliteVec1ModuleAux(sqlite3*);
+#endif
+
 /* System include files */
 # include <assert.h>
 # include <string.h>
@@ -3452,6 +3461,18 @@ static void vec1TrainStep(
     /* Configure default values */
     p->eDistance = VEC1_TRAINING_DEFAULT_DISTANCE;
     p->nBucket = VEC1_TRAINING_DEFAULT_NBUCKET;
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+    if( pList==0 ){
+      pList = (Vec1TabList*)doltliteVec1ModuleAux(
+          sqlite3_context_db_handle(pCtx)
+      );
+      if( pList==0 ){
+        p->rc = SQLITE_NOMEM;
+        sqlite3_result_error_nomem(pCtx);
+        return;
+      }
+    }
+#endif
     p->nThread = pList->nThread;
     p->nOpqRound = VEC1_TRAINING_DEFAULT_NOPQ_ROUND;
     p->bSvdVerify = VEC1_TRAINING_DEFAULT_SVD_VERIFY;
@@ -13293,6 +13314,17 @@ static void vec1ConfigFunc(
 ){
   Vec1TabList *pList = (Vec1TabList*)sqlite3_user_data(pCtx);
   const char *zParam = (const char*)sqlite3_value_text(aVal[0]);
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+  if( pList==0 ){
+    pList = (Vec1TabList*)doltliteVec1ModuleAux(
+        sqlite3_context_db_handle(pCtx)
+    );
+    if( pList==0 ){
+      sqlite3_result_error_nomem(pCtx);
+      return;
+    }
+  }
+#endif
 
   if( 0==sqlite3_stricmp(zParam, "nthread") ){
     if( nVal==2 ){
@@ -13448,6 +13480,7 @@ static int initExtension(
     vec1IntegrityMethod   /* xIntegrity */
   };
   
+#if !defined(SQLITE_CORE) || !defined(DOLTLITE_PROLLY)
   static struct Func {
     const char *zName;
     int nArg;
@@ -13484,6 +13517,7 @@ static int initExtension(
   };
 
   int ii = 0;
+#endif
   int rc = SQLITE_OK;
   Vec1TabList *pList = vec1MallocZero(sizeof(Vec1TabList));
 
@@ -13510,6 +13544,7 @@ static int initExtension(
     );
   }
 
+#if !defined(SQLITE_CORE) || !defined(DOLTLITE_PROLLY)
   /* Create the scalar functions */
   for(ii=0; rc==SQLITE_OK && ii<size_of_array(aFunc); ii++){
     rc = sqlite3_create_function(
@@ -13526,12 +13561,14 @@ static int initExtension(
         p->xStep, p->xFinal
     );
   }
+#endif
 
   /* If an error occurred, unregister everything */
   if( rc!=SQLITE_OK ){
     sqlite3_create_module(db, "vec1", 0, 0);
     sqlite3_create_module(db, "vec1cat", 0, 0);
 
+#if !defined(SQLITE_CORE) || !defined(DOLTLITE_PROLLY)
     for(ii=0; ii<size_of_array(aFunc); ii++){
       const char *z = aFunc[ii].zName;
       sqlite3_create_function(db, z, aFunc[ii].nArg, SQLITE_UTF8, 0, 0, 0, 0);
@@ -13540,6 +13577,7 @@ static int initExtension(
       const char *z = aAgg[ii].zName;
       sqlite3_create_function(db, z, aAgg[ii].nArg, SQLITE_UTF8, 0, 0, 0, 0);
     }
+#endif
   }
 
   return rc;
@@ -13580,22 +13618,41 @@ int sqlite3Vec1InitAVX2(
 #  include <intrin.h>
 static int vec1HasAvx2(void)
 {
-  int regs[4];
-  __cpuid(regs, 1);
-  int ecx = regs[2];
-  if (!(ecx & (1 << 28))) return 0;  // AVX
-  if (!(ecx & (1 << 27))) return 0;  // OSXSAVE
-  unsigned long long xcr0 = _xgetbv(0);
-  if ((xcr0 & 0x6) != 0x6) return 0;
-  __cpuidex(regs, 7, 0);
-  int ebx = regs[1];
-  return (ebx & (1 << 5)) != 0;      // AVX2
+  static int sAvx2 = -1;
+  int v = sAvx2;
+  if( v<0 ){
+    int regs[4];
+    int ecx, ebx;
+    unsigned long long xcr0;
+    __cpuid(regs, 1);
+    ecx = regs[2];
+    if( !(ecx & (1 << 28)) || !(ecx & (1 << 27)) ){
+      v = 0;
+    }else{
+      xcr0 = _xgetbv(0);
+      if( (xcr0 & 0x6) != 0x6 ){
+        v = 0;
+      }else{
+        __cpuidex(regs, 7, 0);
+        ebx = regs[1];
+        v = (ebx & (1 << 5)) != 0;
+      }
+    }
+    sAvx2 = v;
+  }
+  return v;
 }
 # else
 static int vec1HasAvx2(void){
-  /* Clang/GCC */
-  __builtin_cpu_init();
-  return __builtin_cpu_supports("avx2");
+  static int sAvx2 = -1;
+  int v = __atomic_load_n(&sAvx2, __ATOMIC_RELAXED);
+  if( v<0 ){
+    /* Clang/GCC */
+    __builtin_cpu_init();
+    v = __builtin_cpu_supports("avx2") ? 1 : 0;
+    __atomic_store_n(&sAvx2, v, __ATOMIC_RELAXED);
+  }
+  return v;
 }
 # endif
 
@@ -13620,6 +13677,28 @@ static int initMultiExtension(
 #endif  /* defined(VEC1SIMD) */
 
 #if !defined(VEC1SIMD) || VEC1SIMD==SCALAR
+
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+void doltliteVec1RegisterBuiltins(void){
+  const int innoc = SQLITE_UTF8 | SQLITE_INNOCUOUS;
+  const int direct = SQLITE_UTF8 | SQLITE_DIRECTONLY;
+  doltliteRegisterBuiltinExtFunc("vec1_info", 0, innoc, vec1InfoFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_to_json", 1, innoc, vec1ToJsonFFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_from_json", 1, innoc, vec1FromJsonFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_l2_distance", 2, innoc, vec1DistanceFuncL2, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_cos_distance", 2, innoc, vec1DistanceFuncCos, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_config", 1, innoc, vec1ConfigFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_config", 2, innoc, vec1ConfigFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_to_json_f", 1, innoc, vec1ToJsonFFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_to_json_i", 1, innoc, vec1ToJsonIFunc, 0);
+#ifdef SQLITE_TEST
+  doltliteRegisterBuiltinExtFunc("vec1_test_codebook_alloc", 4, innoc, vec1TestCodebookAllocFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_test_kmeans_alloc", 3, innoc, vec1TestKMeansAllocFunc, 0);
+#endif
+  doltliteRegisterBuiltinExtFunc("vec1_train", 1, direct, vec1TrainStep, vec1TrainFinal);
+  doltliteRegisterBuiltinExtFunc("vec1_train", 2, direct, vec1TrainStep, vec1TrainFinal);
+}
+#endif
 
 #ifndef VEC1_STATIC
 SQLITE_EXTENSION_INIT1

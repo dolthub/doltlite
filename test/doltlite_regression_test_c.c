@@ -27921,6 +27921,274 @@ static void run_fast_open_lazy_register_vtabs(const char *zPath){
   removeDbFiles(zPath);
 }
 
+static void run_fast_open_lazy_builtin_extensions(const char *zPath){
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  int rc;
+  const char *azKeepRtree[] = { "rtree", 0 };
+  int bHasRtree = 0, bHasVec1 = 0, bHasDbpage = 0;
+  int bHasDbstat = 0, bHasStmt = 0, bHasBytecode = 0, bHasGeopoly = 0;
+
+  /* Probe compiled-in extensions via PRAGMA module_list on a fresh :memory: db. */
+  check("lazy_ext_probe_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  bHasRtree = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='rtree'"));
+  bHasVec1 = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='vec1'"));
+  bHasDbpage = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='sqlite_dbpage'"));
+  bHasDbstat = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='dbstat'"));
+  bHasStmt = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='sqlite_stmt'"));
+  bHasBytecode = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='bytecode'"));
+  bHasGeopoly = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='geopoly'"));
+  check("lazy_ext_modlist_rtree_i32",
+        !bHasRtree || atoi(queryScalarText(db,
+          "SELECT count(*) FROM pragma_module_list WHERE name='rtree_i32'"))==1);
+  check("lazy_ext_modlist_vec1cat",
+        !bHasVec1 || atoi(queryScalarText(db,
+          "SELECT count(*) FROM pragma_module_list WHERE name='vec1cat'"))==1);
+  check("lazy_ext_modlist_tables_used",
+        !bHasBytecode || atoi(queryScalarText(db,
+          "SELECT count(*) FROM pragma_module_list WHERE name='tables_used'"))==1);
+  sqlite3_close(db);
+  db = 0;
+
+  /* 1. Verify rtree & vec1 SQL functions are zero-alloc global builtins. */
+  check("lazy_ext_fn_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  if( bHasRtree ){
+    check("lazy_ext_rtree_fn_builtin0",
+          strcmp(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name IN ('rtreenode','rtreedepth','rtreecheck') "
+            "AND builtin=0"), "0")==0);
+    check("lazy_ext_rtree_fn_builtin1",
+          strcmp(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name IN ('rtreenode','rtreedepth','rtreecheck') "
+            "AND builtin=1"), "3")==0);
+  }
+  if( bHasVec1 ){
+    check("lazy_ext_vec1_fn_builtin0",
+          strcmp(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name LIKE 'vec1_%' AND builtin=0"), "0")==0);
+    check("lazy_ext_vec1_fn_builtin1",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name LIKE 'vec1_%' AND builtin=1"))>=11);
+    check("lazy_ext_vec1_train_directonly",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name='vec1_train' AND (flags & 524288)!=0"))==2);
+    check("lazy_ext_vec1_info_innocuous",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name='vec1_info' AND (flags & 2097152)!=0"))==1);
+  }
+  if( bHasGeopoly ){
+    check("lazy_ext_geopoly_area",
+          strcmp(queryScalarText(db,
+            "SELECT geopoly_area('[[0,0],[2,0],[2,2],[0,2],[0,0]]')"),
+            "4.0")==0);
+    check("lazy_ext_geopoly_vtab",
+          execSql(db, "CREATE VIRTUAL TABLE gp1 USING geopoly(a);")==SQLITE_OK);
+  }
+  sqlite3_close(db);
+  db = 0;
+
+  /* 2. Lazy rtree + rtree_i32 + shadow tables + PRAGMA integrity_check. */
+  if( bHasRtree ){
+    removeDbFiles(zPath);
+    check("lazy_rtree_open1", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_rtree_create", execSql(db,
+      "CREATE VIRTUAL TABLE rt1 USING rtree(id, minX, maxX, minY, maxY);"
+      "INSERT INTO rt1 VALUES(1, 0.0, 10.0, 0.0, 10.0);"
+      "CREATE VIRTUAL TABLE rt2 USING rtree_i32(id, minX, maxX);"
+      "INSERT INTO rt2 VALUES(1, 0, 100);")==SQLITE_OK);
+    check("lazy_rtree_check_fn",
+          strcmp(queryScalarText(db, "SELECT rtreecheck('rt1')"), "ok")==0);
+    check("lazy_rtree_depth_fn",
+          strcmp(queryScalarText(db,
+            "SELECT rtreedepth(data) FROM rt1_node WHERE nodeno=1"), "0")==0);
+    check("lazy_rtree_node_fn",
+          strlen(queryScalarText(db,
+            "SELECT rtreenode(2, data) FROM rt1_node WHERE nodeno=1"))>0);
+    sqlite3_close(db);
+    db = 0;
+
+    /* Reopen fresh: PRAGMA integrity_check first, then select. */
+    check("lazy_rtree_open2", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_rtree_reopen_ic",
+          strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+    check("lazy_rtree_reopen_select",
+          strcmp(queryScalarText(db, "SELECT count(*) FROM rt1"), "1")==0);
+    check("lazy_rtree_reopen_i32",
+          strcmp(queryScalarText(db, "SELECT count(*) FROM rt2"), "1")==0);
+    sqlite3_close(db);
+    db = 0;
+
+    /* Reopen fresh with DEFENSIVE on: shadow table DROP must be rejected. */
+    check("lazy_rtree_open3", open_db(zPath, &db)==SQLITE_OK);
+    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, 0);
+    check("lazy_rtree_shadow_defensive",
+          sqlite3_exec(db, "DROP TABLE rt1_node;", 0, 0, 0)!=SQLITE_OK);
+    /* After sqlite3_drop_modules, integrity_check & shadow check handle missing
+    ** lazy module cleanly. */
+    check("lazy_rtree_drop_mods", sqlite3_drop_modules(db, 0)==SQLITE_OK);
+    check("lazy_rtree_dropped_ic",
+          strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+    check("lazy_rtree_dropped_shadow_check",
+          sqlite3_exec(db, "CREATE TABLE rt1_parent(x);", 0, 0, 0)!=SQLITE_OK);
+    sqlite3_close(db);
+    db = 0;
+    removeDbFiles(zPath);
+  }
+
+  /* 3. Lazy vec1: scalar funcs, vec1_config before vtab, vec1_train, vec1cat. */
+  if( bHasVec1 ){
+    removeDbFiles(zPath);
+    check("lazy_vec1_open1", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_vec1_info",
+          strstr(queryScalarText(db, "SELECT vec1_info()"), "version ")!=0);
+    check("lazy_vec1_json",
+          strcmp(queryScalarText(db,
+            "SELECT vec1_to_json(vec1_from_json('[1,2,3,4]'))"),
+            "[1,2,3,4]")==0);
+    check("lazy_vec1_config_pre_vtab",
+          strcmp(queryScalarText(db, "SELECT vec1_config('nprobe', 2.5)"),
+                 "2.5")==0);
+    check("lazy_vec1_create", execSql(db,
+      "CREATE VIRTUAL TABLE v1 USING vec1(vec);"
+      "INSERT INTO v1 VALUES(vec1_from_json('[1,0,0,0]'));"
+      "INSERT INTO v1 VALUES(vec1_from_json('[0,1,0,0]'));")==SQLITE_OK);
+    check("lazy_vec1_config_persists",
+          strcmp(queryScalarText(db, "SELECT vec1_config('nprobe')"),
+                 "2.5")==0);
+    sqlite3_close(db);
+    db = 0;
+
+    /* Fresh conn: vec1_train first (before any vec1 vtab access). */
+    check("lazy_vec1_open2", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_vec1_train_first",
+          atoi(queryScalarText(db,
+            "SELECT length(vec1_train(vec1_from_json('[1,2,3,4]')))"))>0);
+    check("lazy_vec1_reopen_ic",
+          strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+    sqlite3_close(db);
+    db = 0;
+
+    /* Fresh conn: vec1cat directly, then drop modules and verify stateful
+    ** vec1_config / vec1_train fail cleanly when vec1 module is unavailable. */
+    check("lazy_vec1_open3", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_vec1cat_direct",
+          atoi(queryScalarText(db, "SELECT count(*) FROM vec1cat"))>=0);
+    check("lazy_vec1_drop_mods", sqlite3_drop_modules(db, 0)==SQLITE_OK);
+    check("lazy_vec1_config_after_drop",
+          sqlite3_exec(db, "SELECT vec1_config('nprobe');", 0, 0, 0)!=SQLITE_OK);
+    check("lazy_vec1_train_after_drop",
+          sqlite3_exec(db, "SELECT vec1_train(vec1_from_json('[1,2,3,4]'));",
+                       0, 0, 0)!=SQLITE_OK);
+    sqlite3_close(db);
+    db = 0;
+    removeDbFiles(zPath);
+  }
+
+  /* 4. Lazy dbstat, sqlite_dbpage, sqlite_stmt, bytecode, tables_used. */
+  if( bHasDbstat ){
+    char *zErr = 0;
+    check("lazy_dbstat_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    rc = sqlite3_exec(db, "SELECT count(*) FROM dbstat;", 0, 0, &zErr);
+    check("lazy_dbstat_prolly_registered", rc!=SQLITE_OK && zErr
+          && strstr(zErr, "dbstat is not supported")!=0);
+    sqlite3_free(zErr);
+    zErr = 0;
+    sqlite3_close(db);
+    db = 0;
+    check("lazy_dbstat_orig_open",
+          sqlite3_open_v2("file::memory:?doltlite_engine=sqlite", &db,
+            SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+    check("lazy_dbstat_orig_setup",
+          execSql(db, "CREATE TABLE ds(a INT); INSERT INTO ds VALUES(1);")==SQLITE_OK);
+    check("lazy_dbstat_orig_query",
+          atoi(queryScalarText(db, "SELECT count(*) FROM dbstat"))>=1);
+    sqlite3_close(db);
+    db = 0;
+  }
+  if( bHasDbpage ){
+    check("lazy_dbpage_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_dbpage_query",
+          atoi(queryScalarText(db, "SELECT count(*) FROM sqlite_dbpage"))>=0);
+    sqlite3_close(db);
+    db = 0;
+  }
+  if( bHasStmt ){
+    check("lazy_stmt_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_stmt_query",
+          atoi(queryScalarText(db, "SELECT count(*) FROM sqlite_stmt"))>=1);
+    sqlite3_close(db);
+    db = 0;
+  }
+  if( bHasBytecode ){
+    check("lazy_bc_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_bytecode_query",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM bytecode('SELECT 1')"))>=1);
+    sqlite3_close(db);
+    db = 0;
+    check("lazy_tu_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_tables_used_query",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM tables_used('SELECT * FROM sqlite_master')"))>=1);
+    sqlite3_close(db);
+    db = 0;
+  }
+
+  /* 5. sqlite3_drop_modules respects lazy registration (drop all & keep-list). */
+  if( bHasRtree ){
+    char *zErr = 0;
+    int nMod = 0;
+    check("lazy_drop_all_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_drop_all_call", sqlite3_drop_modules(db, 0)==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "PRAGMA module_list", -1, &pStmt, 0);
+    while( rc==SQLITE_OK && sqlite3_step(pStmt)==SQLITE_ROW ) nMod++;
+    sqlite3_finalize(pStmt);
+    pStmt = 0;
+    check("lazy_drop_all_modlist", rc==SQLITE_OK && nMod==0);
+    rc = sqlite3_exec(db, "CREATE VIRTUAL TABLE x USING rtree(id, x0, x1);",
+                      0, 0, &zErr);
+    check("lazy_drop_all_blocks_rtree", rc==SQLITE_ERROR && zErr
+          && strstr(zErr, "no such module")!=0);
+    sqlite3_free(zErr);
+    zErr = 0;
+    sqlite3_close(db);
+    db = 0;
+
+    nMod = 0;
+    check("lazy_drop_keep_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_drop_keep_call",
+          sqlite3_drop_modules(db, azKeepRtree)==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "PRAGMA module_list", -1, &pStmt, 0);
+    while( rc==SQLITE_OK && sqlite3_step(pStmt)==SQLITE_ROW ) nMod++;
+    sqlite3_finalize(pStmt);
+    pStmt = 0;
+    check("lazy_drop_keep_modlist", rc==SQLITE_OK && nMod==1);
+    check("lazy_drop_keep_rtree_works",
+          execSql(db, "CREATE VIRTUAL TABLE x USING rtree(id, x0, x1);")==SQLITE_OK);
+    rc = sqlite3_exec(db, "CREATE VIRTUAL TABLE y USING rtree_i32(id, x0, x1);",
+                      0, 0, &zErr);
+    check("lazy_drop_keep_blocks_rtree_i32", rc==SQLITE_ERROR && zErr
+          && strstr(zErr, "no such module")!=0);
+    sqlite3_free(zErr);
+    zErr = 0;
+    sqlite3_close(db);
+    db = 0;
+  }
+}
+
 static void run_fast_open_lazy_register_probe(const char *zBase){
   char zPath[544], zWal[560], zUri[640], zSql[640];
   sqlite3 *db = 0;
@@ -28107,6 +28375,8 @@ static void run_fast_open_lazy_register(void){
   run_fast_open_lazy_register_table_list(zPath);
   make_dbpath(zPath, sizeof(zPath), "fast_open_lazy");
   run_fast_open_lazy_register_vtabs(zPath);
+  make_dbpath(zPath, sizeof(zPath), "fast_open_lazy_ext");
+  run_fast_open_lazy_builtin_extensions(zPath);
   make_dbpath(zPath, sizeof(zPath), "fast_open_probe");
   run_fast_open_lazy_register_probe(zPath);
 }
