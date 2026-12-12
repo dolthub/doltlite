@@ -70,8 +70,22 @@ jobs:
       inputs.job == 'permutations'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      permutations: ${{ steps.select.outputs.permutations }}
 
     steps:
+    - name: Select permutation matrix
+      id: select
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        INPUT_PERM: ${{ inputs.permutation }}
+      run: |
+        if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_PERM" ] && [ "$INPUT_PERM" != "all" ]; then
+          echo "permutations=[\"$INPUT_PERM\"]" >> "$GITHUB_OUTPUT"
+        else
+          echo 'permutations=["no_optimization","prepare","nolookaside","memsys5","utf16","fullmutex","sorterref"]' >> "$GITHUB_OUTPUT"
+        fi
+
     - uses: actions/checkout@v4
 
     - name: Install dependencies
@@ -110,21 +124,14 @@ jobs:
     needs: permutations-build
     if: >-
       github.event_name != 'workflow_dispatch' ||
-      ((inputs.job == 'all' || inputs.job == 'permutations') &&
-       (inputs.permutation == 'all' || inputs.permutation == matrix.permutation))
+      inputs.job == 'all' ||
+      inputs.job == 'permutations'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        permutation:
-          - no_optimization
-          - prepare
-          - nolookaside
-          - memsys5
-          - utf16
-          - fullmutex
-          - sorterref
+        permutation: ${{ fromJSON(needs.permutations-build.outputs.permutations) }}
 
     steps:
     - uses: actions/checkout@v4
