@@ -5893,6 +5893,8 @@ static void run_transfer_row_blobkey_uses_record(void){
   Pgno iSrc = 0;
   Pgno iDest = 0;
   BtreePayload payload;
+  KeyInfo *pKi = 0;
+  u8 sortFlag = 0;
   char dbpath[256];
   int nCur;
   int rc;
@@ -5904,6 +5906,19 @@ static void run_transfer_row_blobkey_uses_record(void){
   make_dbpath(dbpath, sizeof(dbpath), "test_transfer_row_blobkey");
   removeDbFiles(dbpath);
   check("xfer_open", open_db(dbpath, &db)==SQLITE_OK);
+  pKi = (KeyInfo*)sqlite3_malloc(sizeof(KeyInfo) + sizeof(CollSeq*));
+  check("xfer_ki_alloc", pKi!=0);
+  if( !pKi ){
+    sqlite3_close(db);
+    removeDbFiles(dbpath);
+    return;
+  }
+  memset(pKi, 0, sizeof(KeyInfo) + sizeof(CollSeq*));
+  pKi->db = db;
+  pKi->enc = SQLITE_UTF8;
+  pKi->nKeyField = 1;
+  pKi->nAllField = 1;
+  pKi->aSortFlags = &sortFlag;
   check("xfer_write_txn",
         execSql(db, "BEGIN; CREATE TABLE _lock(id INTEGER PRIMARY KEY);")
         ==SQLITE_OK);
@@ -5918,6 +5933,7 @@ static void run_transfer_row_blobkey_uses_record(void){
   if( !pSrc || !pDest ){
     sqlite3_free(pSrc);
     sqlite3_free(pDest);
+    sqlite3_free(pKi);
     sqlite3BtreeLeave(pBt);
     sqlite3_close(db);
     removeDbFiles(dbpath);
@@ -5931,9 +5947,9 @@ static void run_transfer_row_blobkey_uses_record(void){
   rc = sqlite3BtreeCreateTable(pBt, &iDest, BTREE_BLOBKEY);
   check("xfer_create_dest", rc==SQLITE_OK && iDest>0 && iDest!=iSrc);
 
-  rc = sqlite3BtreeCursor(pBt, iSrc, BTREE_WRCSR, 0, pSrc);
+  rc = sqlite3BtreeCursor(pBt, iSrc, BTREE_WRCSR, pKi, pSrc);
   check("xfer_open_src", rc==SQLITE_OK);
-  rc = sqlite3BtreeCursor(pBt, iDest, BTREE_WRCSR, 0, pDest);
+  rc = sqlite3BtreeCursor(pBt, iDest, BTREE_WRCSR, pKi, pDest);
   check("xfer_open_dest", rc==SQLITE_OK);
 
   memset(&payload, 0, sizeof(payload));
@@ -5961,9 +5977,9 @@ static void run_transfer_row_blobkey_uses_record(void){
   sqlite3BtreeCursorZero(pDest);
   rc = sqlite3BtreeCreateTable(pBt, &iDest, BTREE_BLOBKEY);
   check("xfer_create_tree_dest", rc==SQLITE_OK && iDest>0);
-  rc = sqlite3BtreeCursor(pBt, iSrc, BTREE_WRCSR, 0, pSrc);
+  rc = sqlite3BtreeCursor(pBt, iSrc, BTREE_WRCSR, pKi, pSrc);
   check("xfer_reopen_src", rc==SQLITE_OK);
-  rc = sqlite3BtreeCursor(pBt, iDest, BTREE_WRCSR, 0, pDest);
+  rc = sqlite3BtreeCursor(pBt, iDest, BTREE_WRCSR, pKi, pDest);
   check("xfer_open_tree_dest", rc==SQLITE_OK);
   rc = sqlite3BtreeFirst(pSrc, &res);
   check("xfer_tree_src_landed", rc==SQLITE_OK && res==0);
@@ -5978,6 +5994,7 @@ static void run_transfer_row_blobkey_uses_record(void){
   sqlite3BtreeLeave(pBt);
   sqlite3_free(pSrc);
   sqlite3_free(pDest);
+  sqlite3_free(pKi);
   execSqlSilent(db, "ROLLBACK;");
   sqlite3_close(db);
   removeDbFiles(dbpath);
