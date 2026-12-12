@@ -119,6 +119,16 @@ jobs:
         rm -f /tmp/doltlite-threadtest5.db
         ./threadtest5 'file:/tmp/doltlite-threadtest5.db?mode=rwc' -num-workers 8
 
+    - name: Run threadtest3 smoke
+      if: ${{ !cancelled() }}
+      run: bash test/run_threadtest3.sh build/threadtest3
+      timeout-minutes: 5
+
+    - name: Run mptester smoke
+      if: ${{ !cancelled() }}
+      run: bash test/run_mptester.sh build/mptester mptest
+      timeout-minutes: 5
+
   vc-concurrency-stress:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
