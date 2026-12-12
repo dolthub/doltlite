@@ -811,6 +811,9 @@ int chunkStorePathsAreSameFile(sqlite3_vfs *pLocalVfs, const char *zLocalPath,
                                int *pbSame);
 int chunkStoreHostFileIsZero(const char *zPath);
 int chunkStoreHostFileIsShort(const char *zPath, i64 nMin);
+int chunkStoreEmptyFileHasSqliteReservedLock(
+  sqlite3_vfs *pVfs, const char *zFilename, int *pRes
+);
 int chunkStorePathIsDirectory(sqlite3_vfs *pVfs, const char *zPath, int *pIsDir);
 int chunkStoreGetLockFile(ChunkStore *cs, sqlite3_file **ppFile);
 
