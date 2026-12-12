@@ -638,8 +638,8 @@ SQLITE_NOINLINE int prollyChunkerWriteNodeBatchDirect(
       aDirty[k].nOldCVs = p->pOld ? (int)p->pOld->nChunkCV : 0;
       aDirty[k].dirtyMask = p->dirtyMask;
       aDirty[k].pOutHash = p->pOutHash;
-      if( p->bStolen && p->pOld->aChunkCV && (int)p->pOld->nChunkCV==nChunks ){
-        aDirty[k].aOutCVs = p->pOld->aChunkCV;
+      if( p->bStolen && aDirty[k].aOldCVs && aDirty[k].nOldCVs==nChunks ){
+        aDirty[k].aOutCVs = aDirty[k].aOldCVs;
         aDirty[k].maxOutCVs = nChunks;
       }else if( pCache && nChunks>=2 && nChunks<=PROLLY_HASH_MAX_CVS
              && poolUsed + nChunks <= PROLLY_WRITE_BATCH_CV_POOL ){

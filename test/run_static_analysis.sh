@@ -30,6 +30,10 @@
 
 set -euo pipefail
 
+# Force ASCII diagnostics from GCC so function names never depend on host locale
+# (e.g. C.UTF-8 emits Unicode curly quotes ‘foo’ instead of 'foo').
+export LC_ALL=C
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -401,7 +405,7 @@ by_key = Counter()  # (file, func, kind) -> count
 file_raw_blocks = defaultdict(list)
 
 file_hdr_re = re.compile(r"^=== FILE: (\S+) ===$")
-func_re = re.compile(r"In function '([^']+)'")
+func_re = re.compile(r"In function ['\u2018]([^'\u2019]+)['\u2019]")
 warn_re = re.compile(r": warning: .* \[(-Wanalyzer-[a-z0-9-]+)\]")
 
 with open(log_path, encoding="utf-8", errors="replace") as fh:
