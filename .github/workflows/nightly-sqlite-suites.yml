@@ -1,0 +1,483 @@
+name: Nightly SQLite Suites
+
+# Deeper SQLite compatibility and build-matrix checks that are too broad or
+# expensive for every pull request (tracking issue #6503):
+#   1. permutations: SQLite's test/permutations.test across key runtime
+#      permutations (no_optimization, prepare, nolookaside, memsys5, utf16,
+#      fullmutex, sorterref) via test/run_testfixture_permutation.sh.
+#      Note: no_mutex_try is supported by run_testfixture_permutation.sh for
+#      manual runs, but omitted from the default nightly matrix until
+#      src/chunk_store_lock.c has a fallback when sqlite3_mutex_try() always
+#      returns SQLITE_BUSY (#6503).
+#   2. debug-memdebug: SQLITE_DEBUG=1 + SQLITE_MEMDEBUG=1 (memsys2 redzones,
+#      0x55/0xaa poison fill, and leak checks) running fuzzcheck-doltlite
+#      without --native-malloc, native C suites, and core TCL buckets via
+#      test/run_nightly_debug_memdebug.sh.
+#   3. alt-configs: Alternate SQLite compile-time configurations from
+#      testrunner_data.tcl (UPDATE/DELETE LIMIT, SECURE_DELETE, UNLOCK_NOTIFY,
+#      DEFAULT_LOOKASIDE=0,0).
+#
+# Silent when green; on failure uploads logs and opens/updates a sticky
+# per-target GitHub issue via report-failure-issue.
+
+on:
+  schedule:
+    # 03:30 UTC: clear of nightly-fuzz (05:00), nightly-stress (06:00),
+    # nightly-scale (07:00), nightly-macos (08:45), nightly-performance
+    # (09:30), and nightly-hotspots (11:00).
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Which job group to run
+        type: choice
+        required: false
+        default: all
+        options:
+          - all
+          - permutations
+          - debug-memdebug
+          - alt-configs
+      permutation:
+        description: Specific permutation to run (only when job is all or permutations)
+        type: choice
+        required: false
+        default: all
+        options:
+          - all
+          - no_optimization
+          - prepare
+          - nolookaside
+          - memsys5
+          - utf16
+          - fullmutex
+          - sorterref
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: nightly-sqlite-suites
+  cancel-in-progress: false
+
+jobs:
+  permutations-build:
+    name: Build testfixture (memsys5)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.job == 'all' ||
+      inputs.job == 'permutations'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/install-apt-deps.sh \
+          build-essential tcl-dev zlib1g-dev python3
+
+    - name: Configure and build testfixture with --enable-memsys5
+      run: |
+        mkdir -p build-perm && cd build-perm
+        TCL_CONFIG=$(find /usr/lib -name tclConfig.sh -print -quit 2>/dev/null)
+        if [ -n "$TCL_CONFIG" ]; then
+          ../configure --enable-memsys5 --with-tcl="$(dirname "$TCL_CONFIG")"
+        else
+          ../configure --enable-memsys5
+        fi
+        make -j"$(nproc)" DOLTLITE_SPLIT_TEST_COMPILE=1 testfixture
+
+    - name: Package testfixture build
+      run: |
+        bash .github/scripts/package-ci-build.sh nightly-sqlite-perm-build.tar.gz \
+          build-perm/testfixture build-perm/sqlite3.h
+
+    - name: Upload testfixture build
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-sqlite-perm-build
+        path: nightly-sqlite-perm-build.tar.gz
+        compression-level: 0
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 1
+
+  permutations:
+    name: perm-${{ matrix.permutation }}
+    needs: permutations-build
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      ((inputs.job == 'all' || inputs.job == 'permutations') &&
+       (inputs.permutation == 'all' || inputs.permutation == matrix.permutation))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        permutation:
+          - no_optimization
+          - prepare
+          - nolookaside
+          - memsys5
+          - utf16
+          - fullmutex
+          - sorterref
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/install-apt-deps.sh tcl-dev zlib1g-dev
+
+    - name: Download testfixture build
+      uses: actions/download-artifact@v4
+      with:
+        name: nightly-sqlite-perm-build
+
+    - name: Extract testfixture build
+      run: tar -xzf nightly-sqlite-perm-build.tar.gz
+
+    - name: Run permutation ${{ matrix.permutation }}
+      id: perm
+      env:
+        PERM: ${{ matrix.permutation }}
+      run: |
+        set -uo pipefail
+        WS="$GITHUB_WORKSPACE"
+        outdir="$WS/suite-artifacts/perm-$PERM"
+        mkdir -p "$outdir"
+        log="$outdir/run.log"
+        if PERM_JOBS="$(nproc)" \
+           bash "$WS/test/run_testfixture_permutation.sh" \
+             "$PERM" "$WS/build-perm/testfixture" \
+             2>&1 | tee "$log"; then
+          echo "failed=" >> "$GITHUB_OUTPUT"
+        else
+          echo "failed=1" >> "$GITHUB_OUTPUT"
+        fi
+        grep -E '^(=== Permutation:|  suites run:|  passing tests:|  known divergences|  unexpected)' "$log" \
+          >> "$GITHUB_STEP_SUMMARY" || true
+
+    - name: Compose failure report
+      if: steps.perm.outputs.failed == '1'
+      run: |
+        set -euo pipefail
+        WS="$GITHUB_WORKSPACE"
+        perm="${{ matrix.permutation }}"
+        BODY="$RUNNER_TEMP/perm-body.md"
+        {
+          echo "Nightly SQLite permutation suite failed in **${perm}**."
+          echo ""
+          echo "Full log is attached as the \`nightly-sqlite-perm-${perm}\` artifact on the run."
+          echo ""
+          echo "Reproduce locally:"
+          echo '```bash'
+          echo "mkdir -p build-perm && cd build-perm"
+          echo "../configure --enable-memsys5"
+          echo "make -j\$(nproc) DOLTLITE_SPLIT_TEST_COMPILE=1 testfixture"
+          echo "cd .."
+          echo "PERM_JOBS=\$(nproc) bash test/run_testfixture_permutation.sh ${perm} build-perm/testfixture"
+          echo '```'
+          echo ""
+          echo "Last 80 lines of the log:"
+          echo ""
+          echo '```'
+          tail -n 80 "$WS/suite-artifacts/perm-${perm}/run.log" 2>/dev/null || echo "(no log)"
+          echo '```'
+        } > "$BODY"
+        cat "$BODY"
+
+    - name: Upload permutation log
+      if: steps.perm.outputs.failed == '1'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-sqlite-perm-${{ matrix.permutation }}
+        path: suite-artifacts/perm-${{ matrix.permutation }}/
+        if-no-files-found: warn
+        retention-days: 14
+
+    - name: Report failure as GitHub issue
+      if: steps.perm.outputs.failed == '1'
+      uses: ./.github/actions/report-failure-issue
+      with:
+        label: nightly-sqlite-perm-${{ matrix.permutation }}
+        title: "Nightly SQLite permutation failure: ${{ matrix.permutation }}"
+        body-file: ${{ runner.temp }}/perm-body.md
+        token: ${{ secrets.GITHUB_TOKEN }}
+        label-description: Nightly SQLite permutation test failure
+
+    - name: Fail the job if permutation failed
+      if: steps.perm.outputs.failed == '1'
+      run: |
+        echo "::error::nightly SQLite permutation failure in ${{ matrix.permutation }}"
+        exit 1
+
+  debug-memdebug:
+    name: SQLITE_DEBUG + SQLITE_MEMDEBUG (memsys2)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.job == 'all' ||
+      inputs.job == 'debug-memdebug'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/install-apt-deps.sh \
+          build-essential tcl-dev zlib1g-dev python3
+
+    - name: Build and run SQLITE_DEBUG + SQLITE_MEMDEBUG suite
+      id: memdebug
+      run: |
+        set -uo pipefail
+        WS="$GITHUB_WORKSPACE"
+        outdir="$WS/suite-artifacts/debug-memdebug"
+        mkdir -p "$outdir"
+        log="$outdir/run.log"
+        if DEBUG_MEMDEBUG_JOBS="$(nproc)" \
+           bash "$WS/test/run_nightly_debug_memdebug.sh" "$WS/build-debug-memdebug" \
+             2>&1 | tee "$log"; then
+          echo "failed=" >> "$GITHUB_OUTPUT"
+        else
+          echo "failed=1" >> "$GITHUB_OUTPUT"
+        fi
+        grep -E '^(Verified Makefile|fuzzcheck:|Native C summary:|=== debug-memdebug|  passing tests:|  known divergences|  unexpected)' "$log" \
+          >> "$GITHUB_STEP_SUMMARY" || true
+
+    - name: Compose failure report
+      if: steps.memdebug.outputs.failed == '1'
+      run: |
+        set -euo pipefail
+        WS="$GITHUB_WORKSPACE"
+        BODY="$RUNNER_TEMP/memdebug-body.md"
+        {
+          echo "Nightly **SQLITE_DEBUG + SQLITE_MEMDEBUG (memsys2)** suite failed."
+          echo ""
+          echo "Full log is attached as the \`nightly-sqlite-debug-memdebug\` artifact on the run."
+          echo ""
+          echo "Reproduce locally:"
+          echo '```bash'
+          echo "DEBUG_MEMDEBUG_JOBS=\$(nproc) bash test/run_nightly_debug_memdebug.sh build-debug-memdebug"
+          echo '```'
+          echo ""
+          echo "Last 80 lines of the log:"
+          echo ""
+          echo '```'
+          tail -n 80 "$WS/suite-artifacts/debug-memdebug/run.log" 2>/dev/null || echo "(no log)"
+          echo '```'
+        } > "$BODY"
+        cat "$BODY"
+
+    - name: Upload debug-memdebug log
+      if: steps.memdebug.outputs.failed == '1'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-sqlite-debug-memdebug
+        path: suite-artifacts/debug-memdebug/
+        if-no-files-found: warn
+        retention-days: 14
+
+    - name: Report failure as GitHub issue
+      if: steps.memdebug.outputs.failed == '1'
+      uses: ./.github/actions/report-failure-issue
+      with:
+        label: nightly-sqlite-debug-memdebug
+        title: "Nightly SQLite SQLITE_DEBUG + SQLITE_MEMDEBUG failure"
+        body-file: ${{ runner.temp }}/memdebug-body.md
+        token: ${{ secrets.GITHUB_TOKEN }}
+        label-description: Nightly SQLITE_DEBUG + SQLITE_MEMDEBUG suite failure
+
+    - name: Fail the job if debug-memdebug failed
+      if: steps.memdebug.outputs.failed == '1'
+      run: |
+        echo "::error::nightly SQLITE_DEBUG + SQLITE_MEMDEBUG suite failed"
+        exit 1
+
+  alt-configs:
+    name: alt-${{ matrix.config.name }}
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.job == 'all' ||
+      inputs.job == 'alt-configs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - name: update-delete-limit
+            cppflags: "-DSQLITE_ENABLE_UPDATE_DELETE_LIMIT=1"
+          - name: secure-delete
+            cppflags: "-DSQLITE_SECURE_DELETE=1"
+          - name: unlock-notify
+            cppflags: "-DSQLITE_ENABLE_UNLOCK_NOTIFY=1"
+          - name: no-lookaside
+            cppflags: "-DSQLITE_DEFAULT_LOOKASIDE=0,0"
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/install-apt-deps.sh \
+          build-essential tcl-dev zlib1g-dev python3
+
+    - name: Build and test ${{ matrix.config.name }}
+      id: alt
+      env:
+        CFG_NAME: ${{ matrix.config.name }}
+        CFG_CPPFLAGS: ${{ matrix.config.cppflags }}
+      run: |
+        set -uo pipefail
+        WS="$GITHUB_WORKSPACE"
+        outdir="$WS/suite-artifacts/alt-$CFG_NAME"
+        mkdir -p "$outdir"
+        log="$outdir/run.log"
+        rc=0
+
+        (
+          set -euo pipefail
+          echo "=== Configuring $CFG_NAME ($CFG_CPPFLAGS) ==="
+          mkdir -p "$WS/build-alt-$CFG_NAME"
+          cd "$WS/build-alt-$CFG_NAME"
+          TCL_CONFIG=$(find /usr/lib -name tclConfig.sh -print -quit 2>/dev/null || true)
+          if [ -n "$TCL_CONFIG" ]; then
+            "$WS/configure" --with-tcl="$(dirname "$TCL_CONFIG")" \
+              CFLAGS="-O2 -g -Werror" CPPFLAGS="$CFG_CPPFLAGS"
+          else
+            "$WS/configure" \
+              CFLAGS="-O2 -g -Werror" CPPFLAGS="$CFG_CPPFLAGS"
+          fi
+
+          echo "=== Building doltlite, libdoltlite.a, fuzzcheck-doltlite, doltlite_regression_test_c (-Werror) ==="
+          make -j"$(nproc)" doltlite libdoltlite.a fuzzcheck-doltlite doltlite_regression_test_c
+
+          echo "=== Building testfixture ($CFG_CPPFLAGS) ==="
+          make -j"$(nproc)" DOLTLITE_SPLIT_TEST_COMPILE=1 \
+            CFLAGS="-O2 -g $CFG_CPPFLAGS" testfixture
+
+          echo "=== Running doltlite_regression_test_c all ==="
+          ./doltlite_regression_test_c all
+
+          echo "=== Running fuzzcheck-doltlite (--native-malloc fuzzdata1.db) ==="
+          ./fuzzcheck-doltlite --native-malloc "$WS/test/fuzzdata1.db"
+
+          echo "=== Running testfixture smoke ==="
+          TESTFIXTURE_JOBS="$(nproc)" \
+            bash "$WS/test/run_testfixture.sh" "alt-$CFG_NAME smoke" 180 \
+              select1 select2 delete update join where index insert trigger1
+        ) 2>&1 | tee "$log"
+        rc="${PIPESTATUS[0]}"
+
+        if [ "$rc" -eq 0 ]; then
+          echo "failed=" >> "$GITHUB_OUTPUT"
+        else
+          echo "failed=1" >> "$GITHUB_OUTPUT"
+        fi
+        grep -E '^(Results:|fuzzcheck:|=== alt-|  passing tests:|  known divergences|  unexpected)' "$log" \
+          >> "$GITHUB_STEP_SUMMARY" || true
+
+    - name: Compose failure report
+      if: steps.alt.outputs.failed == '1'
+      run: |
+        set -euo pipefail
+        WS="$GITHUB_WORKSPACE"
+        cfg="${{ matrix.config.name }}"
+        flags="${{ matrix.config.cppflags }}"
+        BODY="$RUNNER_TEMP/alt-body.md"
+        {
+          echo "Nightly SQLite alternate-config build/test failed in **${cfg}** (\`${flags}\`)."
+          echo ""
+          echo "Full log is attached as the \`nightly-sqlite-alt-${cfg}\` artifact on the run."
+          echo ""
+          echo "Reproduce locally:"
+          echo '```bash'
+          echo "mkdir -p build-alt-${cfg} && cd build-alt-${cfg}"
+          echo "../configure CFLAGS=\"-O2 -g -Werror\" CPPFLAGS=\"${flags}\""
+          echo "make -j\$(nproc) doltlite libdoltlite.a fuzzcheck-doltlite doltlite_regression_test_c"
+          echo "make -j\$(nproc) DOLTLITE_SPLIT_TEST_COMPILE=1 CFLAGS=\"-O2 -g ${flags}\" testfixture"
+          echo "./doltlite_regression_test_c all"
+          echo "./fuzzcheck-doltlite --native-malloc ../test/fuzzdata1.db"
+          echo "TESTFIXTURE_JOBS=\$(nproc) bash ../test/run_testfixture.sh \"alt-${cfg} smoke\" 180 select1 select2 delete update join where index insert trigger1"
+          echo '```'
+          echo ""
+          echo "Last 80 lines of the log:"
+          echo ""
+          echo '```'
+          tail -n 80 "$WS/suite-artifacts/alt-${cfg}/run.log" 2>/dev/null || echo "(no log)"
+          echo '```'
+        } > "$BODY"
+        cat "$BODY"
+
+    - name: Upload alt-config log
+      if: steps.alt.outputs.failed == '1'
+      uses: actions/upload-artifact@v4
+      with:
+        name: nightly-sqlite-alt-${{ matrix.config.name }}
+        path: suite-artifacts/alt-${{ matrix.config.name }}/
+        if-no-files-found: warn
+        retention-days: 14
+
+    - name: Report failure as GitHub issue
+      if: steps.alt.outputs.failed == '1'
+      uses: ./.github/actions/report-failure-issue
+      with:
+        label: nightly-sqlite-alt-${{ matrix.config.name }}
+        title: "Nightly SQLite alt-config failure: ${{ matrix.config.name }}"
+        body-file: ${{ runner.temp }}/alt-body.md
+        token: ${{ secrets.GITHUB_TOKEN }}
+        label-description: Nightly SQLite alternate compile-config failure
+
+    - name: Fail the job if alt-config failed
+      if: steps.alt.outputs.failed == '1'
+      run: |
+        echo "::error::nightly SQLite alt-config failure in ${{ matrix.config.name }}"
+        exit 1
+
+  # A red or cancelled night must never be silent. Specific failures above
+  # cut their own issues; this catches setup/build failures before a reporter
+  # arms, or cancelled jobs while the run survives.
+  watchdog:
+    needs: [permutations-build, permutations, debug-memdebug, alt-configs]
+    if: failure() || cancelled()
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - name: Skip when a step-level reporter already covered this run
+      id: sibling
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        started=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" --jq .run_started_at)
+        covered=0
+        n=$(gh api -X GET "repos/${{ github.repository }}/issues" \
+              -f state=all -f per_page=50 -f sort=updated -f direction=desc \
+            | jq --arg p "nightly-sqlite-" --arg t "$started" --arg w "nightly-sqlite-suites-watchdog" \
+                '[.[] | select([.labels[].name] | any(startswith($p) and . != $w)) | select(.updated_at >= $t)] | length')
+        [ "${n:-0}" -gt 0 ] && covered=1
+        echo "covered=$covered" >> "$GITHUB_OUTPUT"
+        echo "sibling reporter coverage since $started: covered=$covered"
+    - name: Describe the incident
+      if: steps.sibling.outputs.covered != '1'
+      run: |
+        {
+          echo "The scheduled nightly-sqlite-suites run did not finish green and no step-level reporter covered it."
+          echo ""
+          echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          echo ""
+          echo "If a more specific issue was filed for this night, triage there; this entry exists so no red nightly is silent."
+        } > "$RUNNER_TEMP/watchdog-body.md"
+    - uses: ./.github/actions/report-failure-issue
+      if: steps.sibling.outputs.covered != '1'
+      with:
+        label: nightly-sqlite-suites-watchdog
+        title: "Nightly SQLite suites run did not finish"
+        body-file: ${{ runner.temp }}/watchdog-body.md
+        token: ${{ secrets.GITHUB_TOKEN }}
