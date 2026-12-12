@@ -2251,6 +2251,50 @@ static void testMsdRadixAndOrderBit(void){
   check("msd and bit tests zero leaks", sqlite3_memory_used()==nMemBefore);
 }
 
+/* Regression test for #6503: replaceEntryValue() must handle exact-alias
+** (pVal == e->pVal) and partial-overlap (pVal inside e->pVal) without UB. */
+static void testReplaceValueOverlap(void){
+  ProllyMutMap mm;
+  ProllyMutMapEntry *e = 0;
+  sqlite3_int64 nMemBefore = sqlite3_memory_used();
+  u8 buf[64];
+  int i;
+
+  for(i=0; i<(int)sizeof(buf); i++) buf[i] = (u8)('A' + (i % 26));
+  prollyMutMapInit(&mm, 1);
+
+  check("overlap seed key 1",
+        prollyMutMapInsertGetEntry(&mm, 0, 0, 1, (const u8*)"abcdefgh", 8, &e)==SQLITE_OK
+        && e!=0);
+  check("overlap exact alias same len",
+        prollyMutMapReplaceEntry(&mm, e, e->pVal, e->nVal)==SQLITE_OK
+        && e->nVal==8 && memcmp(e->pVal, "abcdefgh", 8)==0);
+  check("overlap exact alias shrink",
+        prollyMutMapInsertGetEntry(&mm, 0, 0, 1, e->pVal, 4, &e)==SQLITE_OK
+        && e->nVal==4 && memcmp(e->pVal, "abcd", 4)==0);
+
+  check("overlap seed key 2",
+        prollyMutMapInsertGetEntry(&mm, 0, 0, 2, (const u8*)"0123456789", 10, &e)==SQLITE_OK
+        && e!=0);
+  check("overlap partial suffix shift",
+        prollyMutMapReplaceEntry(&mm, e, e->pVal + 3, 6)==SQLITE_OK
+        && e->nVal==6 && memcmp(e->pVal, "345678", 6)==0);
+
+  /* Grow key 2 onto heap (bValHeap=1) and test both exact and partial overlap. */
+  check("overlap grow to heap",
+        prollyMutMapReplaceEntry(&mm, e, buf, (int)sizeof(buf))==SQLITE_OK
+        && e->bValHeap==1 && e->nVal==(int)sizeof(buf));
+  check("overlap heap exact alias",
+        prollyMutMapReplaceEntry(&mm, e, e->pVal, e->nVal)==SQLITE_OK
+        && e->nVal==(int)sizeof(buf) && memcmp(e->pVal, buf, sizeof(buf))==0);
+  check("overlap heap partial shift",
+        prollyMutMapReplaceEntry(&mm, e, e->pVal + 8, 40)==SQLITE_OK
+        && e->nVal==40 && memcmp(e->pVal, buf + 8, 40)==0);
+
+  prollyMutMapFree(&mm);
+  check("overlap tests zero leaks", sqlite3_memory_used()==nMemBefore);
+}
+
 int main(void){
   static const int prefixes[] = {0, 7, 8, 15, 16, 23, 24, 31, 32, 64, 128};
   int i, wide;
@@ -2268,6 +2312,7 @@ int main(void){
   testHashFirstNonStickyAndClearRetain();
   testSqlDeleteOnlySeekAndUniquePrefixHash();
   testMsdRadixAndOrderBit();
+  testReplaceValueOverlap();
   testTwoLevelBlocksRandom50k(1);
   testTwoLevelBlocksRandom50k(0);
   testTwoLevelBlocksOrderedAndKeepSorted();

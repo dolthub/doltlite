@@ -24,6 +24,7 @@ static void test_seq_bump_visible(void){
   dlExecSql(b, "SELECT dolt_commit('-A','-m','init')");
   check("seq_initial_max_id_is_1", dlQueryInt64(b, "SELECT MAX(id) FROM t", -1)==1);
 
+  fflush(NULL);
   pid = fork();
   if( pid==0 ){
     sqlite3 *c = 0;
@@ -34,7 +35,7 @@ static void test_seq_bump_visible(void){
     dlExecSql(c, "INSERT INTO t(v) VALUES('c5')");
     dlExecSql(c, "SELECT dolt_commit('-A','-m','child bump')");
     sqlite3_close(c);
-    _exit(0);
+    exit(0);
   }
   waitpid(pid, &status, 0);
   check("seq_child_exited_ok", WIFEXITED(status) && WEXITSTATUS(status)==0);
@@ -70,6 +71,7 @@ static void test_new_seq_visible(void){
   check("newseq_initial_no_sequences",
         dlQueryInt64(b, "SELECT COUNT(*) FROM other", -1)==1);
 
+  fflush(NULL);
   pid = fork();
   if( pid==0 ){
     sqlite3 *c = 0;
@@ -80,7 +82,7 @@ static void test_new_seq_visible(void){
     dlExecSql(c, "INSERT INTO t(v) VALUES('c3')");
     dlExecSql(c, "SELECT dolt_commit('-A','-m','add seq table')");
     sqlite3_close(c);
-    _exit(0);
+    exit(0);
   }
   waitpid(pid, &status, 0);
   check("newseq_child_exited_ok", WIFEXITED(status) && WEXITSTATUS(status)==0);

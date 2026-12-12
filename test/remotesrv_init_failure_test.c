@@ -152,6 +152,50 @@ static int httpExchangeStatus(int port, const char *zMethod, const char *zPath){
   if( sscanf(zResp, "HTTP/%*d.%*d %d", &status)!=1 ) return -1;
   return status;
 }
+
+static int httpConnectSendPartial(int port, const char *zPart){
+  int fd;
+  struct sockaddr_in sa;
+  size_t n = strlen(zPart);
+  size_t sent = 0;
+  fd = socket(AF_INET, SOCK_STREAM, 0);
+  if( fd<0 ) return -1;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sa.sin_port = htons((unsigned short)port);
+  if( connect(fd, (struct sockaddr*)&sa, sizeof(sa))!=0 ){
+    close(fd);
+    return -1;
+  }
+  while( sent<n ){
+    ssize_t w = send(fd, zPart + sent, n - sent, 0);
+    if( w<=0 ){ close(fd); return -1; }
+    sent += (size_t)w;
+  }
+  return fd;
+}
+
+static int httpFinishAndReadStatus(int fd, const char *zRest){
+  char zResp[512];
+  size_t n = strlen(zRest), sent = 0;
+  int nRead = 0, status = -1;
+  while( sent<n ){
+    ssize_t w = send(fd, zRest + sent, n - sent, 0);
+    if( w<=0 ){ close(fd); return -1; }
+    sent += (size_t)w;
+  }
+  shutdown(fd, SHUT_WR);
+  while( nRead < (int)sizeof(zResp)-1 ){
+    ssize_t r = recv(fd, zResp + nRead, sizeof(zResp) - 1 - (size_t)nRead, 0);
+    if( r<=0 ) break;
+    nRead += (int)r;
+  }
+  close(fd);
+  zResp[nRead] = '\0';
+  sscanf(zResp, "HTTP/%*d.%*d %d", &status);
+  return status;
+}
 #endif
 
 int main(void){
@@ -471,6 +515,26 @@ int main(void){
               httpExchangeStatus(port, "GET", "/app.db/root")==200);
         check("canonical_app_db_creates_one_cache_entry",
               doltliteRemoteSrvDbCacheCountForTest(pSrv)==1);
+
+        /* Split-write pending connections exercise both i < nPending (swap)
+        ** and i == nPending (skip self-assignment) in serverLoop() (#6503). */
+        {
+          int fd1 = httpConnectSendPartial(port, "GET /app.db/root ");
+          int fd2 = httpConnectSendPartial(port, "GET /app.db/root ");
+          check("split_pending_connects_ok", fd1>=0 && fd2>=0);
+          if( fd1>=0 && fd2>=0 ){
+            const char *zTail = "HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+            usleep(20000);
+            check("split_pending_first_200",
+                  httpFinishAndReadStatus(fd1, zTail)==200);
+            usleep(20000);
+            check("split_pending_second_200",
+                  httpFinishAndReadStatus(fd2, zTail)==200);
+          }else{
+            if( fd1>=0 ) close(fd1);
+            if( fd2>=0 ) close(fd2);
+          }
+        }
 
         if( access(zUpperFile, F_OK)==0 ){
           check("mixed_case_App_db_200",

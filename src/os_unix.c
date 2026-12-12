@@ -5012,8 +5012,15 @@ static int unixPresRefPid = 0;
 
 static void unixPresRefResetFork(int curPid){
   if( unixPresRefPid!=curPid ){
-    /* After fork(), do not close parent fds or free parent-owned handles;
-    ** discard table state so the child acquires its own OS locks cleanly. */
+    /* After fork(), do not close parent fds or unlock parent OS locks;
+    ** free the child's COW table allocations so it acquires its own cleanly. */
+    int i;
+    for(i=0; i<nUnixPresRef; i++){
+      sqlite3_free(aUnixPresRef[i].zPath);
+      sqlite3_free(aUnixPresRef[i].zBranch);
+      sqlite3_free(aUnixPresRef[i].zOwnedLock);
+    }
+    sqlite3_free(aUnixPresRef);
     aUnixPresRef = 0;
     nUnixPresRef = 0;
     nUnixPresRefAlloc = 0;
