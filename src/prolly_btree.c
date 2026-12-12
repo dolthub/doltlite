@@ -930,6 +930,9 @@ static int prollyBtreeCursor(
   }
 
   pCur->curIntKey = (pTE->flags & BTREE_INTKEY) ? 1 : 0;
+  if( (pKeyInfo==0)!=pCur->curIntKey ){
+    return SQLITE_CORRUPT_PGNO(iTable);
+  }
   if( !pCur->curIntKey ){
     if( pTE->tableRootKnown ){
       pCur->isTableRoot = pTE->isTableRoot ? 1 : 0;

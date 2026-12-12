@@ -564,16 +564,16 @@ static int csAcquireGraphFileLockEx(
 }
 
 static int csLockForReplacementProof(ChunkStore *cs, int *pAcquired){
-  int rc;
+  int rc = SQLITE_OK;
   *pAcquired = 0;
   if( cs->lockDepth>0 ) return SQLITE_OK;
-  if( cs->pLockMutex && sqlite3_mutex_try(cs->pLockMutex)!=SQLITE_OK ){
-    return SQLITE_BUSY;
-  }
-  rc = csAcquireGraphFileLockEx(cs, 0, 0);
-  if( rc==SQLITE_OK ){
-    cs->lockDepth = 1;
-    *pAcquired = 1;
+  if( cs->pLockMutex ) sqlite3_mutex_enter(cs->pLockMutex);
+  if( cs->lockDepth==0 ){
+    rc = csAcquireGraphFileLockEx(cs, 0, 0);
+    if( rc==SQLITE_OK ){
+      cs->lockDepth = 1;
+      *pAcquired = 1;
+    }
   }
   if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
   return rc;
@@ -813,9 +813,7 @@ int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
     cs->bLockProbeHit = 1;
     return SQLITE_BUSY;
   }
-  if( cs->pLockMutex && sqlite3_mutex_try(cs->pLockMutex)!=SQLITE_OK ){
-    return SQLITE_BUSY;
-  }
+  if( cs->pLockMutex ) sqlite3_mutex_enter(cs->pLockMutex);
   if( cs->lockDepth > 0 ){
     cs->lockDepth++;
     if( cs->nOuterLockHold && cs->lockDepth==1+cs->nOuterLockHold ){

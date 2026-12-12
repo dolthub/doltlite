@@ -994,10 +994,12 @@ static int dumpValidateDependencies(DlDump *p, Table *table){
     sqlite3WalkExpr(w,trigger->pWhen);
     for(step=trigger->step_list; step && !parse.rc; step=step->pNext){
       Upsert *upsert;
-      Select select;
-      memset(&select,0,sizeof(select));
-      select.pSrc = step->pSrc;
-      sqlite3WalkSelect(w,&select);
+      if( step->pSrc ){
+        Select select;
+        memset(&select,0,sizeof(select));
+        select.pSrc = step->pSrc;
+        sqlite3WalkSelect(w,&select);
+      }
       sqlite3WalkSelect(w,step->pSelect);
       sqlite3WalkExpr(w,step->pWhere);
       sqlite3WalkExprList(w,step->pExprList);
