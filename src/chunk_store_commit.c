@@ -711,9 +711,11 @@ static int csCommitPrepareTail(
         i64 nTailBytes = nNeed>CS_ZERO_TAIL_SMALL_COMMIT
                        ? (i64)CS_ZERO_TAIL_MEDIUM_BYTES
                        : (i64)CS_ZERO_TAIL_BYTES;
-        i64 iZeroEnd = pendingStart<=LARGEST_INT64-nTailBytes
-                     ? pendingStart + nTailBytes : 0;
-        if( (iZeroEnd & ~(i64)4095) >= pendingStart + nNeed + 512*1024 ){
+        i64 iWriteEnd = pendingStart<=LARGEST_INT64-nNeed
+                      ? pendingStart + nNeed : 0;
+        i64 iZeroEnd = (iWriteEnd>0 && iWriteEnd<=LARGEST_INT64-nTailBytes)
+                     ? iWriteEnd + nTailBytes : 0;
+        if( iZeroEnd>0 && (iZeroEnd & ~(i64)4095) >= iWriteEnd + 512*1024 ){
           iZeroEnd &= ~(i64)4095;
         }
         if( iZeroEnd<=0 || !csZeroFillWithinLimit(iZeroEnd) ){
@@ -1164,7 +1166,7 @@ static int csCommitWithBusyHandler(
     rc = SQLITE_OK;
   }else{
     rc = csCommitToFile(cs, xBusy, pBusyArg, retryBusy, knownPhysSize,
-                        bCoalesce || acquiredLock);
+                        bCoalesce || acquiredLock || retryBusy);
   }
   if( acquiredLock ) chunkStoreUnlock(cs);
   return rc;

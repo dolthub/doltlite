@@ -228,6 +228,52 @@
 # define osGetpid(X) (pid_t)getpid()
 #endif
 
+#ifdef DOLTLITE_PROLLY
+/*
+** Cache getpid() in user space and invalidate in forked children via
+** pthread_atfork() so hot lock/open/presence checks avoid repeated
+** getpid() syscalls while remaining fork-safe.
+*/
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__) && !OS_VXWORKS
+static pthread_once_t doltliteAtforkOnce = PTHREAD_ONCE_INIT;
+static pid_t doltliteCachedPid = 0;
+static int doltliteAtforkOk = 0;
+
+static void doltliteCachedPidChildReset(void){
+  doltliteCachedPid = 0;
+}
+
+static void doltliteRegisterAtfork(void){
+  if( pthread_atfork(0, 0, doltliteCachedPidChildReset)==0 ){
+    doltliteAtforkOk = 1;
+  }
+}
+
+static pid_t doltliteOsCachedPid(void){
+#if SQLITE_ATOMIC_INTRINSICS
+  pid_t pid = __atomic_load_n(&doltliteCachedPid, __ATOMIC_RELAXED);
+#else
+  pid_t pid = doltliteCachedPid;
+#endif
+  if( pid!=0 ) return pid;
+  pthread_once(&doltliteAtforkOnce, doltliteRegisterAtfork);
+  pid = osGetpid(0);
+  if( doltliteAtforkOk ){
+#if SQLITE_ATOMIC_INTRINSICS
+    __atomic_store_n(&doltliteCachedPid, pid, __ATOMIC_RELAXED);
+#else
+    doltliteCachedPid = pid;
+#endif
+  }
+  return pid;
+}
+#else
+static pid_t doltliteOsCachedPid(void){
+  return osGetpid(0);
+}
+#endif
+#endif
+
 /*
 ** Only set the lastErrno if the error code is a real error and not
 ** a normal expected return code of SQLITE_BUSY or SQLITE_OK
@@ -1834,7 +1880,7 @@ static int unixGraphLock(unixFile *pFile, int bLock){
   unixInodeInfo *pInode = pFile->pInode;
   struct flock lock;
   int rc = SQLITE_OK;
-  int pid = osGetpid(0);
+  int pid = (int)doltliteOsCachedPid();
   if( !pInode ) return SQLITE_NOTFOUND;
   sqlite3_mutex_enter(pInode->pLockMutex);
   if( pInode->pGraphLock && pInode->graphLockPid!=pid ){
@@ -4812,7 +4858,7 @@ int sqlite3OsDoltliteUnlockWithGuard(
 #endif
   pInode = pPub->pInode;
   if( pInode==0 || pInode!=pGuard->pInode ) return SQLITE_NOTFOUND;
-  pid = osGetpid(0);
+  pid = (int)doltliteOsCachedPid();
 
   sqlite3_mutex_enter(pInode->pLockMutex);
   if( pPub->eFileLock<=SHARED_LOCK
@@ -4933,7 +4979,7 @@ int doltliteOsFileIdent(sqlite3_file *id, DoltliteFileIdent *pOut){
   pOut->ctimeSec = (i64)st.st_ctime;
   pOut->ctimeNsec = 0;
 #endif
-  pOut->pid = (int)osGetpid(0);
+  pOut->pid = (int)doltliteOsCachedPid();
   unixEnterMutex();
   pOut->bHasLivePeer = (pFile->pInode!=0 && pFile->pInode->nRef>=2);
   unixLeaveMutex();
@@ -5030,7 +5076,7 @@ int doltliteOsPresenceTryJoin(
   sqlite3_mutex *pMtx;
   int idx, curPid, bJoined = 0;
   if( !pVfs || !zPath || !zBranch ) return 0;
-  curPid = (int)osGetpid(0);
+  curPid = (int)doltliteOsCachedPid();
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
   sqlite3_mutex_enter(pMtx);
   unixPresRefResetFork(curPid);
@@ -5054,7 +5100,7 @@ int doltliteOsPresenceRegister(
   sqlite3_mutex *pMtx;
   int idx, curPid, bAlreadyHeld = 0;
   if( !pVfs || !zPath || !zBranch || !pHolderFile ) return 0;
-  curPid = (int)osGetpid(0);
+  curPid = (int)doltliteOsCachedPid();
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
   sqlite3_mutex_enter(pMtx);
   unixPresRefResetFork(curPid);
@@ -5111,7 +5157,7 @@ void doltliteOsPresenceRelease(
   int idx, curPid;
   *pbReleaseOs = (pHolderFile!=0);
   if( !pVfs || !zPath || !zBranch ) return;
-  curPid = (int)osGetpid(0);
+  curPid = (int)doltliteOsCachedPid();
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
   sqlite3_mutex_enter(pMtx);
   unixPresRefResetFork(curPid);
@@ -5179,7 +5225,7 @@ int doltliteOsPresenceCheckLocal(
   *pbHandled = 0;
   *pbInUse = 0;
   if( !pVfs || !zPath || !zBranch ) return SQLITE_OK;
-  curPid = (int)osGetpid(0);
+  curPid = (int)doltliteOsCachedPid();
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
   sqlite3_mutex_enter(pMtx);
   unixPresRefResetFork(curPid);
@@ -7485,10 +7531,17 @@ static int unixOpen(
   ** the same instant might all reset the PRNG.  But multiple resets
   ** are harmless.
   */
+#ifdef DOLTLITE_PROLLY
+  if( AtomicLoad(&randomnessPid)!=doltliteOsCachedPid() ){
+    AtomicStore(&randomnessPid, doltliteOsCachedPid());
+    sqlite3_randomness(0,0);
+  }
+#else
   if( AtomicLoad(&randomnessPid)!=osGetpid(0) ){
     AtomicStore(&randomnessPid, osGetpid(0));
     sqlite3_randomness(0,0);
   }
+#endif
   memset(p, 0, sizeof(unixFile));
 
 #ifdef SQLITE_ASSERT_NO_FILES
