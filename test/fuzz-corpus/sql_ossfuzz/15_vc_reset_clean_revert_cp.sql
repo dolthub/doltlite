@@ -1,0 +1,16 @@
+CREATE TABLE t1(id INT PRIMARY KEY, v INT);
+INSERT INTO t1 VALUES(1,1);
+SELECT dolt_commit('-A','-m','c1');
+INSERT INTO t1 VALUES(2,2);
+SELECT dolt_commit('-A','-m','c2');
+SELECT dolt_checkout('-b','cp');
+INSERT INTO t1 VALUES(3,3);
+SELECT dolt_commit('-A','-m','c3');
+SELECT dolt_checkout('main');
+SELECT dolt_cherry_pick('cp');
+SELECT dolt_revert('HEAD');
+CREATE TABLE scratch(x INT);
+SELECT dolt_clean();
+INSERT INTO t1 VALUES(9,9);
+SELECT dolt_reset('--hard','HEAD');
+SELECT * FROM t1;

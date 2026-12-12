@@ -1,0 +1,15 @@
+CREATE TABLE t1(id INT PRIMARY KEY, a INT);
+INSERT INTO t1 VALUES(1,10);
+SELECT dolt_commit('-A','-m','c1');
+SELECT dolt_checkout('-b','s1');
+ALTER TABLE t1 ADD COLUMN b TEXT DEFAULT 'd';
+UPDATE t1 SET b='hi' WHERE id=1;
+SELECT dolt_commit('-A','-m','add b');
+SELECT dolt_checkout('main');
+ALTER TABLE t1 ADD COLUMN c REAL DEFAULT 0.5;
+SELECT dolt_commit('-A','-m','add c');
+SELECT * FROM dolt_schema_diff('main','s1');
+SELECT * FROM dolt_patch('main','s1');
+SELECT dolt_merge('s1');
+SELECT * FROM dolt_schema_conflicts;
+SELECT * FROM t1;

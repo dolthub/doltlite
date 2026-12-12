@@ -1,0 +1,15 @@
+CREATE TABLE t1(id INT PRIMARY KEY, v TEXT);
+INSERT INTO t1 VALUES(1,'a');
+SELECT dolt_commit('-A','-m','c1');
+SELECT dolt_tag('v1','HEAD','-m','release 1');
+SELECT dolt_checkout('-b','topic');
+INSERT INTO t1 VALUES(2,'b');
+SELECT dolt_commit('-A','-m','topic1');
+SELECT dolt_checkout('main');
+INSERT INTO t1 VALUES(3,'c');
+SELECT dolt_commit('-A','-m','main2');
+SELECT dolt_checkout('topic');
+SELECT dolt_rebase('main');
+SELECT * FROM dolt_tags;
+SELECT dolt_gc();
+SELECT * FROM dolt_log;

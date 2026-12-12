@@ -1,0 +1,12 @@
+CREATE TABLE docs(id INT PRIMARY KEY, j TEXT);
+INSERT INTO docs VALUES(1,'{"a":1,"b":{"x":10,"y":20},"arr":[1,2]}');
+SELECT dolt_commit('-A','-m','base json');
+SELECT dolt_checkout('-b','jb');
+UPDATE docs SET j='{"a":1,"b":{"x":10,"y":99},"arr":[1,2,3]}' WHERE id=1;
+SELECT dolt_commit('-A','-m','jb json');
+SELECT dolt_checkout('main');
+UPDATE docs SET j='{"a":2,"b":{"x":10,"y":20},"arr":[1,2]}' WHERE id=1;
+SELECT dolt_commit('-A','-m','main json');
+SELECT * FROM dolt_json_diff('{"a":1,"b":2}','{"a":1,"b":3,"c":4}');
+SELECT dolt_merge('jb');
+SELECT * FROM docs;

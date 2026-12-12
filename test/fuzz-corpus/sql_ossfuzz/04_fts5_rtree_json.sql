@@ -1,0 +1,11 @@
+CREATE VIRTUAL TABLE ft USING fts5(title, body);
+INSERT INTO ft VALUES('hello world','sqlite doltlite fts5 full text search');
+INSERT INTO ft VALUES('prolly tree','content addressed btree storage engine');
+SELECT title, bm25(ft) FROM ft WHERE ft MATCH 'doltlite OR prolly';
+CREATE VIRTUAL TABLE rt USING rtree(id, minX, maxX, minY, maxY);
+INSERT INTO rt VALUES(1, 0.0, 10.0, 0.0, 10.0),(2, 5.0, 15.0, 5.0, 15.0);
+SELECT id FROM rt WHERE minX<=6 AND maxX>=4;
+CREATE TABLE j(id INT PRIMARY KEY, doc TEXT);
+INSERT INTO j VALUES(1, json_object('a',1,'b',json_array(2,3),'c',json_object('nested','yes')));
+SELECT json_extract(doc,'$.b[1]'), json_patch(doc,'{"a":9,"d":true}'), json_type(jsonb(doc)) FROM j;
+SELECT key, value FROM j, json_tree(j.doc);

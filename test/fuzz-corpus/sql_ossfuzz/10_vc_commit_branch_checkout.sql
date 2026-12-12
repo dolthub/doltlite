@@ -1,0 +1,15 @@
+CREATE TABLE t1(id INT PRIMARY KEY, v TEXT);
+INSERT INTO t1 VALUES(1,'a'),(2,'b');
+SELECT dolt_add('-A');
+SELECT dolt_commit('-m','init');
+SELECT dolt_branch('feat');
+SELECT dolt_checkout('feat');
+INSERT INTO t1 VALUES(3,'c');
+UPDATE t1 SET v='A' WHERE id=1;
+SELECT dolt_commit('-A','-m','feat work');
+SELECT * FROM dolt_branches;
+SELECT * FROM dolt_log;
+SELECT * FROM dolt_status;
+SELECT dolt_hashof('HEAD'), dolt_hashof('main');
+SELECT dolt_checkout('main');
+SELECT * FROM t1;

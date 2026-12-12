@@ -1,0 +1,15 @@
+CREATE TABLE t1(a INT PRIMARY KEY, b TEXT);
+CREATE INDEX i1 ON t1(b);
+INSERT INTO t1 VALUES(1,'one'),(2,'two'),(3,'three');
+PRAGMA table_info(t1);
+PRAGMA index_list(t1);
+PRAGMA integrity_check;
+PRAGMA quick_check;
+PRAGMA foreign_key_check;
+ANALYZE;
+REINDEX;
+ATTACH ':memory:' AS aux;
+CREATE TABLE aux.s(x INT);
+INSERT INTO aux.s SELECT a FROM main.t1;
+DETACH aux;
+VACUUM;
