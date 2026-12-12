@@ -3315,6 +3315,192 @@ static void testWave5VdbeEphemeralAndOpColumn(void){
   dlTestRemoveDb(zDb);
 }
 
+static void testWave7DiffAndStagingPool(void){
+  int eq = -1;
+  int rc;
+
+  /* 1. diffRecordsEqualFieldwise fast mismatch & cross-width int & corrupt paths */
+  {
+    /* Same header: last-byte mismatch vs earlier-byte mismatch */
+    static const u8 rSameA[]     = { 4, 1, 17, 1, 10, 'x', 'y', 5 };
+    static const u8 rSameEnd[]   = { 4, 1, 17, 1, 10, 'x', 'y', 6 };
+    static const u8 rSameMid[]   = { 4, 1, 17, 1, 10, 'z', 'y', 5 };
+    /* Cross-width ints: st=8(0), st=9(1), st=1(1B), st=2(2B) */
+    static const u8 rIntZero8[]  = { 3, 8, 15, 'a' };
+    static const u8 rIntZero1[]  = { 3, 1, 15, 0, 'a' };
+    static const u8 rIntOne9[]   = { 3, 9, 15, 'a' };
+    static const u8 rIntOne2[]   = { 3, 2, 15, 0, 1, 'a' };
+    static const u8 rIntOne2B[]  = { 3, 2, 15, 0, 1, 'b' };
+    static const u8 rIntTwo1[]   = { 3, 1, 15, 2, 'a' };
+    /* Trailing absent fields: short vs long with NULL / non-NULL / diff payload */
+    static const u8 rShortA[]    = { 3, 1, 15, 7, 'a' };
+    static const u8 rLongNullA[] = { 4, 1, 15, 0, 7, 'a' };
+    static const u8 rLongNullB[] = { 4, 1, 15, 0, 7, 'b' };
+    static const u8 rLongNonN[]  = { 4, 1, 15, 1, 7, 'a', 99 };
+    /* Corrupt records on !bValidateOnDiff path */
+    static const u8 rBadStA[]    = { 2, 10 };
+    static const u8 rBadStB[]    = { 2, 11 };
+    static const u8 rBadTrailA[] = { 4, 1, 15, 10, 7, 'a' };
+    static const u8 rBadTrailB[] = { 4, 1, 15, 11, 7, 'a' };
+    static const u8 rBadExtraB[] = { 3, 1, 15, 7, 'a', 0xee };
+
+    rc = prollyValuesInterchangeable(rSameA, sizeof(rSameA),
+                                     rSameEnd, sizeof(rSameEnd), 0, 0, 0, &eq);
+    check("w7diff: same hdr last-byte neq", rc==SQLITE_OK && eq==0);
+    rc = prollyValuesInterchangeable(rSameA, sizeof(rSameA),
+                                     rSameMid, sizeof(rSameMid), 0, 0, 0, &eq);
+    check("w7diff: same hdr mid-byte neq", rc==SQLITE_OK && eq==0);
+
+    rc = prollyValuesInterchangeable(rIntZero8, sizeof(rIntZero8),
+                                     rIntZero1, sizeof(rIntZero1), 0, 0, 0, &eq);
+    check("w7diff: cross-width int 0 eq", rc==SQLITE_OK && eq==1);
+    rc = prollyValuesInterchangeable(rIntOne9, sizeof(rIntOne9),
+                                     rIntOne2, sizeof(rIntOne2), 0, 0, 0, &eq);
+    check("w7diff: cross-width int 1 eq", rc==SQLITE_OK && eq==1);
+    rc = prollyValuesInterchangeable(rIntOne9, sizeof(rIntOne9),
+                                     rIntOne2B, sizeof(rIntOne2B), 0, 0, 0, &eq);
+    check("w7diff: cross-width int eq but text neq", rc==SQLITE_OK && eq==0);
+    rc = prollyValuesInterchangeable(rIntOne9, sizeof(rIntOne9),
+                                     rIntTwo1, sizeof(rIntTwo1), 0, 0, 0, &eq);
+    check("w7diff: cross-width int neq early exit", rc==SQLITE_OK && eq==0);
+    rc = prollyValuesEqual(rIntZero8, sizeof(rIntZero8),
+                           rIntZero1, sizeof(rIntZero1), &eq);
+    check("w7diff: valuesEqual cross-width int 0 eq", rc==SQLITE_OK && eq==1);
+    rc = prollyValuesEqual(rIntOne9, sizeof(rIntOne9),
+                           rIntTwo1, sizeof(rIntTwo1), &eq);
+    check("w7diff: valuesEqual cross-width int neq", rc==SQLITE_OK && eq==0);
+
+    rc = prollyValuesInterchangeable(rShortA, sizeof(rShortA),
+                                     rLongNullB, sizeof(rLongNullB),
+                                     0, w4AbsentAlwaysNull, 0, &eq);
+    check("w7diff: trailing null but payload neq", rc==SQLITE_OK && eq==0);
+    rc = prollyValuesInterchangeable(rLongNullA, sizeof(rLongNullA),
+                                     rShortA, sizeof(rShortA),
+                                     3, w4AbsentAlwaysNull, 0, &eq);
+    check("w7diff: long->short trailing null eq", rc==SQLITE_OK && eq==1);
+    rc = prollyValuesInterchangeable(rLongNullA, sizeof(rLongNullA),
+                                     rShortA, sizeof(rShortA),
+                                     0, 0, 0, &eq);
+    check("w7diff: long->short no callback neq", rc==SQLITE_OK && eq==0);
+    rc = prollyValuesInterchangeable(rShortA, sizeof(rShortA),
+                                     rLongNonN, sizeof(rLongNonN),
+                                     0, w4AbsentAlwaysNull, 0, &eq);
+    check("w7diff: short->long non-null neq", rc==SQLITE_OK && eq==0);
+    rc = prollyValuesInterchangeable(rLongNonN, sizeof(rLongNonN),
+                                     rShortA, sizeof(rShortA),
+                                     3, w4AbsentAlwaysNull, 0, &eq);
+    check("w7diff: long->short non-null neq", rc==SQLITE_OK && eq==0);
+
+    check("w7diff: inter corrupt stA",
+          prollyValuesInterchangeable(rBadStA, sizeof(rBadStA),
+                                      rShortA, sizeof(rShortA), 0, 0, 0, &eq)==SQLITE_CORRUPT);
+    check("w7diff: inter corrupt stB",
+          prollyValuesInterchangeable(rShortA, sizeof(rShortA),
+                                      rBadStB, sizeof(rBadStB), 0, 0, 0, &eq)==SQLITE_CORRUPT);
+    check("w7diff: inter corrupt trailing A",
+          prollyValuesInterchangeable(rBadTrailA, sizeof(rBadTrailA),
+                                      rShortA, sizeof(rShortA),
+                                      0, w4AbsentAlwaysNull, 0, &eq)==SQLITE_CORRUPT);
+    check("w7diff: inter corrupt trailing B",
+          prollyValuesInterchangeable(rShortA, sizeof(rShortA),
+                                      rBadTrailB, sizeof(rBadTrailB),
+                                      0, w4AbsentAlwaysNull, 0, &eq)==SQLITE_CORRUPT);
+    check("w7diff: inter corrupt extra byte",
+          prollyValuesInterchangeable(rLongNullA, sizeof(rLongNullA),
+                                      rBadExtraB, sizeof(rBadExtraB),
+                                      0, w4AbsentAlwaysNull, 0, &eq)==SQLITE_CORRUPT);
+    /* prollyValuesEqual (bValidateOnDiff==1): corrupt trailing header after early diff */
+    {
+      static const u8 rDiffBadTailA[] = { 4, 15, 10, 0, 'a' };
+      static const u8 rDiffGoodB[]    = { 2, 1, 7 };
+      check("w7diff: valuesEqual corrupt tail A after diff",
+            prollyValuesEqual(rDiffBadTailA, sizeof(rDiffBadTailA),
+                              rDiffGoodB, sizeof(rDiffGoodB), &eq)==SQLITE_CORRUPT);
+      check("w7diff: valuesEqual corrupt tail B after diff",
+            prollyValuesEqual(rDiffGoodB, sizeof(rDiffGoodB),
+                              rDiffBadTailA, sizeof(rDiffBadTailA), &eq)==SQLITE_CORRUPT);
+    }
+  }
+
+  /* 2. Reusable file staging segment pool: multi-segment commits, pool reuse,
+  **    pool cap (>4 MiB), heap-limit drain, and leak-free close, plus memdb
+  **    direct 8-byte borrow-pad zero store. */
+  {
+    char zDb[256];
+    sqlite3 *db = 0;
+    sqlite3_int64 memBefore, memAfter;
+    sqlite3_int64 oldSoft;
+
+    snprintf(zDb, sizeof(zDb), "%s/prolly_w7_segpool_%d.db",
+             DOLTLITE_TEST_TMPDIR, (int)getpid());
+    dlTestRemoveDb(zDb);
+    memBefore = sqlite3_memory_used();
+    check("w7seg: open file db", sqlite3_open(zDb, &db)==SQLITE_OK && db!=0);
+    if( db ){
+      /* Commit 1: >2.5 MiB of unique blobs -> seals >=2 1 MiB segments,
+      ** then csFileSegReset pools them. */
+      check("w7seg: create table", dlExecSql(db,
+        "CREATE TABLE tb(id INTEGER PRIMARY KEY, b BLOB);")==SQLITE_OK);
+      check("w7seg: commit1 >2.5MB", dlExecSql(db,
+        "BEGIN;"
+        "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<800) "
+        "INSERT INTO tb SELECT i, CAST(printf('%06d_%03500d', i, i*17) AS BLOB) FROM c;"
+        "COMMIT;")==SQLITE_OK);
+      /* Commit 2: >5.5 MiB -> pops pooled segments AND exceeds 4-segment pool cap. */
+      check("w7seg: commit2 >5.5MB", dlExecSql(db,
+        "BEGIN;"
+        "WITH RECURSIVE c(i) AS (VALUES(801) UNION ALL SELECT i+1 FROM c WHERE i<2500) "
+        "INSERT INTO tb SELECT i, CAST(printf('%06d_%03500d', i, i*31) AS BLOB) FROM c;"
+        "COMMIT;")==SQLITE_OK);
+      /* Commit 3: reuse pooled segments again, then set soft heap limit so
+      ** csFileSegReset drains the pool immediately. */
+      oldSoft = sqlite3_soft_heap_limit64(64 * 1024 * 1024);
+      check("w7seg: commit3 under heap limit", dlExecSql(db,
+        "BEGIN;"
+        "WITH RECURSIVE c(i) AS (VALUES(2501) UNION ALL SELECT i+1 FROM c WHERE i<3200) "
+        "INSERT INTO tb SELECT i, CAST(printf('%06d_%03500d', i, i*47) AS BLOB) FROM c;"
+        "COMMIT;")==SQLITE_OK);
+      sqlite3_soft_heap_limit64(oldSoft);
+      checkI64("w7seg: row count", dlQueryInt64(db, "SELECT count(*) FROM tb;", -1), 3200);
+      /* Commit 4: refill pool with 1 MiB segments, then write an oversized
+      ** >2.2 MiB blob in Commit 5 so csFileSegReset frees pWriteBuf (>2 MiB)
+      ** and rejects oversized sealed segments from the pool while keeping 1 MiB
+      ** pooled segments, then Commit 6 pops a pooled 1 MiB segment into
+      ** pWriteBuf==0! */
+      check("w7seg: commit4 refill pool", dlExecSql(db,
+        "BEGIN;"
+        "WITH RECURSIVE c(i) AS (VALUES(3201) UNION ALL SELECT i+1 FROM c WHERE i<3900) "
+        "INSERT INTO tb SELECT i, CAST(printf('%06d_%03500d', i, i*53) AS BLOB) FROM c;"
+        "COMMIT;")==SQLITE_OK);
+      check("w7seg: commit5 oversized >2.2MB blob", dlExecSql(db,
+        "BEGIN;"
+        "INSERT INTO tb VALUES(5001, CAST(replace(hex(zeroblob(1150000)), '0', 'A') AS BLOB));"
+        "INSERT INTO tb VALUES(5002, CAST(replace(hex(zeroblob(1150000)), '0', 'B') AS BLOB));"
+        "COMMIT;")==SQLITE_OK);
+      check("w7seg: commit6 pop pooled into null pWriteBuf", dlExecSql(db,
+        "BEGIN;"
+        "INSERT INTO tb VALUES(5003, CAST(replace(hex(zeroblob(350000)), '0', 'C') AS BLOB));"
+        "COMMIT;")==SQLITE_OK);
+      check("w7seg: close file db", sqlite3_close(db)==SQLITE_OK);
+    }
+    dlTestRemoveDb(zDb);
+    memAfter = sqlite3_memory_used();
+    check("w7seg: no leak after close", memAfter <= memBefore);
+
+    /* In-memory DB exercising direct 8-byte borrow pad store across commits. */
+    db = 0;
+    check("w7seg: open memdb", sqlite3_open(":memory:", &db)==SQLITE_OK && db!=0);
+    if( db ){
+      check("w7seg: memdb write", dlExecSql(db,
+        "CREATE TABLE tm(id INTEGER PRIMARY KEY, t TEXT);"
+        "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<500) "
+        "INSERT INTO tm SELECT i, printf('row_%06d_%080d', i, i) FROM c;")==SQLITE_OK);
+      checkI64("w7seg: memdb count", dlQueryInt64(db, "SELECT count(*) FROM tm;", -1), 500);
+      check("w7seg: close memdb", sqlite3_close(db)==SQLITE_OK);
+    }
+  }
+}
+
 int main(void){
   sqlite3_mem_methods wrapMem;
   if( sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK ){
@@ -3344,6 +3530,7 @@ int main(void){
   testWave4NodeSearchBlobAndInt();
   testWave4OrigBtreeSortKeyCacheAndAnalyze();
   testWave5VdbeEphemeralAndOpColumn();
+  testWave7DiffAndStagingPool();
 
   return dlTestSummary();
 }

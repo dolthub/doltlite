@@ -1511,8 +1511,10 @@ int chunkStoreReserveBatchSlot(
   pDst = st->pWriteBuf + (cs->isMemory ? iSlotOff : (iSlotOff - st->iMemBase));
   pSlot->iSlotOff = iSlotOff; pSlot->nData = nData;
   if( cs->isMemory ){
+    u64 z = 0;
+    assert( CHUNK_STORE_BORROW_PAD == sizeof(z) );
     pSlot->pPayload = pDst + 4;
-    memset(pSlot->pPayload + nData, 0, CHUNK_STORE_BORROW_PAD);
+    memcpy(pSlot->pPayload + nData, &z, sizeof(z));
   }else{
     pSlot->pPayload = pDst + CS_WAL_CHUNK_HDR_SIZE;
   }

@@ -3,13 +3,12 @@
 
 #include "chunk_staging.h"
 #include "chunk_store.h"
+#include "chunk_store_int.h"
 #include <string.h>
 
 #define CS_INIT_PENDING_ALLOC 16
 #define CS_INIT_WRITEBUF_SIZE 4096
 #define CS_FILE_WARM_WRITEBUF_SIZE (64*1024)
-#define CS_FILE_SEG_SIZE (1024*1024)
-#define CS_FILE_SEG_RETAIN_MAX (2*1024*1024)
 #define CS_MEM_SEG_MAX (1024*1024)
 #define CS_PEND_HT_INIT_BITS 12
 #define CS_PEND_HT_BLOOM_WORDS 1024
@@ -302,15 +301,7 @@ int csGrowRecent(ChunkStore *cs, int nAdd){
 }
 
 static int csMemReserveSegSlot(ChunkStaging *st){
-  if( st->nMemSeg>=st->nMemSegAlloc ){
-    int nNew = st->nMemSegAlloc ? st->nMemSegAlloc*2 : 16;
-    ChunkMemSeg **aNew = sqlite3_realloc64(
-        st->aMemSeg, (sqlite3_uint64)nNew*sizeof(*aNew));
-    if( !aNew ) return SQLITE_NOMEM;
-    st->aMemSeg = aNew;
-    st->nMemSegAlloc = nNew;
-  }
-  return SQLITE_OK;
+  return csMemReserveSegSlotWithPool(st);
 }
 
 static i64 csMemNextSegSize(int nMemSeg, i64 nNeeded){
@@ -378,9 +369,7 @@ static int csGrowMemWriteBuf(ChunkStore *cs, i64 nNeeded){
 }
 
 void csFileSegReset(ChunkStaging *st, i64 nRetainMax){
-  int i;
-  for(i=0; i<st->nMemSeg; i++) csMemSegRelease(st->aMemSeg[i]);
-  st->nMemSeg = 0;
+  csFileSegPoolReset(st, nRetainMax > 0 && !csStagingHeapLimitActive());
   st->nWriteBufAlloc -= st->iMemBase;
   st->iMemBase = 0;
   st->nWriteBuf = 0;
@@ -438,11 +427,9 @@ static int csGrowFileWriteBuf(ChunkStore *cs, i64 nNeeded, int bAllowSeg){
      || st->iMemBase + activeUsed + 1 > LARGEST_INT64 - nCap ){
       return SQLITE_TOOBIG;
     }
-    if( csMemReserveSegSlot(st)!=SQLITE_OK ) return SQLITE_NOMEM;
-    pSealed = (ChunkMemSeg *)sqlite3_malloc(sizeof(*pSealed));
-    if( !pSealed ) return SQLITE_NOMEM;
-    pNew = (u8 *)sqlite3_malloc64((sqlite3_uint64)nCap);
-    if( !pNew ){ sqlite3_free(pSealed); return SQLITE_NOMEM; }
+    if( csFileSegTakeOrAlloc(st, nCap, &pSealed, &pNew)!=SQLITE_OK ){
+      return SQLITE_NOMEM;
+    }
     pSealed->a = st->pWriteBuf;
     pSealed->iBase = st->iMemBase;
     pSealed->n = activeUsed;
@@ -489,10 +476,14 @@ void csMemSegFreeAll(ChunkStore *cs){
     cs->staging.pActiveMemSeg = 0;
     cs->staging.pWriteBuf = 0;
   }
-  for(i=0; i<cs->staging.nMemSeg; i++) csMemSegRelease(cs->staging.aMemSeg[i]);
+  for(i=0; i<cs->staging.nMemSeg; i++){
+    csMemSegRelease(cs->staging.aMemSeg[i]);
+    cs->staging.aMemSeg[i] = 0;
+  }
+  cs->staging.nMemSeg = 0;
+  csFileSegPoolDrain(&cs->staging);
   sqlite3_free(cs->staging.aMemSeg);
   cs->staging.aMemSeg = 0;
-  cs->staging.nMemSeg = 0;
   cs->staging.nMemSegAlloc = 0;
 }
 

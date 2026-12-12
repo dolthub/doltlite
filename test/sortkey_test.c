@@ -2002,6 +2002,67 @@ static void testWave6SortKeyEncodingEdges(void){
   for(i = 1; i < 6; i++) sqlite3_free(apKi[i]);
 }
 
+static void testWave7Swar16FindZeroOrFF(void){
+  u8 buf[64];
+  int len, pos, desc;
+
+  /* Exhaustively test sortKeyFindZeroOrFF16 and sortKeyFindZeroOrFF across
+  ** 0..48 byte spans, every match position (lane 0, lane 1, 8B tail, <8B tail),
+  ** and not-found, for both ASC (0x00) and DESC (0xFF). */
+  for(desc=0; desc<=1; desc++){
+    u8 fill = desc ? 0x42 : 0x42;
+    u8 target = desc ? 0xFF : 0x00;
+    for(len=0; len<=48; len++){
+      memset(buf, fill, sizeof(buf));
+      check("w7_swar16_none", sortKeyFindZeroOrFF16(buf, buf + len, desc)==0);
+      check("w7_swar8_none", sortKeyFindZeroOrFF(buf, buf + len, desc)==0);
+      for(pos=0; pos<len; pos++){
+        buf[pos] = target;
+        if( sortKeyFindZeroOrFF16(buf, buf + len, desc)!=buf + pos ){
+          check("w7_swar16_hit_mismatch", 0);
+        }
+        if( sortKeyFindZeroOrFF(buf, buf + len, desc)!=buf + pos ){
+          check("w7_swar8_hit_mismatch", 0);
+        }
+        buf[pos] = fill;
+      }
+    }
+    check("w7_swar16_exhaustive_ok", 1);
+  }
+
+  /* Exercise sortKeyDecodeFastField with >16B and >32B ASC/DESC TEXT/BLOB keys. */
+  for(desc=0; desc<=1; desc++){
+    u8 key[80];
+    SortKeyField f;
+    int nextPos;
+    int tlen;
+    for(tlen=0; tlen<=40; tlen+=7){
+      int j;
+      key[0] = desc ? (u8)~SORTKEY_TEXT : SORTKEY_TEXT;
+      for(j=0; j<tlen; j++){
+        u8 ch = (u8)('a' + (j % 26));
+        key[1 + j] = desc ? (u8)~ch : ch;
+      }
+      key[1 + tlen] = desc ? 0xFF : 0x00;
+      key[2 + tlen] = desc ? 0xFF : 0x00;
+      memset(&f, 0, sizeof(f));
+      nextPos = sortKeyDecodeFastField(key, tlen + 3, 0, desc, &f);
+      check("w7_fastfield_text",
+            nextPos==tlen + 3 && f.eType==SORTKEY_TEXT && f.nData==tlen
+            && f.nEnc==tlen && f.desc==(u8)desc);
+    }
+    /* Escaped 0x00 0x01 inside long (>16B) text must fall back (-1). */
+    key[0] = desc ? (u8)~SORTKEY_BLOB : SORTKEY_BLOB;
+    memset(key + 1, desc ? (u8)~0x55 : 0x55, 20);
+    key[21] = desc ? 0xFF : 0x00;
+    key[22] = desc ? 0xFE : 0x01;
+    key[23] = desc ? 0xFF : 0x00;
+    key[24] = desc ? 0xFF : 0x00;
+    check("w7_fastfield_escaped_fallback",
+          sortKeyDecodeFastField(key, 25, 0, desc, &f)==-1);
+  }
+}
+
 int main(void){
   check("install_oom_getmalloc",
         sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK);
@@ -2022,5 +2083,6 @@ int main(void){
   testRowidAndSeekSqlEdgeCases();
   testSwarVarlenAndFindZeroEdges();
   testWave6SortKeyEncodingEdges();
+  testWave7Swar16FindZeroOrFF();
   return dlTestSummary();
 }

@@ -156,4 +156,141 @@ int csTailCacheAdopt(ChunkStore *cs, const DoltliteFileIdent *pIdent,
 void csTailCachePublish(const ChunkStore *cs, const DoltliteFileIdent *pIdent,
                         i64 iTailOff, const u8 *aTail);
 
+#define CS_FILE_SEG_SIZE (1024*1024)
+#define CS_FILE_SEG_RETAIN_MAX (2*1024*1024)
+#define CS_FILE_SEG_POOL_MAX_COUNT 4
+#define CS_FILE_SEG_POOL_MAX_BYTES (4*1024*1024)
+
+/* Pooled already-faulted file staging segments live at the high end of
+** st->aMemSeg[st->nMemSegAlloc - nPool .. st->nMemSegAlloc - 1], with NULLs
+** filling [st->nMemSeg .. st->nMemSegAlloc - nPool - 1]. Readers only inspect
+** [0 .. st->nMemSeg - 1], so the pool requires no ChunkStaging layout change. */
+static SQLITE_INLINE int csStagingHeapLimitActive(void){
+  return sqlite3_hard_heap_limit64(-1) > 0
+      || sqlite3_soft_heap_limit64(-1) > 0;
+}
+
+static SQLITE_INLINE int csFileSegPoolCount(const ChunkStaging *st){
+  int n = 0;
+  int k = st->nMemSegAlloc - 1;
+  while( k >= st->nMemSeg && st->aMemSeg[k] != 0 ){
+    n++;
+    k--;
+  }
+  return n;
+}
+
+static SQLITE_INLINE void csFileSegPoolDrain(ChunkStaging *st){
+  int k;
+  if( !st->aMemSeg ) return;
+  k = st->nMemSegAlloc - 1;
+  while( k >= st->nMemSeg && st->aMemSeg[k] != 0 ){
+    csMemSegRelease(st->aMemSeg[k]);
+    st->aMemSeg[k] = 0;
+    k--;
+  }
+}
+
+static SQLITE_INLINE ChunkMemSeg *csFileSegPoolPop(ChunkStaging *st, i64 nNeed){
+  int nPool, idx;
+  ChunkMemSeg *pSeg;
+  if( nNeed != CS_FILE_SEG_SIZE || !st->aMemSeg ) return 0;
+  nPool = csFileSegPoolCount(st);
+  if( nPool == 0 ) return 0;
+  idx = st->nMemSegAlloc - nPool;
+  pSeg = st->aMemSeg[idx];
+  st->aMemSeg[idx] = 0;
+  return pSeg;
+}
+
+static SQLITE_INLINE int csFileSegPoolPush(
+  ChunkStaging *st, ChunkMemSeg *pSeg, int *pnPool, i64 *pnPoolBytes
+){
+  sqlite3_uint64 sz;
+  int idx;
+  if( !pSeg || pSeg->nRef != 1 || !pSeg->a ) return 0;
+  if( *pnPool >= CS_FILE_SEG_POOL_MAX_COUNT ) return 0;
+  if( *pnPoolBytes + CS_FILE_SEG_SIZE > CS_FILE_SEG_POOL_MAX_BYTES ) return 0;
+  sz = sqlite3_msize(pSeg->a);
+  if( sz < (sqlite3_uint64)CS_FILE_SEG_SIZE
+   || sz > (sqlite3_uint64)CS_FILE_SEG_SIZE + 4096 ){
+    return 0;
+  }
+  idx = st->nMemSegAlloc - 1 - *pnPool;
+  if( idx < st->nMemSeg ) return 0;
+  assert( st->aMemSeg[idx] == 0 );
+  pSeg->iBase = 0;
+  pSeg->n = CS_FILE_SEG_SIZE;
+  st->aMemSeg[idx] = pSeg;
+  (*pnPool)++;
+  *pnPoolBytes += CS_FILE_SEG_SIZE;
+  return 1;
+}
+
+static SQLITE_INLINE void csFileSegPoolReset(ChunkStaging *st, int bAllowPool){
+  int i;
+  int nOld = st->nMemSeg;
+  if( !bAllowPool ){
+    for(i=0; i<nOld; i++){
+      csMemSegRelease(st->aMemSeg[i]);
+      st->aMemSeg[i] = 0;
+    }
+    st->nMemSeg = 0;
+    csFileSegPoolDrain(st);
+  }else if( nOld > 0 ){
+    int nPool = st->aMemSeg ? csFileSegPoolCount(st) : 0;
+    i64 nPoolBytes = (i64)nPool * CS_FILE_SEG_SIZE;
+    st->nMemSeg = 0;
+    for(i=nOld-1; i>=0; i--){
+      ChunkMemSeg *pSeg = st->aMemSeg[i];
+      st->aMemSeg[i] = 0;
+      if( !csFileSegPoolPush(st, pSeg, &nPool, &nPoolBytes) ){
+        csMemSegRelease(pSeg);
+      }
+    }
+  }
+}
+
+static SQLITE_INLINE int csMemReserveSegSlotWithPool(ChunkStaging *st){
+  int nPool = st->aMemSeg ? csFileSegPoolCount(st) : 0;
+  if( st->nMemSeg + nPool >= st->nMemSegAlloc ){
+    int oldAlloc = st->nMemSegAlloc;
+    int nNew;
+    ChunkMemSeg **aNew;
+    if( nPool > 0 ){
+      csFileSegPoolDrain(st);
+      return SQLITE_OK;
+    }
+    nNew = oldAlloc ? oldAlloc * 2 : 16;
+    aNew = sqlite3_realloc64(st->aMemSeg, (sqlite3_uint64)nNew * sizeof(*aNew));
+    if( !aNew ) return SQLITE_NOMEM;
+    memset(aNew + st->nMemSeg, 0,
+           (size_t)(nNew - st->nMemSeg) * sizeof(*aNew));
+    st->aMemSeg = aNew;
+    st->nMemSegAlloc = nNew;
+  }
+  return SQLITE_OK;
+}
+
+static SQLITE_INLINE int csFileSegTakeOrAlloc(
+  ChunkStaging *st, i64 nCap, ChunkMemSeg **ppSealed, u8 **ppNew
+){
+  ChunkMemSeg *pSealed = csFileSegPoolPop(st, nCap);
+  u8 *pNew;
+  if( pSealed ){
+    assert( st->nMemSeg < st->nMemSegAlloc && st->aMemSeg[st->nMemSeg]==0 );
+    *ppSealed = pSealed;
+    *ppNew = pSealed->a;
+    return SQLITE_OK;
+  }
+  if( csMemReserveSegSlotWithPool(st)!=SQLITE_OK ) return SQLITE_NOMEM;
+  pSealed = (ChunkMemSeg *)sqlite3_malloc(sizeof(*pSealed));
+  if( !pSealed ) return SQLITE_NOMEM;
+  pNew = (u8 *)sqlite3_malloc64((sqlite3_uint64)nCap);
+  if( !pNew ){ sqlite3_free(pSealed); return SQLITE_NOMEM; }
+  *ppSealed = pSealed;
+  *ppNew = pNew;
+  return SQLITE_OK;
+}
+
 #endif /* CHUNK_STORE_INT_H */
