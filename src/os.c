@@ -133,6 +133,11 @@ int sqlite3OsFileControl(sqlite3_file *id, int op, void *pArg){
    && op!=SQLITE_FCNTL_LOCK_TIMEOUT
    && op!=SQLITE_FCNTL_CKPT_DONE
    && op!=SQLITE_FCNTL_CKPT_START
+#ifdef DOLTLITE_PROLLY
+   && !(op==SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK && pArg && *(int*)pArg==0)
+   && !(op==SQLITE_FCNTL_DOLTLITE_BRANCH_PRESENCE && pArg
+        && ((DoltliteBranchPresence*)pArg)->eOp==DOLTLITE_PRESENCE_RELEASE)
+#endif
   ){
     /* Faults are not injected into COMMIT_PHASETWO because, assuming SQLite
     ** is using a regular VFS, it is called after the corresponding

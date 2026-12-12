@@ -584,6 +584,17 @@ static int backupStepSharedMemOrBuffer(
   return SQLITE_OK;
 }
 
+static void backupCloseTmpStore(ChunkStore *pTmp){
+  /* The temp store is already committed (or about to be unlinked). Close its
+  ** file handle first so chunkStoreClose skips silent advisory close-marker
+  ** I/O, matching adoptReplacementStore. */
+  if( chunkFileGetHandle(&pTmp->file) ){
+    csCloseFile(chunkFileGetHandle(&pTmp->file));
+    chunkFileSetHandle(&pTmp->file, 0);
+  }
+  chunkStoreClose(pTmp);
+}
+
 static int backupStepOnDisk(
   Btree *pDestBt,
   ChunkStore *srcCs,
@@ -633,7 +644,7 @@ static int backupStepOnDisk(
   tmpStore.fullFsync = destCs->fullFsync;
   rc = chunkStoreCopyIntoEmpty(srcCs, &tmpStore);
   if( rc!=SQLITE_OK ) goto on_disk_done;
-  chunkStoreClose(&tmpStore);
+  backupCloseTmpStore(&tmpStore);
   tmpStoreOpen = 0;
 
 #if SQLITE_OS_WIN
@@ -647,13 +658,13 @@ static int backupStepOnDisk(
     ** injected OOM among them) fails the backup, exactly like the
     ** pre-replace delete of the same name above. */
     int rcDel = csLockSidecarDelete(pDestVfs, zTmpFile);
+    int rcProof;
     if( rc==SQLITE_OK ) rc = rcDel;
     doltliteBtreeInstallBackupBranch(pDestBt, *pzPreparedBranch);
     *pzPreparedBranch = 0;
-    sqlite3BeginBenignMalloc();
-    (void)chunkStorePublishPathReplacementProof(
+    rcProof = chunkStorePublishPathReplacementProof(
         destCs, &destCs->refs.committedRefsHash, pProofTip);
-    sqlite3EndBenignMalloc();
+    if( rc==SQLITE_OK ) rc = rcProof;
   }
 #if SQLITE_OS_WIN
   {
@@ -670,7 +681,7 @@ static int backupStepOnDisk(
 #endif
 
 on_disk_done:
-  if( tmpStoreOpen ) chunkStoreClose(&tmpStore);
+  if( tmpStoreOpen ) backupCloseTmpStore(&tmpStore);
   if( zTmpFile ){
     if( rc!=SQLITE_OK && !*pReplaced && !retainTmp ){
       (void)sqlite3OsDelete(pDestVfs, zTmpFile, 0);
@@ -794,6 +805,9 @@ backup_step_done:
   sqlite3BtreeLeave(p->pSrcBt);
   sqlite3_mutex_leave(p->pSrcDb->mutex);
 
+  if( rc==SQLITE_IOERR_NOMEM ){
+    rc = SQLITE_NOMEM_BKPT;
+  }
   p->rc = rc;
   if( rc == SQLITE_OK ){
     p->done = 1;
