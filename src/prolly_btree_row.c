@@ -595,6 +595,7 @@ static int fieldIsAbsentValue(
   int iField,
   u32 stHave,
   const u8 *pHave,
+  i64 nZeroTail,
   int *pbAbsent
 ){
   Column *pCol = 0;
@@ -639,8 +640,10 @@ static int fieldIsAbsentValue(
     if( recordFieldInt(stHave, pHave, &iHave) ){
       *pbAbsent = recordFieldInt(st, pEnc+nHdr, &iWant) && iHave==iWant;
     }else{
+      int nHave = nBody - (int)nZeroTail;
       *pbAbsent = st==stHave && nBody==nEnc-nHdr
-               && memcmp(pHave, pEnc+nHdr, (size_t)nBody)==0;
+               && memcmp(pHave, pEnc+nHdr, (size_t)nHave)==0;
+      while( *pbAbsent && nHave<nBody ) *pbAbsent = pEnc[nHdr+nHave++]==0;
     }
   }
   if( !pCache ) sqlite3_free(pEnc);
@@ -677,7 +680,7 @@ static int trimTrailingAbsentFields(
     int bAbsent = 0;
     rc = fieldIsAbsentValue(db, pTab, bIntKey, pCache, nKeep-1,
                             (u32)ri.aType[nKeep-1],
-                            pIn + ri.aOffset[nKeep-1], &bAbsent);
+                            pIn + ri.aOffset[nKeep-1], 0, &bAbsent);
     if( rc!=SQLITE_OK || !bAbsent ) break;
     nDropType += sqlite3VarintLen((u64)ri.aType[nKeep-1]);
     nKeep--;
@@ -755,27 +758,42 @@ static int trimTrailingAbsentFieldsZeroTail(
   struct ProllyAbsentCache *pCache,
   const u8 *pIn,
   int nIn,
+  i64 nZero,
+  int *pbZeroGone,
   u8 **ppOut,
   int *pnOut
 ){
-  u64 hdrSize, st;
-  int hdrBytes, i, iEnd, nField = 0, nKeep;
+  u64 hdrSize, st = 0;
+  int hdrBytes, i, iEnd, iLast = 0, nField = 0, nKeep;
+  i64 nHave;
 
   *pnOut = 0;
   if( !pTab || !pIn || nIn<=0 || !ppOut ) return SQLITE_OK;
   hdrBytes = sqlite3GetVarint(pIn, &hdrSize);
   if( hdrSize<(u64)hdrBytes || hdrSize>(u64)nIn ) return SQLITE_OK;
   for(i=hdrBytes; i<(int)hdrSize; nField++){
+    iLast = i;
     i += sqlite3GetVarint(pIn+i, &st);
   }
   if( i!=(int)hdrSize ) return SQLITE_OK;
+  /* The run is the tail of the last field, which may itself be a default. */
+  nHave = st<=0x7fffffff ? (i64)sqlite3VdbeSerialTypeLen((u32)st) - nZero : -1;
+  if( nField>1 && nHave>=0 && nHave<=nIn-(i64)hdrSize ){
+    int bAbsent = 0;
+    int rc = fieldIsAbsentValue(db, pTab, 1, pCache, nField-1, (u32)st,
+                                pIn+nIn-nHave, nZero, &bAbsent);
+    if( rc!=SQLITE_OK || !bAbsent ) return rc;
+    *pbZeroGone = 1;
+    return rebuildTrimmedRecord(pIn, hdrBytes, (int)hdrSize, iLast-hdrBytes,
+                                nIn-(int)hdrSize-(int)nHave, ppOut, pnOut);
+  }
   nKeep = nField;
   iEnd = (int)hdrSize;
   while( nKeep>1 && sqlite3VdbeSerialTypeLen(pIn[iEnd-1])==0
       && (iEnd-1==hdrBytes || (pIn[iEnd-2] & 0x80)==0) ){
     int bAbsent = 0;
     int rc = fieldIsAbsentValue(db, pTab, 1, pCache, nKeep-1, pIn[iEnd-1],
-                                pIn, &bAbsent);
+                                pIn, 0, &bAbsent);
     if( rc!=SQLITE_OK ) return rc;
     if( !bAbsent ) break;
     nKeep--;
@@ -860,7 +878,7 @@ static int preserveCanonicalRowBytes(
 int btreeCanonicalizeIntKeyInsert(
   BtCursor *pCur,
   i64 iKey,
-  int nZero,
+  int *pnZero,
   int flags,
   int sameKey,
   const u8 **ppData,
@@ -871,6 +889,7 @@ int btreeCanonicalizeIntKeyInsert(
   int rc = SQLITE_OK;
   int nSchemaField = 0;
   int nCanon = 0;
+  int nZero = *pnZero;
   Table *pTab = cursorRowTable(pCur);
   /* A column default is dropped from the end of a row as a NULL is, so only
   ** a table with no defaults can rule the trim out by the last type. */
@@ -889,8 +908,22 @@ int btreeCanonicalizeIntKeyInsert(
   if( pTab ){
     nSchemaField = pTab->nNVCol;
     if( nZero>0 ){
-      rc = trimTrailingAbsentFieldsZeroTail(db, pTab, &pCur->absent,
-                                            *ppData, *pnData, ppCanon, &nCanon);
+      int bGone = 0;
+      rc = trimTrailingAbsentFieldsZeroTail(db, pTab, &pCur->absent, *ppData,
+                                            *pnData, nZero, &bGone, ppCanon,
+                                            &nCanon);
+      if( rc==SQLITE_OK && bGone && *ppCanon ){
+        u8 *pMore = 0;
+        int nMore = 0;
+        *pnZero = 0;
+        rc = trimTrailingAbsentFields(db, pTab, 1, &pCur->absent, *ppCanon,
+                                      nCanon, &pMore, &nMore);
+        if( pMore ){
+          sqlite3_free(*ppCanon);
+          *ppCanon = pMore;
+          nCanon = nMore;
+        }
+      }
     }else if( bMayTrim ){
       rc = trimTrailingAbsentFields(db, pTab, 1, &pCur->absent, *ppData,
                                     *pnData, ppCanon, &nCanon);

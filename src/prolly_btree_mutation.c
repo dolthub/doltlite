@@ -528,6 +528,7 @@ static int btCursorInsertIntKey(
   const u8 *pData = (const u8*)pPayload->pData;
   int nData = pPayload->nData;
   i64 nTotal64 = (i64)nData + (i64)pPayload->nZero;
+  int nZero = pPayload->nZero;
   int rc;
 
   if( ppInsertedEntry ) *ppInsertedEntry = 0;
@@ -549,17 +550,17 @@ static int btCursorInsertIntKey(
       sameKey = hasKey && curKey==pPayload->nKey;
     }
     rc = btreeCanonicalizeIntKeyInsert(
-        pCur, pPayload->nKey, pPayload->nZero, flags, sameKey,
+        pCur, pPayload->nKey, &nZero, flags, sameKey,
         &pData, &nData, ppKeep, ppCanon);
     if( rc!=SQLITE_OK ) return rc;
   }
   *ppInsertedPayload = pData;
   *pnInsertedPayload = nData;
 
-  if( pPayload->nZero > 0 ){
+  if( nZero > 0 ){
     /* Zero tail stays symbolic through the chunk store. */
     return prollyMutMapInsertZeroTail(pCur->pMutMap, pPayload->nKey,
-                                      pData, nData, (i64)pPayload->nZero);
+                                      pData, nData, (i64)nZero);
   }
   if( cursorMatchesExactMiss(pCur, 0, 0, pPayload->nKey) ){
     return prollyMutMapInsertAbsentGetEntryHint(

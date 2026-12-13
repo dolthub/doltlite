@@ -563,8 +563,8 @@ static int diffClassifyTablePair(
                                            pParentView->nSchema, zName);
       int bAlter = 0;
       if( pTo && pFrom ){
-        rc = doltliteSchemaDefaultsAlterRows(zName, pFrom->zSql, pTo->zSql,
-                                             &bAlter);
+        rc = doltliteSchemaDefaultsAlterRows(zName, pFrom->zSql,
+                                             zName, pTo->zSql, &bAlter);
         if( rc!=SQLITE_OK ) return rc;
       }
       dataChange = (u8)bAlter;
@@ -582,6 +582,20 @@ static int diffClassifyTablePair(
     if( pRen && !doltliteFindShadowOwner(db, pParentView->aVtab,
                                          pParentView->nVtab, pRen->zName) ){
       dataChange = prollyHashCompare(&pChild->root, &pRen->root)!=0;
+      if( !dataChange ){
+        SchemaEntry *pTo = findSchemaEntry(pChildView->aSchema,
+                                           pChildView->nSchema, pChild->zName);
+        SchemaEntry *pFrom = findSchemaEntry(pParentView->aSchema,
+                                             pParentView->nSchema, pRen->zName);
+        int bAlter = 0;
+        if( pTo && pFrom ){
+          rc = doltliteSchemaDefaultsAlterRows(pRen->zName, pFrom->zSql,
+                                               pChild->zName, pTo->zSql,
+                                               &bAlter);
+          if( rc!=SQLITE_OK ) return rc;
+        }
+        dataChange = (u8)bAlter;
+      }
       return batchAppend(pCur, zHex, pChild->zName, pCommit, dataChange, 1);
     }
     if( pCur->ignoreUntracked ){

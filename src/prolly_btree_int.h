@@ -1183,7 +1183,7 @@ int sortKeyFromUnpackedIntRecordBuffer(UnpackedRecord*, int, u8**, int*, int*);
 int btreeCanonicalizeIntKeyInsert(
   BtCursor *pCur,
   i64 iKey,
-  int nZero,
+  int *pnZero,
   int flags,
   int sameKey,
   const u8 **ppData,

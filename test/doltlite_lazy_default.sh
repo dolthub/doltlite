@@ -241,6 +241,26 @@ SELECT * FROM t ORDER BY id;")
 check "a_clone_reads_the_default" "1|a|7
 2|b|8" "$out"
 
+# A value written as a run of zeros is the default too when the default is
+# those zeros, and so is whatever default sits before it.
+DB="$TMPROOT/z.db"
+DB2="$TMPROOT/z2.db"
+for d in "$DB" "$DB2"; do
+  "$DOLTLITE" "$d" "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT DEFAULT 7, b BLOB DEFAULT x'00000000');" >/dev/null 2>&1
+done
+"$DOLTLITE" "$DB" "INSERT INTO t VALUES(1, 7, zeroblob(4)), (2, 8, zeroblob(4)), (3, 7, zeroblob(5)); SELECT dolt_commit('-Am','zeros');" >/dev/null 2>&1
+"$DOLTLITE" "$DB2" "INSERT INTO t VALUES(1, 7, x'00000000'), (2, 8, x'00000000'), (3, 7, x'0000000000'); SELECT dolt_commit('-Am','literal');" >/dev/null 2>&1
+check "a_run_of_zeros_equal_to_the_default_hashes_as_the_default" "$(hashof "$DB2")" "$(hashof "$DB")"
+check "a_run_of_zeros_reads_back" "1|7|00000000
+2|8|00000000
+3|7|0000000000" "$("$DOLTLITE" "$DB" "SELECT id, n, hex(b) FROM t ORDER BY id;" 2>&1)"
+
+# A rename and a new default in one commit still changes what the rows read as.
+DB="$TMPROOT/rn.db"
+"$DOLTLITE" "$DB" "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-Am','c1'); ALTER TABLE t RENAME TO u; ALTER TABLE u ADD COLUMN st TEXT DEFAULT 'x'; SELECT dolt_commit('-Am','c2');" >/dev/null 2>&1
+check "a_rename_with_a_new_default_is_a_data_change" "u|1|1" \
+  "$("$DOLTLITE" "$DB" "SELECT table_name, data_change, schema_change FROM dolt_diff WHERE message='c2';" 2>&1)"
+
 echo
 echo "doltlite_lazy_default: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

@@ -246,10 +246,12 @@ static int mergeDefaultsDisagree(
 /* Rows left untouched by a schema change still read differently when a
 ** column that was added or dropped has a constant default. */
 int doltliteSchemaDefaultsAlterRows(
-  const char *zTable, const char *zFromSql, const char *zToSql, int *pbAlter
+  const char *zFromTable, const char *zFromSql,
+  const char *zToTable, const char *zToSql, int *pbAlter
 ){
   *pbAlter = 0;
-  return mergeDefaultsDisagree(zTable, zFromSql, zTable, zToSql, 1, pbAlter);
+  return mergeDefaultsDisagree(zFromTable, zFromSql, zToTable, zToSql, 1,
+                               pbAlter);
 }
 
 /* Store every field that stands for a constant default, through the last
