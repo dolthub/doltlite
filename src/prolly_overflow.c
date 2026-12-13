@@ -43,11 +43,13 @@ static int overflowGetVarint(const u8 *p, const u8 *pEnd, u64 *pOut){
 }
 
 int prollyOverflowParse(const u8 *pVal, int nVal, ProllyOverflowRef *pRef){
-  const u8 *p = pVal + 1;
+  const u8 *p = pVal + 2;
   const u8 *pEnd = pVal + nVal;
   u64 nTotal, nLocal;
   int n;
-  if( nVal<1 || pVal[0]!=0 ) return SQLITE_CORRUPT;
+  if( nVal<2 || pVal[0]!=0 || pVal[1]!=PROLLY_OVERFLOW_KIND_TAIL ){
+    return SQLITE_CORRUPT;
+  }
   n = overflowGetVarint(p, pEnd, &nTotal);
   if( n==0 ) return SQLITE_CORRUPT;
   p += n;
@@ -175,13 +177,14 @@ int prollyOverflowEncode(
   }
   if( rc!=SQLITE_OK ) goto encode_done;
 
-  pOut = sqlite3_malloc(1 + 9 + 9 + nLocal + PROLLY_HASH_SIZE);
+  pOut = sqlite3_malloc(2 + 9 + 9 + nLocal + PROLLY_HASH_SIZE);
   if( !pOut ){
     rc = SQLITE_NOMEM;
     goto encode_done;
   }
   q = pOut;
   *q++ = 0;
+  *q++ = PROLLY_OVERFLOW_KIND_TAIL;
   q += sqlite3PutVarint(q, (u64)nTotal);
   q += sqlite3PutVarint(q, (u64)nLocal);
   overflowSource(pVal, nVal, 0, nLocal, q);

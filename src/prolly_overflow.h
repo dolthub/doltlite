@@ -7,9 +7,14 @@
 
 /* A leaf value longer than the threshold is stored as a reference:
 **
-**   0x00 | varint total | varint local | local bytes | 20-byte tail address
+**   0x00 | kind | varint total | varint local | local bytes
+**        | 20-byte tail address
 **
 ** (the address is all zeros when local equals total and there is no tail)
+**
+** The kind says how the rest is laid out. This is the one kind there is; a
+** reader refuses any other, which leaves room for other ways to store a
+** long value.
 **
 ** The first `local` bytes of the value stay in the leaf and the rest is a
 ** tree of fixed-size chunks. A record's first byte is its header size, so
@@ -25,9 +30,10 @@
 #endif
 /* A reference must itself be under the threshold, so no stored value needs
 ** a second pass. */
-#if PROLLY_OVERFLOW_LOCAL+48 > PROLLY_OVERFLOW_THRESHOLD
+#if PROLLY_OVERFLOW_LOCAL+49 > PROLLY_OVERFLOW_THRESHOLD
 # error "PROLLY_OVERFLOW_LOCAL is too large for PROLLY_OVERFLOW_THRESHOLD"
 #endif
+#define PROLLY_OVERFLOW_KIND_TAIL 0x01
 #define PROLLY_OVERFLOW_CHUNK   16384
 #define PROLLY_OVERFLOW_FANOUT  512
 #define PROLLY_OVERFLOW_HDR     4
