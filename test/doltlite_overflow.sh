@@ -220,6 +220,20 @@ check "long_value_in_rowid_like_count" "2" \
 check "long_value_in_key_like_count" "2" \
   "$("$DOLTLITE" "$D" "SELECT count(*) FROM w WHERE s LIKE '%needle%';" 2>&1)"
 
+# A column default added after the rows were written changes what an
+# untouched out-of-band row reads as, the same as it does an inline one.
+D="$TMPROOT/lazy.db"
+"$DOLTLITE" "$D" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);
+INSERT INTO t VALUES(1, 'short'), (2, hex(zeroblob(3000)));
+SELECT dolt_commit('-Am', 'rows');
+ALTER TABLE t ADD COLUMN st TEXT DEFAULT 'active';
+SELECT dolt_commit('-Am', 'default');
+" >/dev/null 2>&1
+check "lazy_default_diff_has_long_row" "1|modified|active
+2|modified|active" \
+  "$("$DOLTLITE" "$D" "SELECT to_id, diff_type, to_st FROM dolt_diff_t WHERE from_commit<>'' AND diff_type='modified' ORDER BY to_id;" 2>&1)"
+
 # 513 data chunks: the second index chunk of the first level holds one child.
 D="$TMPROOT/fanout.db"
 "$DOLTLITE" "$D" "

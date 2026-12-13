@@ -497,8 +497,10 @@ static int diffValuesEqual(ProllyDiffIter *pIter, int *pEqual){
   prollyCursorValue(pIter->pCurNew, &pNewVal, &nNewVal);
   if( prollyValueIsOverflow(pOldVal, nOldVal)
    || prollyValueIsOverflow(pNewVal, nNewVal) ){
-    /* A reference is a function of the value, so equal ones need no fetch. */
-    if( nOldVal==nNewVal && memcmp(pOldVal, pNewVal, nOldVal)==0 ){
+    /* A reference is a function of the value, so equal ones need no fetch.
+    ** A caller's comparison may still tell equal bytes apart. */
+    if( !pIter->xEqual
+     && nOldVal==nNewVal && memcmp(pOldVal, pNewVal, nOldVal)==0 ){
       *pEqual = 1;
       return SQLITE_OK;
     }
