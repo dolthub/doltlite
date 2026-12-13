@@ -201,6 +201,7 @@ static int rmKeyValue(
       aHead[4] = (nz>0 && z[nz-1]==0);
       nHead = 5;
       if( aHead[4] ) nz--;
+      if( rmHasNul(z, nz) ) return SQLITE_CORRUPT;
       pRest = z;
       nRest = nz;
       nz = 0;
