@@ -17,7 +17,7 @@ int prollyOverflowIsDataChunk(const u8 *pData, int nData){
 
 int prollyOverflowIsIndexChunk(const u8 *pData, int nData){
   int nBody = nData - PROLLY_OVERFLOW_HDR;
-  return nBody>=2*PROLLY_HASH_SIZE
+  return nBody>=PROLLY_HASH_SIZE
       && nBody<=PROLLY_OVERFLOW_FANOUT*PROLLY_HASH_SIZE
       && nBody%PROLLY_HASH_SIZE==0
       && memcmp(pData, aOverflowIndex, PROLLY_OVERFLOW_HDR-1)==0

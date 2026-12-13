@@ -220,6 +220,19 @@ check "long_value_in_rowid_like_count" "2" \
 check "long_value_in_key_like_count" "2" \
   "$("$DOLTLITE" "$D" "SELECT count(*) FROM w WHERE s LIKE '%needle%';" 2>&1)"
 
+# 513 data chunks: the second index chunk of the first level holds one child.
+D="$TMPROOT/fanout.db"
+"$DOLTLITE" "$D" "
+CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT);
+INSERT INTO t VALUES(1, replace(hex(zeroblob(4198400)), '00', 'ab'));
+SELECT dolt_commit('-Am', 'one child index chunk');
+" >/dev/null 2>&1
+check "one_child_index_chunk_reads_back" "8396800|0" \
+  "$("$DOLTLITE" "$D" "SELECT length(s), length(replace(s, 'ab', '')) FROM t;" 2>&1)"
+"$DOLTLITE" "$D" "SELECT dolt_gc();" >/dev/null 2>&1
+check "one_child_index_chunk_survives_gc" "8396800|ok" \
+  "$("$DOLTLITE" "$D" "SELECT length(s) FROM t; PRAGMA integrity_check;" 2>&1 | paste -sd'|' -)"
+
 echo
 echo "doltlite_overflow: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
