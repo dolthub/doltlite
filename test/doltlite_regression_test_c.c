@@ -21911,6 +21911,79 @@ static void run_deferred_branch_open(void){
   removeDbFiles(dbpath);
 }
 
+typedef struct DeferredSeedPeer DeferredSeedPeer;
+struct DeferredSeedPeer {
+  ChunkStore *pStore;
+  const char *zPath;
+  char zHead[PROLLY_HASH_SIZE*2+1];
+  int nBusy;
+  int rc;
+};
+
+static int deferredSeedPeerBusy(void *pArg, int n){
+  DeferredSeedPeer *p = (DeferredSeedPeer*)pArg;
+  sqlite3 *peer = 0;
+  p->nBusy++;
+  if( n!=0 ) return 0;
+  p->pStore->bLockProbe = 0;
+  p->rc = open_db(p->zPath, &peer);
+  if( p->rc==SQLITE_OK ){
+    p->rc = execSqlSilent(peer, "CREATE TABLE peer_rows(id INTEGER PRIMARY KEY);"
+                               "INSERT INTO peer_rows VALUES(42);");
+  }
+  if( p->rc==SQLITE_OK ){
+    sqlite3_snprintf(sizeof(p->zHead), p->zHead, "%s",
+                     queryScalarText(peer, "SELECT dolt_hashof('HEAD')"));
+  }
+  sqlite3_close(peer);
+  return p->rc==SQLITE_OK;
+}
+
+static void run_deferred_seed_peer_wins(void){
+  char dbpath[512];
+  ChunkStore raw;
+  sqlite3 *db = 0;
+  DeferredSeedPeer peer = {0};
+  int rc;
+
+  make_dbpath(dbpath, sizeof(dbpath), "deferred_seed_peer_wins");
+  removeDbFiles(dbpath);
+  check("deferred_seed_vfs", registerFailVfs()==SQLITE_OK);
+  rc = chunkStoreOpen(&raw, 0, dbpath, SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE);
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreSerializeRefs(&raw);
+    if( rc==SQLITE_OK ) rc = chunkStoreCommit(&raw);
+    chunkStoreClose(&raw);
+  }
+  check("deferred_seed_empty_store", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done;
+
+  gFailSharedBusy = 1;
+  rc = open_fail_db(dbpath, &db);
+  gFailSharedBusy = 0;
+  check("deferred_seed_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) goto done;
+  peer.pStore = doltliteGetChunkStore(db);
+  peer.zPath = dbpath;
+  check("deferred_seed_open_pending", peer.pStore && peer.pStore->openPending);
+  if( !peer.pStore ) goto done;
+  peer.pStore->bLockProbe = 1;
+  sqlite3_busy_handler(db, deferredSeedPeerBusy, &peer);
+  rc = execSqlSilent(db, "SELECT * FROM sqlite_schema;");
+  check("deferred_seed_peer_published", peer.nBusy==1 && peer.rc==SQLITE_OK
+                                      && peer.zHead[0]!=0);
+  check("deferred_seed_schema_read", rc==SQLITE_OK);
+  check("deferred_seed_peer_head", strcmp(
+      queryScalarText(db, "SELECT dolt_hashof('HEAD')"), peer.zHead)==0);
+  check("deferred_seed_peer_row", queryInt64(db, "SELECT id FROM peer_rows")==42);
+  check("deferred_seed_read_integrity",
+      strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+done:
+  sqlite3_close(db);
+  removeDbFiles(dbpath);
+}
+
 static void run_uri_branch_readonly_open(void){
   char dbpath[512];
   char zUri[640];
@@ -29547,6 +29620,7 @@ static const RegressionCase aCases[] = {
   { "clustered_pk_rowid_metadata", "Clustered PK Rowid Metadata Test", run_clustered_pk_rowid_metadata },
   { "nocase_nul_record_parse", "NOCASE NUL Record Parse Test", run_nocase_nul_record_parse },
   { "defer_fk_after_own_ddl", "Defer Foreign Keys After Own DDL", run_defer_fk_after_own_ddl },
+  { "deferred_seed_peer_wins", "Deferred Seed With Peer Writer Test", run_deferred_seed_peer_wins },
   { "uri_branch_readonly_open", "Read-only URI Branch Open Test", run_uri_branch_readonly_open },
   { "range_rank", "Numeric Index Prefix Rank Test", run_range_rank },
   { "range_rank_ioerr", "Numeric Index Prefix Rank Read Error Test", run_range_rank_ioerr },
