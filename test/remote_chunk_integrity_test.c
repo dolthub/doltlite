@@ -2,6 +2,7 @@
 
 #include "doltlite_commit.h"
 #include "doltlite_remote.h"
+#include "doltlite_remote_int.h"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -213,6 +214,44 @@ static void testMissingChunks(
   }
 }
 
+static int putIndexChunk(
+  ChunkStore *pStore, u8 height, const ProllyHash *aChild, int nChild,
+  ProllyHash *pOut
+){
+  u8 a[4 + 2*PROLLY_HASH_SIZE] = {'D','B','I',0};
+  a[3] = height;
+  memcpy(a+4, aChild, nChild*PROLLY_HASH_SIZE);
+  return chunkStorePut(pStore, a, 4 + nChild*PROLLY_HASH_SIZE, pOut);
+}
+
+/* An index chunk named once where a data chunk belongs and once where an
+** index chunk belongs still has to be walked. */
+static void testLeafSlotDoesNotHideWalk(void){
+  ChunkStore store;
+  ProllyHash aAbsent[2], aSame[2], aTop[2], hidden, asLeaf, asIndex, root;
+  int bMissing = 0;
+  int rc;
+
+  memset(&store, 0, sizeof(store));
+  rc = chunkStoreOpen(&store, sqlite3_vfs_find(0), ":memory:",
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB);
+  check("leaf slot: open store", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+  memset(aAbsent, 0x5a, sizeof(aAbsent));
+  aAbsent[1].data[0] = 0x5b;
+  rc = putIndexChunk(&store, 1, aAbsent, 2, &hidden);
+  aSame[0] = aSame[1] = hidden;
+  if( rc==SQLITE_OK ) rc = putIndexChunk(&store, 1, aSame, 2, &asLeaf);
+  if( rc==SQLITE_OK ) rc = putIndexChunk(&store, 2, aSame, 2, &asIndex);
+  aTop[0] = asLeaf;
+  aTop[1] = asIndex;
+  if( rc==SQLITE_OK ) rc = putIndexChunk(&store, 2, aTop, 2, &root);
+  check("leaf slot: build graph", rc==SQLITE_OK);
+  rc = remoteValidateGraphEx(&store, &root, 1, 0, 0, &bMissing);
+  check("leaf slot: missing children are found", rc==SQLITE_CORRUPT && bMissing);
+  chunkStoreClose(&store);
+}
+
 static void putLength(u8 *p, int n){
   p[0] = (u8)(n & 0xff);
   p[1] = (u8)((n >> 8) & 0xff);
@@ -247,6 +286,7 @@ int main(void){
   prollyHashCompute(pCommit, nCommit, &actual);
   testMissingChunks(pCommit, nCommit, &actual);
   testVerifyingDestination(pCommit, nCommit, &actual);
+  testLeafSlotDoesNotHideWalk();
   wrong = actual;
   wrong.data[0] ^= 0xff;
 

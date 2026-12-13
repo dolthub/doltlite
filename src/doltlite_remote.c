@@ -96,23 +96,41 @@ struct SyncEnqCtx {
   SyncQueue *q;
   ProllyHashSet *seen;
   ProllyHashSet *pChildless;
+  ProllyHashSet *pWalk;
   int nChild;
 };
 
+/* A hash is childless only while every reference to it sits where a data
+** chunk belongs. One reference from anywhere else queues it again to be
+** walked, or a pushed graph could hide a node behind a data-chunk slot. */
 static int syncChildCb(void *pCtx, const ProllyHash *pHash){
   SyncEnqCtx *ctx = (SyncEnqCtx*)pCtx;
   if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
   ctx->nChild++;
+  if( ctx->pChildless && prollyHashSetContains(ctx->pChildless, pHash)
+   && !prollyHashSetContains(ctx->pWalk, pHash) ){
+    int rc = prollyHashSetAdd(ctx->pWalk, pHash);
+    return rc==SQLITE_OK ? syncQueuePush(ctx->q, pHash) : rc;
+  }
   return syncEnqueueIfNew(ctx->q, ctx->seen, pHash);
 }
 
 static int syncChildlessCb(void *pCtx, const ProllyHash *pHash){
   SyncEnqCtx *ctx = (SyncEnqCtx*)pCtx;
   int rc = SQLITE_OK;
-  if( ctx->pChildless && !prollyHashIsEmpty(pHash) ){
+  if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  ctx->nChild++;
+  if( ctx->pChildless && !prollyHashSetContains(ctx->seen, pHash) ){
     rc = prollyHashSetAdd(ctx->pChildless, pHash);
   }
-  return rc==SQLITE_OK ? syncChildCb(pCtx, pHash) : rc;
+  return rc==SQLITE_OK ? syncEnqueueIfNew(ctx->q, ctx->seen, pHash) : rc;
+}
+
+static int syncIsChildless(
+  ProllyHashSet *pChildless, ProllyHashSet *pWalk, const ProllyHash *pHash
+){
+  return prollyHashSetContains(pChildless, pHash)
+      && !prollyHashSetContains(pWalk, pHash);
 }
 
 /* pChildless, when set, collects the children that need no walk of their
@@ -123,6 +141,7 @@ static int syncEnqueueChildrenEx(
   SyncQueue *q,
   ProllyHashSet *seen,
   ProllyHashSet *pChildless,
+  ProllyHashSet *pWalk,
   int *pnChild
 ){
   SyncEnqCtx ctx;
@@ -130,6 +149,7 @@ static int syncEnqueueChildrenEx(
   ctx.q = q;
   ctx.seen = seen;
   ctx.pChildless = pChildless;
+  ctx.pWalk = pWalk;
   ctx.nChild = 0;
   rc = doltliteEnumerateChunkChildrenEx(data, nData, syncChildCb,
                                         syncChildlessCb, &ctx);
@@ -144,7 +164,7 @@ static int syncEnqueueChildren(
   ProllyHashSet *seen,
   int *pnChild
 ){
-  return syncEnqueueChildrenEx(data, nData, q, seen, 0, pnChild);
+  return syncEnqueueChildrenEx(data, nData, q, seen, 0, 0, pnChild);
 }
 
 typedef int (*RemoteBatchChunkCb)(
@@ -178,6 +198,7 @@ struct RootBatchCtx {
   SyncQueue *pQueue;
   ProllyHashSet *pSeen;
   ProllyHashSet *pChildless;
+  ProllyHashSet *pWalk;
   int *pbMissing;
 };
 
@@ -190,7 +211,7 @@ static int rootBatchChunkCb(void *pCtx, const ProllyHash *pHash,
     return SQLITE_CORRUPT;
   }
   return syncEnqueueChildrenEx(pData, nData, ctx->pQueue, ctx->pSeen,
-                               ctx->pChildless, 0);
+                               ctx->pChildless, ctx->pWalk, 0);
 }
 
 static int remoteCheckLeafPresent(ChunkStore *pStore, const ProllyHash *pHash,
@@ -210,7 +231,7 @@ int remoteValidateGraphEx(
 ){
   SyncQueue queue;
   ProllyHashSet seen;
-  ProllyHashSet childless;
+  ProllyHashSet childless, walk;
   ProllyHash aBatch[CHUNK_READ_BATCH_MAX];
   RootBatchCtx ctx;
   ProllyHash hash;
@@ -229,9 +250,17 @@ int remoteValidateGraphEx(
     syncQueueFree(&queue);
     return rc;
   }
+  rc = prollyHashSetInit(&walk, 256);
+  if( rc!=SQLITE_OK ){
+    prollyHashSetFree(&childless);
+    prollyHashSetFree(&seen);
+    syncQueueFree(&queue);
+    return rc;
+  }
   ctx.pQueue = &queue;
   ctx.pSeen = &seen;
   ctx.pChildless = &childless;
+  ctx.pWalk = &walk;
   ctx.pbMissing = pbMissing;
   for(i=0; i<nRoots && rc==SQLITE_OK; i++){
     rc = syncEnqueueIfNew(&queue, &seen, &aRoots[i]);
@@ -242,7 +271,7 @@ int remoteValidateGraphEx(
         && syncQueuePop(&queue, &hash) ){
       if( pTrusted && prollyHashSetContains(pTrusted, &hash) ) continue;
       if( (pLeaves && prollyHashSetContains(pLeaves, &hash))
-       || prollyHashSetContains(&childless, &hash) ){
+       || syncIsChildless(&childless, &walk, &hash) ){
         rc = remoteCheckLeafPresent(pStore, &hash, pbMissing);
         continue;
       }
@@ -252,6 +281,7 @@ int remoteValidateGraphEx(
       rc = remoteReadBatchCb(pStore, aBatch, nBatch, rootBatchChunkCb, &ctx);
     }
   }
+  prollyHashSetFree(&walk);
   prollyHashSetFree(&childless);
   prollyHashSetFree(&seen);
   syncQueueFree(&queue);
@@ -374,7 +404,7 @@ static int remoteValidateGraphDiff(
 ){
   struct {
     SyncQueue rootQ, anchorQ, waveWork;
-    ProllyHashSet rootSeen, anchorSeen, trusted, pruned, childless;
+    ProllyHashSet rootSeen, anchorSeen, trusted, pruned, childless, walk;
   } s;
   ProllyHash aBatch[CHUNK_READ_BATCH_MAX];
   AnchorBatchCtx aCtx;
@@ -391,6 +421,7 @@ static int remoteValidateGraphDiff(
   if( rc==SQLITE_OK ) rc = prollyHashSetInit(&s.trusted, 256);
   if( rc==SQLITE_OK ) rc = prollyHashSetInit(&s.pruned, 256);
   if( rc==SQLITE_OK ) rc = prollyHashSetInit(&s.childless, 256);
+  if( rc==SQLITE_OK ) rc = prollyHashSetInit(&s.walk, 256);
   for(i=0; i<nRoots && rc==SQLITE_OK; i++){
     rc = syncEnqueueIfNew(&s.rootQ, &s.rootSeen, &aRoots[i]);
   }
@@ -405,6 +436,7 @@ static int remoteValidateGraphDiff(
   rCtx.pQueue = &s.rootQ;
   rCtx.pSeen = &s.rootSeen;
   rCtx.pChildless = &s.childless;
+  rCtx.pWalk = &s.walk;
   rCtx.pbMissing = pbMissing;
   if( rc==SQLITE_OK && syncQueuePending(&s.anchorQ)>0 ){
     rc = remoteExpandAnchorWave(&aCtx, s.anchorQ.nItems, 0);
@@ -424,7 +456,7 @@ static int remoteValidateGraphDiff(
       if( prollyHashSetContains(&s.trusted, &hash) ){
         rc = prollyHashSetAdd(&s.pruned, &hash);
       }else if( (pLeaves && prollyHashSetContains(pLeaves, &hash))
-             || prollyHashSetContains(&s.childless, &hash) ){
+             || syncIsChildless(&s.childless, &s.walk, &hash) ){
         rc = remoteCheckLeafPresent(pStore, &hash, pbMissing);
       }else{
         rc = syncQueuePush(&s.waveWork, &hash);
@@ -460,6 +492,7 @@ static int remoteValidateGraphDiff(
   }
 diff_done:
   prollyHashSetFree(&s.childless);
+  prollyHashSetFree(&s.walk);
   prollyHashSetFree(&s.pruned);
   prollyHashSetFree(&s.trusted);
   prollyHashSetFree(&s.anchorSeen);
