@@ -65,6 +65,17 @@ check "stranger_was_not_written" "0" "$out"
 idm=$(od -An -tx1 -j168 -N16 "$TMPROOT/moved.db" | tr -d ' \n')
 check "store_id_survives_commit_and_gc" "$ida" "$idm"
 
+"$DOLTLITE" "$TMPROOT/moved.db" "VACUUM INTO '$TMPROOT/copy.db';" >/dev/null 2>&1
+idc=$(od -An -tx1 -j168 -N16 "$TMPROOT/copy.db" | tr -d ' \n')
+if [ -n "$idc" ] && [ "$idc" != "$idm" ]; then
+  pass=$((pass+1))
+else
+  fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES vacuum_into_copy_has_own_id"
+  echo "  FAIL: vacuum_into_copy_has_own_id ($idc)"
+fi
+check "vacuum_into_copy_opens" "1" \
+  "$("$DOLTLITE" "$TMPROOT/copy.db" "SELECT count(*) FROM seed;" 2>&1)"
+
 echo
 echo "doltlite_store_identity: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

@@ -516,6 +516,7 @@ void csAdoptOpenedStoreState(ChunkStore *pDst, ChunkStore *pSrc){
   pDst->nDamageFingerBytes = pSrc->nDamageFingerBytes;
   memcpy(pDst->aDamageFinger, pSrc->aDamageFinger, sizeof(pDst->aDamageFinger));
   pDst->notADatabase = pSrc->notADatabase;
+  memcpy(pDst->aStoreId, pSrc->aStoreId, CS_STORE_ID_SIZE);
   csAdoptRefsState(pDst, pSrc);
   pSrc->file.pFile = 0;
   memset(&pSrc->index, 0, sizeof(pSrc->index));

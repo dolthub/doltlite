@@ -974,6 +974,8 @@ int doltliteGcWriteCompactedTo(
   finalSize = CHUNK_MANIFEST_SIZE + nDataBytes + indexSize;
 
   manifestCs = *cs;
+  /* A copy at another path is another store; a rewrite in place is not. */
+  if( pVfs ) sqlite3_randomness(CS_STORE_ID_SIZE, manifestCs.aStoreId);
   chunkIndexSetMetadata(&manifestCs.index, kept,
                         CHUNK_MANIFEST_SIZE + nDataBytes, indexSize);
   walStateSetOffset(&manifestCs.wal, finalSize);
