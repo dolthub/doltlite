@@ -116,6 +116,23 @@ check "unread_signature_column_runs_no_verifier" "3
 out=$("$DOLTLITE" "$DB" "SELECT signature FROM dolt_log WHERE message='unsigned';")
 check "dolt_log_signature_empty_when_unsigned" "" "$out"
 
+if [ "$WINDOWS" = 0 ]; then
+  # More input than a pipe holds, to a program that never reads it, and to
+  # one that fills its output first.
+  P="$TMPROOT/pipe.db"
+  EARLY="$TMPROOT/early.sh"
+  printf '%s\n' '#!/bin/sh' 'exit 3' > "$EARLY"
+  CHATTY="$TMPROOT/chatty.sh"
+  printf '%s\n' '#!/bin/sh' 'head -c 300000 /dev/zero | tr "\000" a' 'cat >/dev/null' > "$CHATTY"
+  chmod +x "$EARLY" "$CHATTY"
+  "$DOLTLITE" "$P" "CREATE TABLE t(id INTEGER PRIMARY KEY); SELECT dolt_config('user.name', printf('%.*c', 60000, 'n'));" >/dev/null 2>&1
+  out=$(DOLTLITE_GPG_PROGRAM="$EARLY" "$DOLTLITE" "$P" "SELECT dolt_commit('-S','-Am', printf('%.*c', 60000, 'm'));" 2>&1)
+  check_match "signer_that_exits_unread_is_reported" "did not produce a signature" "$out"
+  out=$(DOLTLITE_GPG_PROGRAM="$CHATTY" "$DOLTLITE" "$P" "SELECT length(dolt_commit('-S','-Am', printf('%.*c', 60000, 'm'))); SELECT length(dolt_signature('HEAD'));" 2>&1)
+  check "signer_that_writes_before_reading_is_drained" "40
+300000" "$out"
+fi
+
 if [ "$WINDOWS" = 1 ]; then
   printf '@echo FAKESIG\r\n' > "$TMPROOT/signer.cmd"
   out=$(DOLTLITE_GPG_PROGRAM="$(cygpath -w "$TMPROOT/signer.cmd")" "$DOLTLITE" "$K" "INSERT INTO t VALUES(9); SELECT dolt_commit('-S','-am','nope');" 2>&1)

@@ -52,6 +52,13 @@ static int shellIsBatchFile(const char *z){
                || sqlite3_stricmp(&z[n-4], ".cmd")==0);
 }
 
+typedef struct ShellPipeWrite ShellPipeWrite;
+struct ShellPipeWrite {
+  HANDLE h;
+  const unsigned char *p;
+  int n;
+};
+
 static void shellWriteAll(HANDLE h, const unsigned char *p, int n){
   while( n>0 ){
     DWORD w = 0;
@@ -59,6 +66,13 @@ static void shellWriteAll(HANDLE h, const unsigned char *p, int n){
     p += w;
     n -= (int)w;
   }
+}
+
+static DWORD WINAPI shellWriteThread(LPVOID pArg){
+  ShellPipeWrite *p = (ShellPipeWrite*)pArg;
+  shellWriteAll(p->h, p->p, p->n);
+  CloseHandle(p->h);
+  return 0;
 }
 
 /* Run gpg, or DOLTLITE_GPG_PROGRAM, with azArg after the program name. pIn
@@ -80,7 +94,8 @@ static int shellRunGpg(
   SECURITY_ATTRIBUTES sa;
   STARTUPINFOEXW si;
   PROCESS_INFORMATION pi;
-  HANDLE hInRd = 0, hInWr = 0, hOutRd = 0, hOutWr = 0, hErr = 0;
+  HANDLE hInRd = 0, hInWr = 0, hOutRd = 0, hOutWr = 0, hErr = 0, hWriter = 0;
+  ShellPipeWrite wr;
   HANDLE aInherit[3];
   SIZE_T nAttr = 0;
   LPPROC_THREAD_ATTRIBUTE_LIST pAttr = 0;
@@ -191,8 +206,12 @@ static int shellRunGpg(
   CloseHandle(pi.hThread);
   CloseHandle(hInRd); hInRd = 0;
   CloseHandle(hOutWr); hOutWr = 0;
-  shellWriteAll(hInWr, pIn, nIn);
-  CloseHandle(hInWr); hInWr = 0;
+  /* Written from a thread, so a program that fills its output before it
+  ** reads its input is still drained. */
+  wr.h = hInWr; wr.p = pIn; wr.n = nIn;
+  hWriter = CreateThread(0, 0, shellWriteThread, &wr, 0, 0);
+  if( !hWriter ) shellWriteThread(&wr);
+  hInWr = 0;
   for(;;){
     unsigned char *pNew = sqlite3_realloc(pOut, nOut + 4096);
     DWORD r = 0;
@@ -200,6 +219,10 @@ static int shellRunGpg(
     pOut = pNew;
     if( !ReadFile(hOutRd, pOut + nOut, 4096, &r, 0) || r==0 ) break;
     nOut += (int)r;
+  }
+  if( hWriter ){
+    WaitForSingleObject(hWriter, INFINITE);
+    CloseHandle(hWriter);
   }
   WaitForSingleObject(pi.hProcess, INFINITE);
   rc = GetExitCodeProcess(pi.hProcess, &code) ? (int)code : -1;
@@ -225,6 +248,10 @@ run_done:
 
 #else
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 
 /* Run gpg, or DOLTLITE_GPG_PROGRAM, with azArg after the program name. pIn
@@ -246,6 +273,7 @@ static int shellRunGpg(
   int nOut = 0;
   int status = 0;
   int n = 0;
+  void (*xPipe)(int);
   pid_t pid;
   if( !zProgram || !zProgram[0] ) zProgram = "gpg";
   *pzProgram = zProgram;
@@ -267,52 +295,83 @@ static int shellRunGpg(
     return -1;
   }
   if( pid==0 ){
-    int i;
-    int aFd[6];
-    aFd[0] = aIn[0]; aFd[1] = aIn[1]; aFd[2] = aOut[0]; aFd[3] = aOut[1];
-    aFd[4] = aExtra[0]; aFd[5] = aExtra[1];
-    dup2(aIn[0], 0);
-    dup2(aOut[1], 1);
-    if( bStderr ) dup2(aOut[1], 2);
-    /* The standard descriptors are in place, so 3 is free to replace. */
-    if( pExtra && aExtra[0]!=3 && dup2(aExtra[0], 3)<0 ) _exit(127);
-    for(i=0; i<6; i++){
-      if( aFd[i]>3 || (aFd[i]==3 && !pExtra) ) close(aFd[i]);
+    /* A pipe end may sit on 0-3 when the shell was started without them. */
+    int in = fcntl(aIn[0], F_DUPFD, 4);
+    int out = fcntl(aOut[1], F_DUPFD, 4);
+    int ex = pExtra ? fcntl(aExtra[0], F_DUPFD, 4) : -1;
+    if( in<0 || out<0 || (pExtra && ex<0) ) _exit(127);
+    close(aIn[0]); close(aIn[1]); close(aOut[0]); close(aOut[1]);
+    if( pExtra ){ close(aExtra[0]); close(aExtra[1]); }
+    if( dup2(in, 0)<0 || dup2(out, 1)<0 || (bStderr && dup2(out, 2)<0)
+     || (pExtra && dup2(ex, 3)<0) ){
+      _exit(127);
     }
+    close(in);
+    close(out);
+    if( pExtra ) close(ex);
     execvp(zProgram, (char*const*)azExec);
     _exit(127);
   }
   close(aIn[0]);
   close(aOut[1]);
-  if( pExtra ){
-    /* A signature is far below the pipe buffer, so this cannot block. */
-    close(aExtra[0]);
-    while( nExtra>0 ){
-      ssize_t w = write(aExtra[1], pExtra, (size_t)nExtra);
-      if( w<=0 ) break;
-      pExtra += w;
-      nExtra -= (int)w;
+  if( pExtra ) close(aExtra[0]);
+  /* The program may stop reading, or exit, with input still unsent, and may
+  ** fill its output before it reads any. */
+  xPipe = signal(SIGPIPE, SIG_IGN);
+  fcntl(aIn[1], F_SETFL, fcntl(aIn[1], F_GETFL)|O_NONBLOCK);
+  if( pExtra ) fcntl(aExtra[1], F_SETFL, fcntl(aExtra[1], F_GETFL)|O_NONBLOCK);
+  while( aOut[0]>=0 ){
+    struct pollfd aPoll[3];
+    int nPoll = 0, iIn = -1, iExtra = -1;
+    aPoll[nPoll].fd = aOut[0]; aPoll[nPoll++].events = POLLIN;
+    if( aIn[1]>=0 ){
+      iIn = nPoll; aPoll[nPoll].fd = aIn[1]; aPoll[nPoll++].events = POLLOUT;
     }
-    close(aExtra[1]);
+    if( aExtra[1]>=0 ){
+      iExtra = nPoll;
+      aPoll[nPoll].fd = aExtra[1]; aPoll[nPoll++].events = POLLOUT;
+    }
+    if( poll(aPoll, nPoll, -1)<0 ){
+      if( errno==EINTR ) continue;
+      break;
+    }
+    if( iIn>=0 && aPoll[iIn].revents ){
+      ssize_t w = nIn>0 ? write(aIn[1], pIn, (size_t)nIn) : 0;
+      if( w>0 ){ pIn += w; nIn -= (int)w; }
+      if( nIn<=0 || (w<0 && errno!=EAGAIN && errno!=EINTR) ){
+        close(aIn[1]);
+        aIn[1] = -1;
+      }
+    }
+    if( iExtra>=0 && aPoll[iExtra].revents ){
+      ssize_t w = nExtra>0 ? write(aExtra[1], pExtra, (size_t)nExtra) : 0;
+      if( w>0 ){ pExtra += w; nExtra -= (int)w; }
+      if( nExtra<=0 || (w<0 && errno!=EAGAIN && errno!=EINTR) ){
+        close(aExtra[1]);
+        aExtra[1] = -1;
+      }
+    }
+    if( aPoll[0].revents ){
+      unsigned char *pNew = sqlite3_realloc(pOut, nOut + 4096);
+      ssize_t r;
+      if( !pNew ){ sqlite3_free(pOut); pOut = 0; nOut = 0; break; }
+      pOut = pNew;
+      r = read(aOut[0], pOut + nOut, 4096);
+      if( r<0 && errno==EINTR ) continue;
+      if( r<=0 ) break;
+      nOut += (int)r;
+    }
   }
-  while( nIn>0 ){
-    ssize_t w = write(aIn[1], pIn, (size_t)nIn);
-    if( w<=0 ) break;
-    pIn += w;
-    nIn -= (int)w;
-  }
-  close(aIn[1]);
-  for(;;){
-    unsigned char *pNew = sqlite3_realloc(pOut, nOut + 4096);
-    ssize_t r;
-    if( !pNew ){ sqlite3_free(pOut); pOut = 0; nOut = 0; break; }
-    pOut = pNew;
-    r = read(aOut[0], pOut + nOut, 4096);
-    if( r<=0 ) break;
-    nOut += (int)r;
-  }
+  if( aIn[1]>=0 ) close(aIn[1]);
+  if( aExtra[1]>=0 ) close(aExtra[1]);
   close(aOut[0]);
-  while( waitpid(pid, &status, 0)<0 ){}
+  signal(SIGPIPE, xPipe);
+  while( waitpid(pid, &status, 0)<0 ){
+    if( errno!=EINTR ){
+      sqlite3_free(pOut);
+      return -1;
+    }
+  }
   *ppOut = pOut;
   *pnOut = nOut;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
