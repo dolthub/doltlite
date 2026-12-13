@@ -1271,6 +1271,18 @@ int doltliteCredsModuleRegister(sqlite3 *db){
 #endif
 }
 
+int remoteLoadRefsView(const u8 *pData, int nData, ChunkStore *pRefs){
+  memset(pRefs, 0, sizeof(*pRefs));
+  if( !pData || nData<=0 ) return SQLITE_NOTFOUND;
+  return chunkStoreLoadRefsFromBlob(pRefs, pData, nData);
+}
+
+const char *remoteScopedTagName(const char *zRef){
+  int nPrefix = (int)sizeof(REMOTE_TAG_SCOPE_PREFIX) - 1;
+  if( !zRef || strncmp(zRef, REMOTE_TAG_SCOPE_PREFIX, nPrefix)!=0 ) return 0;
+  return zRef[nPrefix] ? zRef + nPrefix : 0;
+}
+
 #else
 
 static void doltliteRemotesDisabled(
@@ -1307,17 +1319,5 @@ int doltliteCredsModuleRegister(sqlite3 *db){
 }
 
 #endif
-
-int remoteLoadRefsView(const u8 *pData, int nData, ChunkStore *pRefs){
-  memset(pRefs, 0, sizeof(*pRefs));
-  if( !pData || nData<=0 ) return SQLITE_NOTFOUND;
-  return chunkStoreLoadRefsFromBlob(pRefs, pData, nData);
-}
-
-const char *remoteScopedTagName(const char *zRef){
-  int nPrefix = (int)sizeof(REMOTE_TAG_SCOPE_PREFIX) - 1;
-  if( !zRef || strncmp(zRef, REMOTE_TAG_SCOPE_PREFIX, nPrefix)!=0 ) return 0;
-  return zRef[nPrefix] ? zRef + nPrefix : 0;
-}
 
 #endif
