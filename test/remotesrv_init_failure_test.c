@@ -116,6 +116,9 @@ static void setFailure(int failAt){
 }
 
 #ifndef _WIN32
+/* Sent with every request when set. */
+static const char *zExtraHeader = "";
+
 static int httpExchangeStatus(int port, const char *zMethod, const char *zPath){
   int fd;
   struct sockaddr_in sa;
@@ -134,8 +137,8 @@ static int httpExchangeStatus(int port, const char *zMethod, const char *zPath){
     return -1;
   }
   nReq = snprintf(zReq, sizeof(zReq),
-                  "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
-                  zMethod, zPath);
+                  "%s %s HTTP/1.1\r\nHost: localhost\r\n%sContent-Length: 0\r\n\r\n",
+                  zMethod, zPath, zExtraHeader);
   while( nSent<nReq ){
     ssize_t w = send(fd, zReq + nSent, (size_t)(nReq - nSent), 0);
     if( w<=0 ) break;
@@ -515,6 +518,14 @@ int main(void){
               httpExchangeStatus(port, "GET", "/app.db/root")==200);
         check("canonical_app_db_creates_one_cache_entry",
               doltliteRemoteSrvDbCacheCountForTest(pSrv)==1);
+
+        zExtraHeader = "X-Doltlite-Format-Version: 12\r\n";
+        check("other_format_version_refused_426",
+              httpExchangeStatus(port, "GET", "/app.db/root")==426);
+        zExtraHeader = "X-Doltlite-Format-Version: 13\r\n";
+        check("same_format_version_200",
+              httpExchangeStatus(port, "GET", "/app.db/root")==200);
+        zExtraHeader = "";
 
         /* Split-write pending connections exercise both i < nPending (swap)
         ** and i == nPending (skip self-assignment) in serverLoop() (#6503). */

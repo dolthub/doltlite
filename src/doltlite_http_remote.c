@@ -27,6 +27,8 @@ struct HttpRemote {
   int useTls;
   int timeoutMs;
   i64 retryDeadlineMs;
+  /* What the last response said the remote reads; 0 when it did not say. */
+  int iRemoteFormat;
   char *zBasePath;
 #if !defined(__EMSCRIPTEN__)
   DoltliteConn *pConn;
@@ -231,6 +233,9 @@ static int httpFormatAuthHeader(
 ** worker signalled through Atomics.wait. */
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#if CHUNK_STORE_VERSION!=13
+# error "the format version the JavaScript below sends is out of date"
+#endif
 
 EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
                                   const char *zAuth,
@@ -261,6 +266,7 @@ EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
         xhr.overrideMimeType("text/plain; charset=x-user-defined");
       }
       if (auth) xhr.setRequestHeader("Authorization", auth);
+      xhr.setRequestHeader("X-Doltlite-Format-Version", "13");
       if (body) xhr.setRequestHeader("Content-Type", "application/octet-stream");
       xhr.send(body);
       if (binaryString) {
@@ -294,7 +300,8 @@ EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
           "    const opt = { method: spec.method };",
           "    if(spec.timeoutMs > 0 && typeof AbortSignal !== 'undefined'",
           "       && AbortSignal.timeout) opt.signal = AbortSignal.timeout(spec.timeoutMs);",
-          "    if(spec.auth) opt.headers = { Authorization: spec.auth };",
+          "    opt.headers = { 'X-Doltlite-Format-Version': '13' };",
+          "    if(spec.auth) opt.headers.Authorization = spec.auth;",
           "    if(nb > 0){",
           "      opt.body = Buffer.from(new Uint8Array(req, nj, nb));",
           "      opt.headers = Object.assign({}, opt.headers, {'Content-Type':'application/octet-stream'});",
@@ -610,7 +617,7 @@ static int httpRequestOnce(
   }
   rc = doltliteHttpReadResponse(httpConnReadAdapter, p->pConn, pStatus, ppResp,
                                 pnResp, &closeConnection, pTransportError,
-                                &receivedBytes);
+                                &receivedBytes, &p->iRemoteFormat);
   if( pReceivedBytes ) *pReceivedBytes = receivedBytes;
   if( rc != SQLITE_OK ){
     if( *pTransportError && (rc==SQLITE_IOERR || rc==SQLITE_PROTOCOL) ){
@@ -716,6 +723,18 @@ static int httpRequestChecked(
      && !((flags & HTTP_REQ_ALLOW_204) && status==204) ){
       rc = httpMapError(p, status, pResp, nResp);
     }
+#if !defined(__EMSCRIPTEN__)
+    /* A remote that names no format predates the header. */
+    if( rc==SQLITE_OK && p->iRemoteFormat
+     && p->iRemoteFormat!=CHUNK_STORE_VERSION ){
+      char *zMsg = sqlite3_mprintf(
+          "remote serves storage format %d; this build reads %d",
+          p->iRemoteFormat, CHUNK_STORE_VERSION);
+      if( zMsg ) httpSetLastError(p, zMsg);
+      sqlite3_free(zMsg);
+      rc = SQLITE_ERROR;
+    }
+#endif
   }while( (flags & HTTP_REQ_RETRY_BUSY)
        && rc==SQLITE_BUSY && doltliteRemoteDefaultBusyRetry(nBusy++) );
 

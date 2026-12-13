@@ -17,6 +17,7 @@ char *doltliteHttpFormatRequestHeaders(
   i64 nBody
 );
 
+/* *pFormatVersion is 0 when the response does not give one. */
 int doltliteHttpReadResponse(
   int (*xRead)(void*, void*, int),
   void *pCtx,
@@ -25,7 +26,8 @@ int doltliteHttpReadResponse(
   int *pnBody,
   int *pCloseConnection,
   int *pTransportError,
-  int *pReceivedBytes
+  int *pReceivedBytes,
+  int *pFormatVersion
 );
 
 int doltliteHttpParseChunkBatch(

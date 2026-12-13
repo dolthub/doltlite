@@ -134,16 +134,18 @@ static int formatResponseHeader(
       "HTTP/1.1 %d %s\r\n"
       "Content-Type: %s\r\n"
       "Content-Length: %d\r\n"
+      DOLTLITE_HTTP_FORMAT_HEADER ": %d\r\n"
       "Connection: close\r\n"
       "\r\n",
-      status, zStatus, zContentType, nBody);
+      status, zStatus, zContentType, nBody, CHUNK_STORE_VERSION);
   }else{
     sqlite3_snprintf(nHeaderMax, zHeader,
       "HTTP/1.1 %d %s\r\n"
       "Content-Length: %d\r\n"
+      DOLTLITE_HTTP_FORMAT_HEADER ": %d\r\n"
       "Connection: close\r\n"
       "\r\n",
-      status, zStatus, nBody);
+      status, zStatus, nBody, CHUNK_STORE_VERSION);
   }
   return (int)strlen(zHeader);
 }
@@ -260,6 +262,14 @@ static void sendStructuredError(
   nBody = (int)strlen(zBody);
   sendResponseEx(fd, httpStatus, zHttpReason, "application/json",
                  (const u8*)zBody, nBody);
+}
+
+static void sendFormatMismatch(DoltliteConn *fd){
+  char zMsg[96];
+  sqlite3_snprintf(sizeof(zMsg), zMsg, "this remote serves storage format %d;"
+                   " the client reads a different one", CHUNK_STORE_VERSION);
+  sendStructuredError(fd, 426, "Upgrade Required", "format_version",
+                      SQLITE_ERROR, zMsg);
 }
 
 static void sendBadRequest(DoltliteConn *fd){
@@ -390,7 +400,8 @@ static int parseRequestHeaders(
   char *zPath, int nPathMax,
   char *zAuth, int nAuthMax,
   int *pContentLength,
-  int *pContentRc
+  int *pContentRc,
+  int *pFormat
 ){
   int contentLength = 0;
   int contentRc = 0;
@@ -405,6 +416,7 @@ static int parseRequestHeaders(
 
   *pContentLength = 0;
   *pContentRc = 0;
+  *pFormat = 0;
   if( zAuth && nAuthMax>0 ) zAuth[0] = '\0';
   if( nHeader<=0 || nHeader>nPrefix || nHeader>=MAX_HEADER_SIZE ) return -1;
   if( memchr(zPrefix, '\0', (size_t)nHeader)!=0 ) return -1;
@@ -464,6 +476,12 @@ static int parseRequestHeaders(
                  hdr.zName, (int)hdr.nName, "Transfer-Encoding") ){
       /* Chunked request bodies are not implemented. */
       if( contentRc==0 ) contentRc = -1;
+    }else if( doltliteHttpHeaderNameEquals(
+                 hdr.zName, (int)hdr.nName, DOLTLITE_HTTP_FORMAT_HEADER) ){
+      uint64_t nValue = 0;
+      *pFormat = doltliteParseDecimal(hdr.zValue, hdr.zValue + hdr.nValue,
+                                      0x7fffffff, &nValue)==DOLTLITE_DECIMAL_OK
+               ? (int)nValue : -1;
     }else if( zAuth && nAuthMax>0
            && doltliteHttpHeaderNameEquals(
                 hdr.zName, (int)hdr.nName, "Authorization") ){
@@ -487,11 +505,13 @@ int requestHeaderStatus(
 ){
   char zMethod[16], zPath[512], zAuth[1024];
   int contentRc;
+  int iFormat;
   int rc;
 
   rc = parseRequestHeaders(zPrefix, nPrefix, nHeader,
                            zMethod, sizeof(zMethod), zPath, sizeof(zPath),
-                           zAuth, sizeof(zAuth), pContentLength, &contentRc);
+                           zAuth, sizeof(zAuth), pContentLength, &contentRc,
+                           &iFormat);
   if( rc!=0 ) return 400;
   if( pSrv->authKeysDir
    && doltliteCredsVerifyBearer(zAuth, pSrv->audience, pSrv->authKeysDir,
@@ -499,7 +519,9 @@ int requestHeaderStatus(
     return 401;
   }
   if( contentRc==-2 ) return 413;
-  return contentRc==0 ? 200 : 400;
+  if( contentRc!=0 ) return 400;
+  /* A client that names no format predates the header and is let through. */
+  return iFormat==0 || iFormat==CHUNK_STORE_VERSION ? 200 : 426;
 }
 
 static int parsePath(
@@ -1456,6 +1478,13 @@ static int classifyRemoteRoute(const char *zMethod, const char *zEndpoint){
   return REMOTE_ROUTE_BAD_METHOD;
 }
 
+static void sendRequestStatus(DoltliteConn *fd, int requestStatus){
+  if( requestStatus==401 ) sendSqliteError(fd, SQLITE_AUTH);
+  else if( requestStatus==413 ) sendSqliteError(fd, SQLITE_TOOBIG);
+  else if( requestStatus==426 ) sendFormatMismatch(fd);
+  else sendBadRequest(fd);
+}
+
 void handleRequest(
   DoltliteServer *pSrv,
   DoltliteConn *fd,
@@ -1481,6 +1510,7 @@ void handleRequest(
   int exists = 0;
   int contentLength = 0;
   int contentRc = 0;
+  int iFormat = 0;
   sqlite3_vfs *pVfs;
   RemoteSrvPending pending;
   RemoteSrvHook hook;
@@ -1490,16 +1520,14 @@ void handleRequest(
   char *zKid = 0;
 
   if( requestStatus!=200 ){
-    if( requestStatus==401 ) sendSqliteError(fd, SQLITE_AUTH);
-    else if( requestStatus==413 ) sendSqliteError(fd, SQLITE_TOOBIG);
-    else sendBadRequest(fd);
+    sendRequestStatus(fd, requestStatus);
     return;
   }
   rc = parseRequestHeaders(zPrefix, nPrefix, nHeader,
                            zMethod, sizeof(zMethod),
                            zPath, sizeof(zPath),
                            zAuth, sizeof(zAuth),
-                           &contentLength, &contentRc);
+                           &contentLength, &contentRc, &iFormat);
   if( rc!=0 || contentRc!=0 || contentLength!=nBody ){
     sendBadRequest(fd);
     return;
