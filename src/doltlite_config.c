@@ -277,6 +277,7 @@ int doltliteMaybeSeedRepo(sqlite3 *db){
   if( !cs || sqlite3_db_readonly(db, "main")==1 ) return SQLITE_OK;
   if( refsTableBranchCount(&cs->refs)==0 ){
     int bNeedsSeed;
+    if( cs->notADatabase ) return SQLITE_NOTADB;
     rc = doltliteLockAndRefreshBusy(db, cs);
     if( rc!=SQLITE_OK ) return rc;
     rc = chunkStoreEnsureRefsFresh(cs);
