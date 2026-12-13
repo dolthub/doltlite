@@ -3535,6 +3535,40 @@ static void testCatalogScratchReuseGrowAndRollback(void){
 /* Verifies byte-for-byte identity and round-trip fidelity of the stack
 ** fast-path (nSequences 0..4 within 256 B) vs heap fallback (>256 B or >=5
 ** sequences) in chunkStoreSerializeRefs. */
+/* Rolling back a refs replacement empties a group that was empty before. */
+static void testRefsUndoRestoresEmptyGroup(void){
+  ChunkStore src, cs;
+  ChunkStoreRefsUndo undo;
+  ProllyHash h;
+  u8 *pBlob = 0;
+  int nBlob = 0;
+  int rc;
+
+  printf("--- refs undo: a group that started empty ---\n");
+  memset(&src, 0, sizeof(src));
+  memset(&h, 0x11, sizeof(h));
+  rc = chunkStoreSetDefaultBranch(&src, "main");
+  if( rc==SQLITE_OK ) rc = chunkStoreAddBranch(&src, "main", &h);
+  if( rc==SQLITE_OK ) rc = chunkStoreAddTag(&src, "v1", &h);
+  if( rc==SQLITE_OK ) rc = chunkStoreSerializeRefsToBlob(&src, &pBlob, &nBlob);
+  chunkStoreClose(&src);
+  check("refs_undo_empty_blob", rc==SQLITE_OK);
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:",
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB);
+  check("refs_undo_empty_open", rc==SQLITE_OK && cs.refs.nTags==0);
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreRefsUndoBegin(&cs, &undo);
+    if( rc==SQLITE_OK ) rc = chunkStoreLoadRefsFromBlob(&cs, pBlob, nBlob);
+    check("refs_undo_empty_loaded", rc==SQLITE_OK && cs.refs.nTags==1);
+    chunkStoreRefsUndoEnd(&cs, &undo, 1);
+    check("refs_undo_empty_rolled_back",
+          cs.refs.nTags==0 && cs.refs.aTags==0 && !cs.bRefsStale);
+    chunkStoreClose(&cs);
+  }
+  sqlite3_free(pBlob);
+}
+
 static void testRefsSerializeStackFastPathAndFallback(void){
   ChunkStore cs;
   ProllyHash hCommit, hWs;
@@ -4187,6 +4221,7 @@ int main(void){
   testSpoolRadixSortDedupAndEdgeCases();
   testCatalogScratchReuseGrowAndRollback();
   testRefsSerializeStackFastPathAndFallback();
+  testRefsUndoRestoresEmptyGroup();
   testWorkingSetSingleBranchFastPathVsMulti();
 #ifndef _WIN32
   testPageAlignedZeroTail();

@@ -520,7 +520,6 @@ int csRefsGroupDrop(ChunkStore *cs, int g){
   RefsUndo *p;
   csRefsNoteAll(cs);
   if( !refsUndoActive(cs) ) return 0;
-  if( !REFS_ARR(&cs->refs, g) ) return 1;
   p = refsUndoPushQuiet(cs, REFS_UNDO_GROUP, g);
   if( !p ) return 0;
   p->a = REFS_ARR(&cs->refs, g);
@@ -533,7 +532,6 @@ int csRefsGroupDrop(ChunkStore *cs, int g){
 int csRefsArenaDrop(ChunkStore *cs){
   RefsUndo *p;
   if( !refsUndoActive(cs) ) return 0;
-  if( !cs->refs.zArena ) return 1;
   p = refsUndoPushQuiet(cs, REFS_UNDO_ARENA, 0);
   if( !p ) return 0;
   p->z = cs->refs.zArena;
