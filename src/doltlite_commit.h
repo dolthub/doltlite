@@ -18,6 +18,11 @@
 ** tags strictly ascending so the encoding is canonical. A reader skips an
 ** unknown tag only when it has DOLTLITE_COMMIT_EXT_IGNORABLE set. */
 #define DOLTLITE_COMMIT_EXT_IGNORABLE 0x80
+/* An extension with this bit starts with a count byte and that many chunk
+** addresses. A reader that does not know the extension still walks them, so
+** nothing it points at is collected or left behind by a push. Neither
+** extension below has it: every reader knows where their addresses are. */
+#define DOLTLITE_COMMIT_EXT_HAS_ADDRS 0x40
 /* Height (8 bytes, little-endian) and the root of the commit's closure. */
 #define DOLTLITE_COMMIT_EXT_CLOSURE 0x80
 #define DOLTLITE_COMMIT_CLOSURE_SIZE (8 + PROLLY_HASH_SIZE)
@@ -56,6 +61,10 @@ int doltliteCommitSerialize(const DoltliteCommit *c, u8 **ppOut, int *pnOut);
 int doltliteCommitSignedPayload(const DoltliteCommit *c, u8 **ppOut, int *pnOut);
 
 int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c);
+
+/* Calls x for each address in an extension this reader does not know. */
+int doltliteCommitExtraAddrs(const DoltliteCommit *c,
+                             int (*x)(void*, const ProllyHash*), void *pArg);
 
 void doltliteCommitClear(DoltliteCommit *c);
 

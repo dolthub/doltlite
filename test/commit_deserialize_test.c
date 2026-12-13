@@ -8,6 +8,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_commit.h"
+#include "prolly_chunk_walk.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -172,6 +173,45 @@ static void testUnknownExtensionKept(void){
   sqlite3_free(payload);
 }
 
+static int countAddrCb(void *pCtx, const ProllyHash *pHash){
+  if( pHash->data[0]==0xAB ) (*(int*)pCtx)++;
+  return SQLITE_OK;
+}
+
+/* An extension this reader does not know, marked as holding addresses, has
+** them walked; one whose count overruns it is refused. */
+static void testUnknownExtensionAddrs(void){
+  DoltliteCommit in;
+  u8 *buf = 0, *ext = 0;
+  int n = 0, nSeen = 0, nExt = 5 + 1 + 2*PROLLY_HASH_SIZE + 3, rc;
+  memset(&in, 0, sizeof(in));
+  in.timestamp = 7;
+  in.zName = "a"; in.zEmail = "b"; in.zMessage = "c";
+  rc = doltliteCommitSerialize(&in, &buf, &n);
+  ext = malloc(n + nExt);
+  if( rc==SQLITE_OK ){
+    u8 *q = ext + n;
+    memcpy(ext, buf, n);
+    q[0] = 0xC2;
+    q[1] = (u8)(nExt-5); q[2] = 0; q[3] = 0; q[4] = 0;
+    q[5] = 2;
+    memset(q+6, 0xAB, 2*PROLLY_HASH_SIZE);
+    memset(q+6+2*PROLLY_HASH_SIZE, 'x', 3);
+    rc = doltliteEnumerateChunkChildren(ext, n+nExt, countAddrCb, &nSeen);
+  }
+  if( rc!=SQLITE_OK || nSeen!=2 ){
+    fprintf(stderr, "FAIL unknown extension addresses: rc=%d seen=%d\n",
+            rc, nSeen);
+    failures++;
+  }else{
+    printf("ok unknown extension addresses\n");
+    ext[n+5] = 3;
+    expectCorrupt("extension_address_count_overruns", ext, n+nExt);
+  }
+  free(ext);
+  sqlite3_free(buf);
+}
+
 /* The closure field round-trips, is part of what a signature covers, and is
 ** refused when it disagrees with the parent list. */
 static void testClosure(void){
@@ -265,6 +305,7 @@ int main(void){
   testSignatureAndPayload();
   testClosure();
   testUnknownExtensionKept();
+  testUnknownExtensionAddrs();
   testTrailingByte();
 
   /* Truncated after a non-empty name: the email length prefix would be read

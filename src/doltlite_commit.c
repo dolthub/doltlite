@@ -216,6 +216,12 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
         memcpy(c->aSignature, p, nExt);
         c->nSignature = (int)nExt;
       }
+      if( tag>DOLTLITE_COMMIT_EXT_SIGNATURE
+       && (tag & DOLTLITE_COMMIT_EXT_HAS_ADDRS)
+       && (nExt<1 || 1+(u32)p[0]*PROLLY_HASH_SIZE>nExt) ){
+        doltliteCommitClear(c);
+        return SQLITE_CORRUPT;
+      }
       if( tag>DOLTLITE_COMMIT_EXT_SIGNATURE && !c->aExtra ){
         c->nExtra = (int)(data + nData - (p - 5));
         c->aExtra = sqlite3_malloc(c->nExtra);
@@ -227,6 +233,27 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
   }
 
   return SQLITE_OK;
+}
+
+int doltliteCommitExtraAddrs(
+  const DoltliteCommit *c, int (*x)(void*, const ProllyHash*), void *pArg
+){
+  const u8 *p = c->aExtra;
+  const u8 *pEnd = p + c->nExtra;
+  int rc = SQLITE_OK;
+  while( rc==SQLITE_OK && p<pEnd ){
+    u32 nExt = (u32)p[1] | ((u32)p[2]<<8) | ((u32)p[3]<<16) | ((u32)p[4]<<24);
+    if( p[0] & DOLTLITE_COMMIT_EXT_HAS_ADDRS ){
+      int i;
+      for(i=0; i<p[5] && rc==SQLITE_OK; i++){
+        ProllyHash h;
+        memcpy(h.data, p+6+i*PROLLY_HASH_SIZE, PROLLY_HASH_SIZE);
+        if( !prollyHashIsEmpty(&h) ) rc = x(pArg, &h);
+      }
+    }
+    p += 5 + nExt;
+  }
+  return rc;
 }
 
 void doltliteCommitClear(DoltliteCommit *c){

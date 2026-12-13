@@ -175,6 +175,7 @@ static int enumerateCommitChildren(
   if( rc==SQLITE_OK && commit.bClosure && !prollyHashIsEmpty(&commit.closure) ){
     rc = xChild(ctx, &commit.closure);
   }
+  if( rc==SQLITE_OK ) rc = doltliteCommitExtraAddrs(&commit, xChild, ctx);
   doltliteCommitClear(&commit);
   return rc;
 }
