@@ -38,7 +38,11 @@ class NightlyPerformanceReportTest(unittest.TestCase):
                                               [("regression", failure)]*3)
                 self.assertEqual(nightly_report.main(arguments + ["--remote-gates"]), 0)
                 self.assertIn("Nightly result: **FAIL**", output.read_text())
-                self.assertIn("Timing gate: FAIL after 3 attempt(s)", output.read_text())
+                summary = output.read_text().split(
+                    "<summary>Detailed file-remote measurements</summary>", 1
+                )[0]
+                self.assertIn("Timing gate: FAIL after 3 attempt(s)", summary)
+                self.assertIn("| clone_initial | 3000 | FAIL |", summary)
                 self.assertEqual(result.read_text(), "FAIL\n")
 
     def test_new_nightly_runs_cannot_use_ungated_measurements(self):
@@ -131,7 +135,12 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             report = output.read_text()
             self.assertIn("## File remote performance", report)
             self.assertIn("100,000,000 logical payload bytes", report)
-            self.assertIn("pull_fast_forward", report)
+            _, details = report.split(
+                "<details>\n<summary>Detailed file-remote measurements</summary>\n\n", 1
+            )
+            table, _ = details.split("\n\n</details>", 1)
+            self.assertTrue(table.startswith("| Operation | Binary | Median ms |"))
+            self.assertIn("| pull_fast_forward | candidate |", table)
             self.assertIn("No speed thresholds are enforced", report)
             self.assertIn("Nightly result: **PASS**", report)
             self.assertEqual(result.read_text(), "PASS\n")
@@ -186,32 +195,32 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             ]
         else:
             results = (
-                "mem_reads\tpoint\t100\t150\n"
-                "mem_writes\tinsert\t100\t175\n"
+                "mem_reads\tpoint\t100\t50\n"
+                "mem_writes\tinsert\t100\t70\n"
                 "file_reads\tpoint\t200\t100\n"
-                "file_writes\tinsert\t200\t250\n"
-                "ac_reads\tpoint\t200\t210\n"
-                "ac_writes\tinsert_ac\t100\t200\n"
+                "file_writes\tinsert\t200\t120\n"
+                "ac_reads\tpoint\t200\t110\n"
+                "ac_writes\tinsert_ac\t100\t150\n"
             )
             samples = [
-                ("mem_reads", "point", 1, 100, 140),
-                ("mem_reads", "point", 2, 100, 150),
-                ("mem_reads", "point", 3, 100, 160),
-                ("mem_writes", "insert", 1, 100, 170),
-                ("mem_writes", "insert", 2, 100, 175),
-                ("mem_writes", "insert", 3, 100, 180),
+                ("mem_reads", "point", 1, 100, 45),
+                ("mem_reads", "point", 2, 100, 50),
+                ("mem_reads", "point", 3, 100, 55),
+                ("mem_writes", "insert", 1, 100, 65),
+                ("mem_writes", "insert", 2, 100, 70),
+                ("mem_writes", "insert", 3, 100, 75),
                 ("file_reads", "point", 1, 200, 90),
                 ("file_reads", "point", 2, 200, 100),
                 ("file_reads", "point", 3, 200, 110),
-                ("file_writes", "insert", 1, 200, 240),
-                ("file_writes", "insert", 2, 200, 250),
-                ("file_writes", "insert", 3, 200, 260),
-                ("ac_reads", "point", 1, 200, 200),
-                ("ac_reads", "point", 2, 200, 210),
-                ("ac_reads", "point", 3, 200, 220),
-                ("ac_writes", "insert_ac", 1, 100, 190),
-                ("ac_writes", "insert_ac", 2, 100, 200),
-                ("ac_writes", "insert_ac", 3, 100, 210),
+                ("file_writes", "insert", 1, 200, 110),
+                ("file_writes", "insert", 2, 200, 120),
+                ("file_writes", "insert", 3, 200, 130),
+                ("ac_reads", "point", 1, 200, 100),
+                ("ac_reads", "point", 2, 200, 110),
+                ("ac_reads", "point", 3, 200, 120),
+                ("ac_writes", "insert_ac", 1, 100, 140),
+                ("ac_writes", "insert_ac", 2, 100, 150),
+                ("ac_writes", "insert_ac", 3, 100, 160),
             ]
         (directory / f"{name}.tsv").write_text(
             results, encoding="utf-8"
@@ -245,30 +254,24 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         autocommit = nightly_report.Result(
             "ac_writes", "insert_ac", 100, 600
         )
-        self.assertEqual(nightly_report.individual_limit(ordinary), 2.3)
-        self.assertEqual(nightly_report.individual_limit(autocommit), 3.6)
-        self.assertEqual(nightly_report.average_limit("mem_reads"), 1.8)
-        self.assertEqual(nightly_report.average_limit("ac_writes"), 2.6)
+        self.assertEqual(nightly_report.individual_limit(ordinary), 1.25)
+        self.assertEqual(nightly_report.individual_limit(autocommit), 2.35)
+        self.assertEqual(nightly_report.average_limit("mem_reads"), 0.75)
+        self.assertEqual(nightly_report.average_limit("ac_writes"), 1.65)
 
         limits = {
-            "BENCH_MAX_MULTIPLIER": "2.3",
-            "BENCH_AVG_MAX_MULTIPLIER": "1.8",
-            "BENCH_AC_WRITE_MAX_MULTIPLIER": "3.6",
-            "BENCH_AC_WRITE_AVG_MAX_MULTIPLIER": "2.6",
+            "BENCH_MAX_MULTIPLIER": "1.25",
+            "BENCH_AVG_MAX_MULTIPLIER": "0.75",
+            "BENCH_AC_WRITE_MAX_MULTIPLIER": "2.35",
+            "BENCH_AC_WRITE_AVG_MAX_MULTIPLIER": "1.65",
         }
 
         repository = pathlib.Path(__file__).parent.parent
-        for script in (
-            "sysbench_compare.sh",
-            "sysbench_compare_textpk.sh",
-            "sysbench_compare_blobpk.sh",
-            "sysbench_compare_compositepk.sh",
-        ):
-            contents = (repository / "test" / script).read_text(
-                encoding="utf-8"
-            )
-            for variable, limit in limits.items():
-                self.assertIn(f"{variable}=${{{variable}:-{limit}}}", contents)
+        defaults = (repository / "test/lib/sysbench_benchmark.sh").read_text(
+            encoding="utf-8"
+        )
+        for variable, limit in limits.items():
+            self.assertIn(f'{variable}="${{{variable}:-{limit}}}"', defaults)
 
         workflow = (
             repository / ".github" / "workflows" /
@@ -284,14 +287,14 @@ class NightlyPerformanceReportTest(unittest.TestCase):
 
     def test_accepts_observed_autocommit_runner_variation(self):
         timings = (
-            ("oltp_bulk_insert_ac", 21296, 32298),
-            ("oltp_insert_ac", 23558, 53995),
-            ("oltp_update_index_ac", 23900, 82284),
-            ("oltp_update_non_index_ac", 18015, 39713),
-            ("oltp_delete_insert_ac", 21880, 54803),
-            ("oltp_write_only_ac", 22007, 62200),
-            ("types_delete_insert_ac", 18844, 41495),
-            ("oltp_read_write_ac", 26645, 68164),
+            ("oltp_bulk_insert_ac", 16263, 19090),
+            ("oltp_insert_ac", 18629, 24926),
+            ("oltp_update_index_ac", 19310, 43132),
+            ("oltp_update_non_index_ac", 16537, 21795),
+            ("oltp_delete_insert_ac", 19078, 33499),
+            ("oltp_write_only_ac", 18106, 32077),
+            ("types_delete_insert_ac", 16220, 22567),
+            ("oltp_read_write_ac", 22190, 33304),
         )
         results = tuple(
             nightly_report.Result("ac_writes", name, baseline, candidate)
@@ -307,18 +310,20 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         self.assertTrue(all(nightly_report.result_passes(suite, r) for r in results))
         self.assertTrue(nightly_report.section_passes((suite,), "ac_writes"))
 
-    def test_rejects_over_limit_autocommit_workload(self):
-        result = nightly_report.Result("ac_writes", "insert_ac", 100, 361)
-        suite = nightly_report.Suite(
-            "int", (result,),
-            {("ac_writes", "insert_ac"): (nightly_report.Sample(1, 100, 361),)},
-            0, 0,
-        )
-        self.assertFalse(nightly_report.result_passes(suite, result))
+    def test_rejects_over_limit_workloads(self):
+        for section, candidate in (("mem_reads", 126), ("ac_writes", 236)):
+            with self.subTest(section=section):
+                result = nightly_report.Result(section, "workload", 100, candidate)
+                suite = nightly_report.Suite(
+                    "int", (result,),
+                    {(section, "workload"): (nightly_report.Sample(1, 100, candidate),)},
+                    0, 0,
+                )
+                self.assertFalse(nightly_report.result_passes(suite, result))
 
     def test_rejects_over_limit_section_means(self):
-        for section, candidates in (("mem_writes", (160, 210)),
-                                    ("ac_writes", (250, 272))):
+        for section, candidates in (("mem_writes", (65, 87)),
+                                    ("ac_writes", (160, 172))):
             with self.subTest(section=section):
                 results = tuple(
                     nightly_report.Result(section, str(i), 100, candidate)
@@ -334,7 +339,7 @@ class NightlyPerformanceReportTest(unittest.TestCase):
 
     def test_section_ratio_is_mean_of_paired_workload_ratios(self):
         long_scan = nightly_report.Result("mem_reads", "scan", 1000000, 500000)
-        short_seek = nightly_report.Result("mem_reads", "seek", 100, 200)
+        short_seek = nightly_report.Result("mem_reads", "seek", 100, 120)
         suite = nightly_report.Suite(
             name="int",
             results=(long_scan, short_seek),
@@ -345,9 +350,9 @@ class NightlyPerformanceReportTest(unittest.TestCase):
                     nightly_report.Sample(3, 1000000, 500000),
                 ],
                 ("mem_reads", "seek"): [
-                    nightly_report.Sample(1, 100, 190),
-                    nightly_report.Sample(2, 100, 200),
-                    nightly_report.Sample(3, 100, 210),
+                    nightly_report.Sample(1, 100, 114),
+                    nightly_report.Sample(2, 100, 120),
+                    nightly_report.Sample(3, 100, 126),
                 ],
             },
             status=0,
@@ -356,7 +361,7 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         row = nightly_report.render_section_summary(
             (suite,), "mem_reads", "Reads", include_counts=False
         )
-        self.assertEqual(row, "| Reads | 1.25× | 2.5% | **PASS** |")
+        self.assertEqual(row, "| Reads | 0.85× | 2.5% | **FAIL** |")
 
     def test_generates_complete_pass_report(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -376,14 +381,18 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         self.assertIn("Nightly result: **PASS**", report)
         self.assertIn("aggregates all key shapes", report)
         self.assertIn("### In-memory", report)
-        self.assertIn("| Reads | 1.50× |", report)
+        self.assertIn("| Reads | 0.50× |", report)
         self.assertIn("### File-backed", report)
         self.assertIn(
-            "| Autocommit writes | 2.00× |",
+            "| Autocommit writes | 1.50× |",
             report,
         )
         self.assertIn(
-            "Durable autocommit writes use 3.6× and 2.6× ceilings",
+            "The absolute ceiling is 1.25× per ordinary workload and 0.75× for a section average.",
+            report,
+        )
+        self.assertIn(
+            "Durable autocommit writes use 2.35× and 1.65× ceilings",
             report,
         )
         self.assertIn("Paired-ratio noise", report)
@@ -443,17 +452,17 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             self.write_all_suites(directory)
             self.rewrite(
                 directory / "int.tsv",
-                "ac_writes\tinsert_ac\t100\t200",
-                "ac_writes\tinsert_ac\t100\t700",
+                "ac_writes\tinsert_ac\t100\t150",
+                "ac_writes\tinsert_ac\t100\t270",
             )
             self.rewrite(
                 directory / "int-samples.tsv",
-                "ac_writes\tinsert_ac\t1\t100\t190\n"
-                "ac_writes\tinsert_ac\t2\t100\t200\n"
-                "ac_writes\tinsert_ac\t3\t100\t210\n",
-                "ac_writes\tinsert_ac\t1\t100\t680\n"
-                "ac_writes\tinsert_ac\t2\t100\t700\n"
-                "ac_writes\tinsert_ac\t3\t100\t720\n",
+                "ac_writes\tinsert_ac\t1\t100\t140\n"
+                "ac_writes\tinsert_ac\t2\t100\t150\n"
+                "ac_writes\tinsert_ac\t3\t100\t160\n",
+                "ac_writes\tinsert_ac\t1\t100\t260\n"
+                "ac_writes\tinsert_ac\t2\t100\t270\n"
+                "ac_writes\tinsert_ac\t3\t100\t280\n",
             )
             output = directory / "performance-report.md"
             result_output = directory / "performance-report.result"
@@ -477,7 +486,7 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             result = result_output.read_text(encoding="utf-8")
         self.assertEqual(rc, 0)
         self.assertIn("Nightly result: **FAIL**", report)
-        self.assertIn("| Autocommit writes | 3.25× |", report)
+        self.assertIn("| Autocommit writes | 1.80× |", report)
         self.assertEqual(result, "FAIL\n")
 
     def test_unpaired_median_breach_does_not_fail_the_report(self):
@@ -486,17 +495,17 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             self.write_all_suites(directory)
             self.rewrite(
                 directory / "int.tsv",
-                "ac_writes\tinsert_ac\t100\t200",
+                "ac_writes\tinsert_ac\t100\t150",
                 "ac_writes\tinsert_ac\t100\t700",
             )
             self.rewrite(
                 directory / "int-samples.tsv",
-                "ac_writes\tinsert_ac\t1\t100\t190\n"
-                "ac_writes\tinsert_ac\t2\t100\t200\n"
-                "ac_writes\tinsert_ac\t3\t100\t210\n",
+                "ac_writes\tinsert_ac\t1\t100\t140\n"
+                "ac_writes\tinsert_ac\t2\t100\t150\n"
+                "ac_writes\tinsert_ac\t3\t100\t160\n",
                 "ac_writes\tinsert_ac\t1\t100\t700\n"
                 "ac_writes\tinsert_ac\t2\t700\t800\n"
-                "ac_writes\tinsert_ac\t3\t50\t100\n",
+                "ac_writes\tinsert_ac\t3\t50\t80\n",
             )
             suites = [
                 nightly_report.load_suite(directory, name)
@@ -514,12 +523,12 @@ class NightlyPerformanceReportTest(unittest.TestCase):
                 suites[0],
                 nightly_report.Result("ac_writes", "insert_ac", 100, 700),
             ),
-            2.0,
+            1.6,
         )
         self.assertIn("Nightly result: **PASS**", report)
         self.assertIn(
             "| ac_writes | `insert_ac` | 100µs | 700µs | "
-            "7.0× (paired 2.0×) | ",
+            "7.0× (paired 1.6×) | ",
             report,
         )
         self.assertNotIn("| FAIL |", report)
@@ -530,14 +539,14 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             self.write_all_suites(directory)
             self.rewrite(
                 directory / "int.tsv",
-                "ac_reads\tpoint\t200\t210",
+                "ac_reads\tpoint\t200\t110",
                 "ac_reads\tpoint\t200\t600",
             )
             self.rewrite(
                 directory / "int-samples.tsv",
-                "ac_reads\tpoint\t1\t200\t200\n"
-                "ac_reads\tpoint\t2\t200\t210\n"
-                "ac_reads\tpoint\t3\t200\t220\n",
+                "ac_reads\tpoint\t1\t200\t100\n"
+                "ac_reads\tpoint\t2\t200\t110\n"
+                "ac_reads\tpoint\t3\t200\t120\n",
                 "ac_reads\tpoint\t1\t200\t580\n"
                 "ac_reads\tpoint\t2\t200\t600\n"
                 "ac_reads\tpoint\t3\t200\t620\n",

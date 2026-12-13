@@ -3,7 +3,7 @@ set -euo pipefail
 
 if [ $# -lt 1 ]; then
   echo "usage: $0 <target> [--merge <incoming-dir>] [libFuzzer args...]" >&2
-  echo "  target: replaywal | prolly_node | deserialize_refs | read_index | deserialize_catalog | wire_response | commit | working_set | conflicts | constraint_violations | database" >&2
+  echo "  target: replaywal | prolly_node | deserialize_refs | read_index | deserialize_catalog | wire_response | commit | working_set | conflicts | constraint_violations | database | sql_ossfuzz | dbfuzz2" >&2
   echo "  New inputs are written to a scratch directory. The tracked corpus is read-only." >&2
   echo "  --merge copies minimized inputs from <incoming-dir> into the tracked corpus." >&2
   exit 2
@@ -37,7 +37,7 @@ case "$target" in
     src="fuzz_wire_response.c"
     corpus="wire_response"
     ;;
-  commit|working_set|conflicts|constraint_violations|database)
+  commit|working_set|conflicts|constraint_violations|database|sql_ossfuzz|dbfuzz2)
     src="fuzz_$target.c"
     corpus="$target"
     ;;
@@ -102,5 +102,9 @@ fi
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/dl-fuzz-$target.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
+dict_args=()
+if [ -f "$repo_root/test/fuzz-corpus/$corpus.dict" ]; then
+  dict_args=("-dict=$repo_root/test/fuzz-corpus/$corpus.dict")
+fi
 echo "=== Running fuzz_$target (seeds: $corpus_dir, new inputs: $scratch) ==="
-"$build_dir/fuzz_$target" "$scratch" "$corpus_dir" "$@"
+"$build_dir/fuzz_$target" "$scratch" "$corpus_dir" ${dict_args[@]+"${dict_args[@]}"} "$@"

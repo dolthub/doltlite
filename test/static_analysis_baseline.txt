@@ -1,0 +1,39 @@
+# GCC -fanalyzer baseline ratchet for DoltLite-owned C sources.
+#
+# Format: <file> <function> <warning-kind> <max-count>
+#
+# Rules:
+# - test/run_static_analysis.sh fails if ANY (file, function, warning-kind)
+#   exceeds its listed count, or if ANY unlisted warning appears in any of the
+#   DoltLite C source files.
+# - Function names have GCC clone suffixes (.part.N, .isra.N, .constprop.N)
+#   stripped so entries stay stable across architectures and compiler updates.
+# - Do NOT raise counts or add new entries without triaging the trace first.
+#   Tighten/remove entries via `test/run_static_analysis.sh --update-baseline`
+#   whenever Wave 5 or future fixes eliminate findings.
+#
+# Triage summary (GCC 13.3.0 -fanalyzer on default Makefile flags, 141 files):
+# - All 4 Wave 5D defensive risks (and 2 adjacent entries, 8 warnings total)
+#   were resolved in PR #6581.
+# - Remaining 18 entries (27 warnings across 16 files; 125/141 files clean) are
+#   confirmed false positives where the analyzer lacks non-negative array count
+#   invariants, disjunction correlation, or cross-TU alias preservation.
+
+src/doltlite_add.c addComposeStageAllMaster -Wanalyzer-null-dereference 2
+src/doltlite_blame.c blameWalk -Wanalyzer-null-dereference 1
+src/doltlite_cmd.c cmdEndAtomicJoined -Wanalyzer-null-dereference 1
+src/doltlite_creds.c doltliteJsonObjectValue -Wanalyzer-null-dereference 4
+src/doltlite_diff_stat.c dssAdvance -Wanalyzer-null-dereference 1
+src/doltlite_hashof.c canonicalizeCatalogForDbHash -Wanalyzer-null-dereference 1
+src/doltlite_hashof.c hashofDbInCatalog -Wanalyzer-null-dereference 1
+src/doltlite_json_diff.c jsonDiffWalk -Wanalyzer-null-dereference 1
+src/doltlite_merge_generated.c mergeDefaultRecordInit -Wanalyzer-null-dereference 2
+src/doltlite_merge_rebuild.c sideRelayoutBuildRowRecord -Wanalyzer-null-dereference 2
+src/doltlite_revert.c revertSeriesRun -Wanalyzer-null-dereference 1
+src/doltlite_workspace.c wsSchemaIsPureTrailingAdd -Wanalyzer-null-argument 1
+src/prolly_btree_catalog_stage.c stageMasterAssignPgnos -Wanalyzer-null-dereference 1
+src/prolly_btree_catalog_stage.c stageMasterCheckNamespaceConflicts -Wanalyzer-null-dereference 1
+src/prolly_btree_mutation.c cursorMatchesExactMiss -Wanalyzer-null-argument 1
+src/prolly_btree_row.c serializeUnpackedRecordBuffer -Wanalyzer-null-dereference 1
+src/prolly_btree_scan.c scanLikeVerify -Wanalyzer-null-dereference 4
+src/prolly_diff.c diffRecordsEqualSlow -Wanalyzer-jump-through-null 1

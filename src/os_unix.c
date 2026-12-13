@@ -228,6 +228,52 @@
 # define osGetpid(X) (pid_t)getpid()
 #endif
 
+#ifdef DOLTLITE_PROLLY
+/*
+** Cache getpid() in user space and invalidate in forked children via
+** pthread_atfork() so hot lock/open/presence checks avoid repeated
+** getpid() syscalls while remaining fork-safe.
+*/
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__) && !OS_VXWORKS
+static pthread_once_t doltliteAtforkOnce = PTHREAD_ONCE_INIT;
+static pid_t doltliteCachedPid = 0;
+static int doltliteAtforkOk = 0;
+
+static void doltliteCachedPidChildReset(void){
+  doltliteCachedPid = 0;
+}
+
+static void doltliteRegisterAtfork(void){
+  if( pthread_atfork(0, 0, doltliteCachedPidChildReset)==0 ){
+    doltliteAtforkOk = 1;
+  }
+}
+
+static pid_t doltliteOsCachedPid(void){
+#if SQLITE_ATOMIC_INTRINSICS
+  pid_t pid = __atomic_load_n(&doltliteCachedPid, __ATOMIC_RELAXED);
+#else
+  pid_t pid = doltliteCachedPid;
+#endif
+  if( pid!=0 ) return pid;
+  pthread_once(&doltliteAtforkOnce, doltliteRegisterAtfork);
+  pid = osGetpid(0);
+  if( doltliteAtforkOk ){
+#if SQLITE_ATOMIC_INTRINSICS
+    __atomic_store_n(&doltliteCachedPid, pid, __ATOMIC_RELAXED);
+#else
+    doltliteCachedPid = pid;
+#endif
+  }
+  return pid;
+}
+#else
+static pid_t doltliteOsCachedPid(void){
+  return osGetpid(0);
+}
+#endif
+#endif
+
 /*
 ** Only set the lastErrno if the error code is a real error and not
 ** a normal expected return code of SQLITE_BUSY or SQLITE_OK
@@ -1346,6 +1392,19 @@ struct unixInodeInfo {
   int graphLockPid;
   struct UnixPresence { sqlite3_int64 iOffset; int nHold; } *aPresence;
   int nPresence;
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+  pthread_mutex_t exclWaitMu;
+  pthread_cond_t exclWaitCv;
+  pthread_t exclOwnerTid;
+  int exclOwnerPid;
+  u64 exclUnlockGen;
+  u8 bExclWaitInit;
+  u8 bExclOwnerValid;
+  struct UnixExclWaiter {
+    struct UnixExclWaiter *pNext;
+    struct UnixExclWaiter *pPrev;
+  } *pExclWaitHead, *pExclWaitTail;
+#endif
 #endif
   UnixUnusedFd *pUnused;            /* Unused file descriptors to close */
   int nRef;                       /* Number of pointers to this structure */
@@ -1531,6 +1590,12 @@ static void releaseInodeInfo(unixFile *pFile){
       }
       sqlite3_mutex_free(pInode->pLockMutex);
 #ifdef DOLTLITE_PROLLY
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+      if( pInode->bExclWaitInit ){
+        pthread_cond_destroy(&pInode->exclWaitCv);
+        pthread_mutex_destroy(&pInode->exclWaitMu);
+      }
+#endif
 #if !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
       doltliteTailCacheEvictInode((u64)pInode->fileId.dev,
                                   (u64)pInode->fileId.ino);
@@ -1834,7 +1899,7 @@ static int unixGraphLock(unixFile *pFile, int bLock){
   unixInodeInfo *pInode = pFile->pInode;
   struct flock lock;
   int rc = SQLITE_OK;
-  int pid = osGetpid(0);
+  int pid = (int)doltliteOsCachedPid();
   if( !pInode ) return SQLITE_NOTFOUND;
   sqlite3_mutex_enter(pInode->pLockMutex);
   if( pInode->pGraphLock && pInode->graphLockPid!=pid ){
@@ -2272,7 +2337,94 @@ end_lock:
 ** without modifying lock state so the caller can fall back to the standard
 ** SHARED->RESERVED->EXCLUSIVE ladder.
 */
-static int unixFastExclLock(unixFile *pFile){
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+static void unixFastExclSignalWaiters(unixInodeInfo *pInode){
+  assert( sqlite3_mutex_held(pInode->pLockMutex) );
+  if( pInode->pExclWaitHead && pInode->bExclWaitInit ){
+    pthread_mutex_lock(&pInode->exclWaitMu);
+    pInode->exclUnlockGen++;
+    pthread_cond_broadcast(&pInode->exclWaitCv);
+    pthread_mutex_unlock(&pInode->exclWaitMu);
+  }
+}
+
+static void unixFastExclUnlinkWaiter(
+  unixInodeInfo *pInode,
+  struct UnixExclWaiter *pW
+){
+  if( pW->pPrev ){
+    pW->pPrev->pNext = pW->pNext;
+  }else{
+    pInode->pExclWaitHead = pW->pNext;
+  }
+  if( pW->pNext ){
+    pW->pNext->pPrev = pW->pPrev;
+  }else{
+    pInode->pExclWaitTail = pW->pPrev;
+  }
+  pW->pNext = 0;
+  pW->pPrev = 0;
+}
+
+static int unixFastExclWaitLocked(unixFile *pFile, unixInodeInfo *pInode){
+  struct UnixExclWaiter self;
+  struct timeval tv;
+  struct timespec ts;
+  sqlite3_int64 us;
+  int pid;
+  int bAcquiredTurn = 0;
+
+  assert( sqlite3_mutex_held(pInode->pLockMutex) );
+  if( !pInode->pLockMutex || unixIsSharingShmNode(pFile) ) return 0;
+  pid = (int)doltliteOsCachedPid();
+  if( pInode->eFileLock!=NO_LOCK ){
+    if( !pInode->bExclOwnerValid || pInode->exclOwnerPid!=pid
+     || pthread_equal(pInode->exclOwnerTid, pthread_self()) ){
+      return 0;
+    }
+  }else if( !pInode->pExclWaitHead ) return 0;
+  if( !pInode->bExclWaitInit ){
+    pthread_mutex_init(&pInode->exclWaitMu, 0);
+    pthread_cond_init(&pInode->exclWaitCv, 0);
+    pInode->bExclWaitInit = 1;
+  }
+  (void)gettimeofday(&tv, 0);
+  us = (sqlite3_int64)tv.tv_usec + 2000;
+  ts.tv_sec = tv.tv_sec + (time_t)(us / 1000000);
+  ts.tv_nsec = (long)((us % 1000000) * 1000);
+  self.pNext = 0;
+  self.pPrev = pInode->pExclWaitTail;
+  if( pInode->pExclWaitTail ){
+    pInode->pExclWaitTail->pNext = &self;
+  }else{
+    pInode->pExclWaitHead = &self;
+  }
+  pInode->pExclWaitTail = &self;
+
+  do {
+    u64 gen;
+    int wrc = 0;
+    pthread_mutex_lock(&pInode->exclWaitMu);
+    gen = pInode->exclUnlockGen;
+    sqlite3_mutex_leave(pInode->pLockMutex);
+    while( pInode->exclUnlockGen==gen && wrc!=ETIMEDOUT ){
+      wrc = pthread_cond_timedwait(&pInode->exclWaitCv, &pInode->exclWaitMu, &ts);
+    }
+    pthread_mutex_unlock(&pInode->exclWaitMu);
+    sqlite3_mutex_enter(pInode->pLockMutex);
+    if( pInode->eFileLock==NO_LOCK && pInode->nShared==0
+     && !unixIsSharingShmNode(pFile) && pInode->pExclWaitHead==&self ){
+      bAcquiredTurn = 1;
+      break;
+    }
+    if( wrc==ETIMEDOUT ) break;
+  }while( 1 );
+  unixFastExclUnlinkWaiter(pInode, &self);
+  return bAcquiredTurn;
+}
+#endif
+
+static int unixFastExclLock(unixFile *pFile, int bWait){
   unixInodeInfo *pInode;
   struct flock lock;
   int rc = SQLITE_OK;
@@ -2288,9 +2440,20 @@ static int unixFastExclLock(unixFile *pFile){
 
   sqlite3_mutex_enter(pInode->pLockMutex);
   if( pInode->eFileLock!=NO_LOCK || pInode->nShared!=0
-   || unixIsSharingShmNode(pFile) ){
-    rc = SQLITE_BUSY;
-    goto end_fast_lock;
+   || unixIsSharingShmNode(pFile)
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+   || pInode->pExclWaitHead!=0
+#endif
+  ){
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+    if( !bWait || !unixFastExclWaitLocked(pFile, pInode) )
+#else
+    (void)bWait;
+#endif
+    {
+      rc = SQLITE_BUSY;
+      goto end_fast_lock;
+    }
   }
   assert( PENDING_BYTE+1==RESERVED_BYTE );
   assert( RESERVED_BYTE+1==SHARED_FIRST );
@@ -2304,12 +2467,20 @@ static int unixFastExclLock(unixFile *pFile){
     if( rc!=SQLITE_BUSY ){
       storeLastErrno(pFile, tErrno);
     }
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+    unixFastExclSignalWaiters(pInode);
+#endif
     goto end_fast_lock;
   }
   pFile->eFileLock = EXCLUSIVE_LOCK;
   pInode->eFileLock = EXCLUSIVE_LOCK;
   pInode->nShared = 1;
   pInode->nLock++;
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+  pInode->exclOwnerTid = pthread_self();
+  pInode->exclOwnerPid = (int)doltliteOsCachedPid();
+  pInode->bExclOwnerValid = 1;
+#endif
 #ifdef SQLITE_DEBUG
   pFile->transCntrChng = 0;
   pFile->dbUpdate = 0;
@@ -2494,6 +2665,12 @@ static int posixUnlock(sqlite3_file *id, int eFileLock, int handleNFSUnlock){
         pInode->eFileLock = NO_LOCK;
         pFile->eFileLock = NO_LOCK;
       }
+#ifdef DOLTLITE_PROLLY
+#if SQLITE_THREADSAFE && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+      pInode->bExclOwnerValid = 0;
+      unixFastExclSignalWaiters(pInode);
+#endif
+#endif
     }
 
     /* Decrement the count of locks against this same file.  When the
@@ -4449,7 +4626,11 @@ static int unixFileControl(sqlite3_file *id, int op, void *pArg){
     }
     case SQLITE_FCNTL_DOLTLITE_FAST_LOCK: {
       if( pArg!=(void*)id ) return SQLITE_NOTFOUND;
-      return unixFastExclLock(pFile);
+      return unixFastExclLock(pFile, 0);
+    }
+    case SQLITE_FCNTL_DOLTLITE_FAST_LOCK_WAIT: {
+      if( pArg!=(void*)id ) return SQLITE_NOTFOUND;
+      return unixFastExclLock(pFile, 1);
     }
     case SQLITE_FCNTL_DOLTLITE_LARGE_WRITE: {
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__) || defined(SQLITE_WASI)
@@ -4812,7 +4993,7 @@ int sqlite3OsDoltliteUnlockWithGuard(
 #endif
   pInode = pPub->pInode;
   if( pInode==0 || pInode!=pGuard->pInode ) return SQLITE_NOTFOUND;
-  pid = osGetpid(0);
+  pid = (int)doltliteOsCachedPid();
 
   sqlite3_mutex_enter(pInode->pLockMutex);
   if( pPub->eFileLock<=SHARED_LOCK
@@ -4933,7 +5114,7 @@ int doltliteOsFileIdent(sqlite3_file *id, DoltliteFileIdent *pOut){
   pOut->ctimeSec = (i64)st.st_ctime;
   pOut->ctimeNsec = 0;
 #endif
-  pOut->pid = (int)osGetpid(0);
+  pOut->pid = (int)doltliteOsCachedPid();
   unixEnterMutex();
   pOut->bHasLivePeer = (pFile->pInode!=0 && pFile->pInode->nRef>=2);
   unixLeaveMutex();
@@ -4966,8 +5147,15 @@ static int unixPresRefPid = 0;
 
 static void unixPresRefResetFork(int curPid){
   if( unixPresRefPid!=curPid ){
-    /* After fork(), do not close parent fds or free parent-owned handles;
-    ** discard table state so the child acquires its own OS locks cleanly. */
+    /* After fork(), do not close parent fds or unlock parent OS locks;
+    ** free the child's COW table allocations so it acquires its own cleanly. */
+    int i;
+    for(i=0; i<nUnixPresRef; i++){
+      sqlite3_free(aUnixPresRef[i].zPath);
+      sqlite3_free(aUnixPresRef[i].zBranch);
+      sqlite3_free(aUnixPresRef[i].zOwnedLock);
+    }
+    sqlite3_free(aUnixPresRef);
     aUnixPresRef = 0;
     nUnixPresRef = 0;
     nUnixPresRefAlloc = 0;
@@ -5030,7 +5218,7 @@ int doltliteOsPresenceTryJoin(
   sqlite3_mutex *pMtx;
   int idx, curPid, bJoined = 0;
   if( !pVfs || !zPath || !zBranch ) return 0;
-  curPid = (int)osGetpid(0);
+  curPid = (int)doltliteOsCachedPid();
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
   sqlite3_mutex_enter(pMtx);
   unixPresRefResetFork(curPid);
@@ -5054,7 +5242,7 @@ int doltliteOsPresenceRegister(
   sqlite3_mutex *pMtx;
   int idx, curPid, bAlreadyHeld = 0;
   if( !pVfs || !zPath || !zBranch || !pHolderFile ) return 0;
-  curPid = (int)osGetpid(0);
+  curPid = (int)doltliteOsCachedPid();
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
   sqlite3_mutex_enter(pMtx);
   unixPresRefResetFork(curPid);
@@ -5111,7 +5299,7 @@ void doltliteOsPresenceRelease(
   int idx, curPid;
   *pbReleaseOs = (pHolderFile!=0);
   if( !pVfs || !zPath || !zBranch ) return;
-  curPid = (int)osGetpid(0);
+  curPid = (int)doltliteOsCachedPid();
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
   sqlite3_mutex_enter(pMtx);
   unixPresRefResetFork(curPid);
@@ -5179,7 +5367,7 @@ int doltliteOsPresenceCheckLocal(
   *pbHandled = 0;
   *pbInUse = 0;
   if( !pVfs || !zPath || !zBranch ) return SQLITE_OK;
-  curPid = (int)osGetpid(0);
+  curPid = (int)doltliteOsCachedPid();
   pMtx = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_VFS3);
   sqlite3_mutex_enter(pMtx);
   unixPresRefResetFork(curPid);
@@ -7485,10 +7673,17 @@ static int unixOpen(
   ** the same instant might all reset the PRNG.  But multiple resets
   ** are harmless.
   */
+#ifdef DOLTLITE_PROLLY
+  if( AtomicLoad(&randomnessPid)!=doltliteOsCachedPid() ){
+    AtomicStore(&randomnessPid, doltliteOsCachedPid());
+    sqlite3_randomness(0,0);
+  }
+#else
   if( AtomicLoad(&randomnessPid)!=osGetpid(0) ){
     AtomicStore(&randomnessPid, osGetpid(0));
     sqlite3_randomness(0,0);
   }
+#endif
   memset(p, 0, sizeof(unixFile));
 
 #ifdef SQLITE_ASSERT_NO_FILES

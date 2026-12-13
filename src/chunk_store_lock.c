@@ -160,14 +160,15 @@ int csFileLockOutput(sqlite3_file *pFile){
 }
 
 static int csFileRelockEx(
-  CsFileLock pLock, int bCreate, sqlite3_file *pDbFile, int bFastFstat,
+  CsFileLock pLock, int bCreate, int bWait, sqlite3_file *pDbFile, int bFastFstat,
   DoltliteFileState *pOutState, int *pHaveOutState
 ){
   int rc, bModeChecked = 0;
   if( pHaveOutState ) *pHaveOutState = 0;
   if( !pLock ) return SQLITE_ERROR;
   rc = sqlite3OsFileControl(pLock->pFile,
-                            SQLITE_FCNTL_DOLTLITE_FAST_LOCK, pLock->pFile);
+      bWait ? SQLITE_FCNTL_DOLTLITE_FAST_LOCK_WAIT
+            : SQLITE_FCNTL_DOLTLITE_FAST_LOCK, pLock->pFile);
   if( rc==SQLITE_NOTFOUND ){
     rc = sqlite3OsLock(pLock->pFile, SQLITE_LOCK_SHARED);
     if( rc==SQLITE_OK ) rc = csFileLockPromote(pLock->pFile);
@@ -385,7 +386,7 @@ int csFileLock(sqlite3_vfs *pVfs, const char *path, int openFlags,
                CsFileLock *ppFile, char **pzName){
   int rc = csFileLockOpen(pVfs,path,openFlags,ppFile,pzName);
   if( rc==SQLITE_OK ){
-    rc = csFileRelockEx(*ppFile,(openFlags & SQLITE_OPEN_CREATE)!=0,0,0,0,0);
+    rc = csFileRelockEx(*ppFile,(openFlags & SQLITE_OPEN_CREATE)!=0,0,0,0,0,0);
     if( rc!=SQLITE_OK ){
       csFileUnlock(*ppFile,pzName);
       *ppFile = 0;
@@ -547,8 +548,9 @@ static int csAcquireGraphFileLockEx(
 ){
   if( pHaveOutState ) *pHaveOutState = 0;
   if( csFileLockHeld(CS_GRAPH_LOCK(cs)) ){
-    return csFileRelockEx(CS_GRAPH_LOCK(cs), 0, cs->file.pFile,
-                          !cs->movedReadOnly, pOutState, pHaveOutState);
+    return csFileRelockEx(CS_GRAPH_LOCK(cs), 0, cs->bLockWaitOnBusy,
+                          cs->file.pFile, !cs->movedReadOnly,
+                          pOutState, pHaveOutState);
   }
   return csFileLock(cs->file.pVfs, cs->file.zFilename,
                     (cs->file.pFile ? 0 : SQLITE_OPEN_CREATE)
@@ -557,16 +559,16 @@ static int csAcquireGraphFileLockEx(
 }
 
 static int csLockForReplacementProof(ChunkStore *cs, int *pAcquired){
-  int rc;
+  int rc = SQLITE_OK;
   *pAcquired = 0;
   if( cs->lockDepth>0 ) return SQLITE_OK;
-  if( cs->pLockMutex && sqlite3_mutex_try(cs->pLockMutex)!=SQLITE_OK ){
-    return SQLITE_BUSY;
-  }
-  rc = csAcquireGraphFileLockEx(cs, 0, 0);
-  if( rc==SQLITE_OK ){
-    cs->lockDepth = 1;
-    *pAcquired = 1;
+  if( cs->pLockMutex ) sqlite3_mutex_enter(cs->pLockMutex);
+  if( cs->lockDepth==0 ){
+    rc = csAcquireGraphFileLockEx(cs, 0, 0);
+    if( rc==SQLITE_OK ){
+      cs->lockDepth = 1;
+      *pAcquired = 1;
+    }
   }
   if( cs->pLockMutex ) sqlite3_mutex_leave(cs->pLockMutex);
   return rc;
@@ -733,31 +735,33 @@ void csAdoptPeerCloseMarker(ChunkStore *cs){
   CsFileLock lockFd = CS_FILE_LOCK_INIT;
   char *lockName = 0;
   i64 physSize = 0;
-  int adopted = 0;
-  int lockHeld = cs->lockDepth>0;
+  int adopted = 0, lockHeld = cs->lockDepth>0, reusedLock = 0;
   if( cs->isMemory || cs->isBuffer || cs->isSharedMemory || cs->readOnly
    || cs->movedReadOnly || cs->corruptMidStream || !cs->file.pFile
    || !cs->file.zFilename || cs->wal.iWalOffset<=0 || cs->wal.nWalData<=0
-   || cs->wal.cleanCloseMarker
-   || cs->staging.nPending>0 || cs->staging.nRecentUncommitted>0
+   || cs->wal.cleanCloseMarker || cs->staging.nPending>0
+   || cs->staging.nRecentUncommitted>0
    || prollyHashCompare(&cs->refs.refsHash, &cs->refs.committedRefsHash)!=0 ){
     return;
   }
   /* Nothing past the logical end: no lock, and no lock file, to find out. */
   if( sqlite3OsFileSize(cs->file.pFile, &physSize)!=SQLITE_OK
-   || physSize<=cs->file.iFileSize ){
-    return;
-  }
-  if( !lockHeld
-   && csFileLock(cs->file.pVfs, cs->file.zFilename, 0, &lockFd, &lockName)
-        !=SQLITE_OK ){
-    return;
+   || physSize<=cs->file.iFileSize ) return;
+  if( !lockHeld ){
+    if( csFileLockHeld(CS_GRAPH_LOCK(cs)) ){
+      if( csAcquireGraphFileLockEx(cs, 0, 0)!=SQLITE_OK ) return;
+      reusedLock = 1;
+    }else if( csFileLock(cs->file.pVfs, cs->file.zFilename, 0,
+                         &lockFd, &lockName)!=SQLITE_OK ){
+      return;
+    }
   }
   if( sqlite3OsFileSize(cs->file.pFile, &physSize)==SQLITE_OK
    && physSize>cs->file.iFileSize ){
     (void)csAdoptMatchingCloseMarker(cs, physSize, &adopted);
   }
-  if( !lockHeld ) csFileUnlock(lockFd, &lockName);
+  if( reusedLock ) csFileUnlockKeepOpen(CS_GRAPH_LOCK(cs), 0);
+  else if( !lockHeld ) csFileUnlock(lockFd, &lockName);
 }
 
 /* The replaced-file guard must hold at every write-intent moment, not
@@ -804,9 +808,7 @@ int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged){
     cs->bLockProbeHit = 1;
     return SQLITE_BUSY;
   }
-  if( cs->pLockMutex && sqlite3_mutex_try(cs->pLockMutex)!=SQLITE_OK ){
-    return SQLITE_BUSY;
-  }
+  if( cs->pLockMutex ) sqlite3_mutex_enter(cs->pLockMutex);
   if( cs->lockDepth > 0 ){
     cs->lockDepth++;
     if( cs->nOuterLockHold && cs->lockDepth==1+cs->nOuterLockHold ){

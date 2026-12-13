@@ -1,0 +1,15 @@
+CREATE TABLE t1(id INT PRIMARY KEY, a INT, b TEXT);
+INSERT INTO t1 VALUES(1,10,'x'),(2,20,'y');
+SELECT dolt_commit('-A','-m','base');
+SELECT dolt_checkout('-b','b1');
+UPDATE t1 SET a=11 WHERE id=1;
+INSERT INTO t1 VALUES(3,30,'z');
+SELECT dolt_commit('-A','-m','b1 change');
+SELECT dolt_checkout('main');
+UPDATE t1 SET b='Y' WHERE id=2;
+SELECT dolt_commit('-A','-m','main change');
+SELECT dolt_merge_base('main','b1');
+SELECT dolt_merge('b1');
+SELECT * FROM dolt_merge_status;
+SELECT * FROM dolt_commit_ancestors;
+SELECT * FROM t1 ORDER BY id;

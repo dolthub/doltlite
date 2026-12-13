@@ -1782,6 +1782,18 @@ doltlite_schemas.o:	$(TOP)/src/doltlite_schemas.c $(TOP)/src/doltlite_register.h
 doltlite_diff_stat.o:	$(TOP)/src/doltlite_diff_stat.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_diff_stat.c
 
+doltlite_json.o:	$(TOP)/src/doltlite_json.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json.c
+
+doltlite_json_emit.o:	$(TOP)/src/doltlite_json_emit.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_emit.c
+
+doltlite_json_diff.o:	$(TOP)/src/doltlite_json_diff.c $(TOP)/src/doltlite_json.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_vtab_util.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_diff.c
+
+doltlite_json_merge.o:	$(TOP)/src/doltlite_json_merge.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_merge.c
+
 doltlite_dbpage.o:	$(TOP)/src/doltlite_dbpage.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_dbpage.c
 
@@ -1838,7 +1850,7 @@ doltlite_merge_predetect.o:	$(TOP)/src/doltlite_merge_predetect.c $(TOP)/src/dol
 doltlite_merge_rebuild.o:	$(TOP)/src/doltlite_merge_rebuild.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_rebuild.c
 
-doltlite_merge_rows.o:	$(TOP)/src/doltlite_merge_rows.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+doltlite_merge_rows.o:	$(TOP)/src/doltlite_merge_rows.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_rows.c
 
 doltlite_merge_vbase.o:	$(TOP)/src/doltlite_merge_vbase.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
@@ -2907,12 +2919,18 @@ THREADTEST3_SRC = $(TOP)/test/threadtest3.c    \
                   $(TOP)/test/tt3_index.c      \
                   $(TOP)/test/tt3_vacuum.c      \
                   $(TOP)/test/tt3_stress.c      \
-                  $(TOP)/test/tt3_lookaside1.c
+                  $(TOP)/test/tt3_lookaside1.c  \
+                  $(TOP)/test/tt3_shared.c
 
 threadtest3$(T.exe): sqlite3.o $(THREADTEST3_SRC)
 	$(T.link) $(TOP)/test/threadtest3.c $(TOP)/src/test_multiplex.c sqlite3.o \
 		-o $@ $(LDFLAGS.libsqlite3)
 xbin: threadtest3$(T.exe)
+
+threadtest3-doltlite$(T.exe): sqlite3.o $(THREADTEST3_SRC) $(TOP)/src/test_multiplex.c
+	$(T.link) -I. -I$(TOP)/src -I$(TOP)/test \
+		$(TOP)/test/threadtest3.c $(TOP)/src/test_multiplex.c sqlite3.o \
+		-o $@ $(LDFLAGS.libsqlite3)
 
 threadtest: threadtest3$(T.exe)
 	./threadtest3$(T.exe)
@@ -3386,6 +3404,10 @@ mptester$(T.exe):	$(libsqlite3.LIB) $(TOP)/mptest/mptest.c
 		$(LDFLAGS.libsqlite3)
 xbin: mptester$(T.exe)
 
+mptester-doltlite$(T.exe): $(TOP)/mptest/mptest.c sqlite3.h libdoltlite$(T.lib)
+	$(T.link) -o $@ -I. -I$(TOP)/src $(TOP)/mptest/mptest.c libdoltlite$(T.lib) \
+		$(LDFLAGS.libsqlite3)
+
 MPTEST1=./mptester$(T.exe) mptest.db $(TOP)/mptest/crash01.test --repeat 20
 MPTEST2=./mptester$(T.exe) mptest.db $(TOP)/mptest/multiwrite01.test --repeat 20
 mptest:	mptester$(T.exe)
@@ -3563,13 +3585,13 @@ tidy:
 	rm -f wordcount$(T.exe) changeset$(T.exe) version-info$(T.exe)
 	rm -f *.exp *.vsix pkgIndex.tcl
 	rm -f sqlite3_analyzer$(T.exe) sqlite3_rsync$(T.exe) sqlite3_expert$(T.exe)
-	rm -f mptester$(T.exe) rbu$(T.exe)	srcck1$(T.exe)
+	rm -f mptester$(T.exe) mptester-doltlite$(T.exe) rbu$(T.exe)	srcck1$(T.exe)
 	rm -f fuzzershell$(T.exe) fuzzcheck$(T.exe) fuzzcheck-doltlite$(T.exe) sqldiff$(T.exe) dbhash$(T.exe)
 	rm -f dbfuzz$(T.exe) dbfuzz2$(T.exe)
 	rm -fr dbfuzz2-dir
 	rm -f fuzzcheck-asan$(T.exe) fuzzcheck-ubsan$(T.exe) ossshell$(T.exe)
 	rm -f scrub$(T.exe) showshm$(T.exe) sqlite3_checker$(T.exe) loadfts$(T.exe)
-	rm -f index_usage$(T.exe) kvtest$(T.exe) startup$(T.exe) threadtest3$(T.exe)
+	rm -f index_usage$(T.exe) kvtest$(T.exe) startup$(T.exe) threadtest3$(T.exe) threadtest3-doltlite$(T.exe)
 	rm -f sessionfuzz$(T.exe) changesetfuzz$(T.exe)
 	rm -f dbtotxt$(T.exe) atrc$(T.exe)
 	rm -f threadtest5$(T.exe)

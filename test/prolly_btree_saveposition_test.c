@@ -6,6 +6,16 @@
 static sqlite3_mem_methods gRealMem;
 static int gFailNextAlloc = 0;
 
+static void enterDbBtrees(sqlite3 *db){
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+}
+
+static void leaveDbBtrees(sqlite3 *db){
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+}
+
 static void *oomMalloc(int n){
   if( gFailNextAlloc>0 ){
     gFailNextAlloc--;
@@ -160,7 +170,7 @@ static void runNonIntKeySuite(
     return;
   }
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pTab = sqlite3FindTable(db, zTable, "main");
   pIdx = zIndex ? sqlite3FindIndex(db, zIndex, "main")
@@ -174,7 +184,7 @@ static void runNonIntKeySuite(
   check("resolved non-intkey root and KeyInfo", pBt!=0 && root>1 && pKeyInfo!=0);
   if( !pBt || root<=1 || !pKeyInfo ){
     sqlite3KeyInfoUnref(pKeyInfo);
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -184,7 +194,7 @@ static void runNonIntKeySuite(
   check("alloc cursor", pCur!=0);
   if( !pCur ){
     sqlite3KeyInfoUnref(pKeyInfo);
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -271,7 +281,7 @@ static void runNonIntKeySuite(
   sqlite3_free(pCur);
   check("commit", sqlite3BtreeCommit(pBt)==SQLITE_OK);
   sqlite3KeyInfoUnref(pKeyInfo);
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }
@@ -329,7 +339,7 @@ static void runCachedSeekKeyTests(void){
     return;
   }
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pIdx = sqlite3FindIndex(db, "t_sk_k", "main");
   if( pIdx ){
@@ -341,7 +351,7 @@ static void runCachedSeekKeyTests(void){
   check("seekkey: resolved index", pBt!=0 && root>1 && pKeyInfo!=0);
   if( !pBt || root<=1 || !pKeyInfo ){
     sqlite3KeyInfoUnref(pKeyInfo);
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -351,7 +361,7 @@ static void runCachedSeekKeyTests(void){
   check("seekkey: alloc cursor", pCur!=0);
   if( !pCur ){
     sqlite3KeyInfoUnref(pKeyInfo);
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -481,7 +491,7 @@ static void runCachedSeekKeyTests(void){
   sqlite3_free(pCur);
   check("seekkey: commit", sqlite3BtreeCommit(pBt)==SQLITE_OK);
   sqlite3KeyInfoUnref(pKeyInfo);
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }
@@ -524,13 +534,13 @@ static void runAtLastSeekClearTests(void){
     return;
   }
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pTab = sqlite3FindTable(db, "t_int", "main");
   pIdx = sqlite3FindIndex(db, "t_idx_k", "main");
   check("atlast: resolved table and index", pBt!=0 && pTab!=0 && pIdx!=0);
   if( !pBt || !pTab || !pIdx ){
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -539,7 +549,7 @@ static void runAtLastSeekClearTests(void){
   pCur = sqlite3_malloc(sqlite3BtreeCursorSize());
   check("atlast: alloc cursor", pCur!=0);
   if( !pCur ){
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -678,7 +688,7 @@ static void runAtLastSeekClearTests(void){
 
   sqlite3_free(pCur);
   check("atlast: commit", sqlite3BtreeCommit(pBt)==SQLITE_OK);
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }
@@ -753,13 +763,13 @@ static void runIntKeySavePosTests(void){
     return;
   }
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pTab = sqlite3FindTable(db, "t_intsp", "main");
   if( pTab ) root = pTab->tnum;
   check("intsp: resolved table", pBt!=0 && root>1);
   if( !pBt || root<=1 ){
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -771,7 +781,7 @@ static void runIntKeySavePosTests(void){
   if( !pCur || !pCur2 ){
     sqlite3_free(pCur);
     sqlite3_free(pCur2);
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -899,7 +909,7 @@ static void runIntKeySavePosTests(void){
   sqlite3_free(pCur2);
   sqlite3_free(pCur);
   check("intsp: commit", sqlite3BtreeCommit(pBt)==SQLITE_OK);
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }
@@ -935,13 +945,13 @@ static void runPayloadFetchSlowTests(void){
     return;
   }
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pTab = sqlite3FindTable(db, "t_pf", "main");
   if( pTab ) root = pTab->tnum;
   check("pfetch: resolved table", pBt!=0 && root>1);
   if( !pBt || root<=1 ){
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -950,7 +960,7 @@ static void runPayloadFetchSlowTests(void){
   pCur = sqlite3_malloc(sqlite3BtreeCursorSize());
   check("pfetch: alloc cursor", pCur!=0);
   if( !pCur ){
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -1074,7 +1084,7 @@ static void runPayloadFetchSlowTests(void){
   sqlite3BtreeCloseCursor(pCur);
   sqlite3_free(pCur);
   check("pfetch: rollback case3", sqlite3BtreeRollback(pBt, SQLITE_OK, 0)==SQLITE_OK);
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }
@@ -1114,7 +1124,7 @@ static void runPrefixElideFastMergedLeafTests(void){
   check("elide: cold scan to compact prefixes",
         dlExecSql(db, "SELECT sum(length(v)) FROM elide_short NOT INDEXED;")==SQLITE_OK);
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pCache = &pBt->pBt->cache;
   for(pEntry=pCache->prefixHead.pLruNext;
@@ -1137,7 +1147,7 @@ static void runPrefixElideFastMergedLeafTests(void){
       }
     }
   }
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   check("elide: leaf compacted with PROLLY_NODE_PREFIX_ELIDE", bFoundElided);
 
   check("elide: begin write txn with pending insert",
@@ -1198,7 +1208,7 @@ static void runDeferredMergedSeekReversalTests(void){
     return;
   }
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pTab = sqlite3FindTable(db, "t_rev", "main");
   if( pTab ) root = pTab->tnum;
@@ -1207,7 +1217,7 @@ static void runDeferredMergedSeekReversalTests(void){
   check("defrev: alloc cursor", pCur!=0);
   if( !pBt || root<=1 || !pCur ){
     sqlite3_free(pCur);
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -1273,7 +1283,7 @@ static void runDeferredMergedSeekReversalTests(void){
   sqlite3BtreeCloseCursor(pCur);
   sqlite3_free(pCur);
   check("defrev: rollback", sqlite3BtreeRollback(pBt, SQLITE_OK, 0)==SQLITE_OK);
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }
@@ -1315,7 +1325,7 @@ static void runFaultedSavepointIndexReseekTests(void){
     return;
   }
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pTab = sqlite3FindTable(db, "t_fsp", "main");
   pIdx = pTab ? sqlite3PrimaryKeyIndex(pTab) : 0;
@@ -1332,7 +1342,7 @@ static void runFaultedSavepointIndexReseekTests(void){
     sqlite3_free(pWr);
     sqlite3_free(pRd);
     sqlite3KeyInfoUnref(pKeyInfo);
-    sqlite3BtreeLeaveAll(db);
+    leaveDbBtrees(db);
     sqlite3_close(db);
     dlTestRemoveDb(zDb);
     return;
@@ -1417,7 +1427,7 @@ static void runFaultedSavepointIndexReseekTests(void){
   sqlite3_free(pWr);
   sqlite3KeyInfoUnref(pKeyInfo);
   check("fsp: rollback", sqlite3BtreeRollback(pBt, SQLITE_OK, 0)==SQLITE_OK);
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }
@@ -1455,7 +1465,7 @@ static void runRangeRankAscDescTests(void){
       "  (-9007199254740992, 5);");
   check("rrank: seed tables", rc==SQLITE_OK);
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pIdx = sqlite3FindIndex(db, "idx_rr", "main");
   pIdxWide = sqlite3FindIndex(db, "idx_rr_wide", "main");
@@ -1481,7 +1491,7 @@ static void runRangeRankAscDescTests(void){
     check("rrank: 2^53 excludes 2^53+1 neighbor",
           rc==SQLITE_OK && less==3 && lessEq==4 && total==5 && pending==0);
   }
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }
@@ -1514,7 +1524,7 @@ static void runInlineSeekSortKeyTests(void){
       "  (printf('%080d', 7), 3);");
   check("inlineseek: seed", rc==SQLITE_OK);
 
-  sqlite3BtreeEnterAll(db);
+  enterDbBtrees(db);
   pBt = db->aDb[0].pBt;
   pPk = sqlite3PrimaryKeyIndex(sqlite3FindTable(db, "t", "main"));
   check("inlineseek: pk resolved", pBt!=0 && pPk!=0);
@@ -1592,7 +1602,7 @@ static void runInlineSeekSortKeyTests(void){
     sqlite3DbFree(db, pKI);
     sqlite3BtreeCommit(pBt);
   }
-  sqlite3BtreeLeaveAll(db);
+  leaveDbBtrees(db);
   sqlite3_close(db);
   dlTestRemoveDb(zDb);
 }

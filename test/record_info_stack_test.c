@@ -110,11 +110,13 @@ static void test_build_index_entry_wide_header(void){
 
   check("index_entry_open_memdb", sqlite3_open(":memory:", &db)==SQLITE_OK);
   if( !db ) return;
+  sqlite3_mutex_enter(sqlite3_db_mutex(db));
   /* nKeyField < nAllField forces doltliteBuildIndexEntry to store the raw
   ** index record payload in the mutmap so we can inspect its header varint. */
   pKeyInfo = sqlite3KeyInfoAlloc(db, 1, 1);
   check("index_entry_alloc_keyinfo", pKeyInfo!=0);
   if( !pKeyInfo ){
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
     sqlite3_close(db);
     return;
   }
@@ -160,6 +162,7 @@ static void test_build_index_entry_wide_header(void){
   }
 
   sqlite3KeyInfoUnref(pKeyInfo);
+  sqlite3_mutex_leave(sqlite3_db_mutex(db));
   sqlite3_close(db);
 }
 
@@ -267,10 +270,12 @@ static void test_schema_loader_wide_record_no_leak(void){
 
   check("schema_loader_open_memdb", sqlite3_open(":memory:", &db)==SQLITE_OK);
   if( !db ) return;
+  sqlite3_mutex_enter(sqlite3_db_mutex(db));
   cs = doltliteGetChunkStore(db);
   pCache = doltliteGetCache(db);
   check("schema_loader_has_store_and_cache", cs!=0 && pCache!=0);
   if( !cs || !pCache ){
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
     sqlite3_close(db);
     return;
   }
@@ -380,6 +385,7 @@ static void test_schema_loader_wide_record_no_leak(void){
 
   sqlite3_free(pValidWide);
   sqlite3_free(pCorruptWide);
+  sqlite3_mutex_leave(sqlite3_db_mutex(db));
   sqlite3_close(db);
 }
 

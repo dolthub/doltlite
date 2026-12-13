@@ -4414,12 +4414,53 @@ static void rtreecheck(
 # include "geopoly.c"
 #endif
 
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+void doltliteRegisterBuiltinExtFunc(
+  const char*, int, int,
+  void (*)(sqlite3_context*,int,sqlite3_value**),
+  void (*)(sqlite3_context*)
+);
+
+void doltliteRtreeRegisterBuiltins(void){
+  const int utf8 = SQLITE_UTF8;
+  doltliteRegisterBuiltinExtFunc("rtreenode", 2, utf8, rtreenode, 0);
+  doltliteRegisterBuiltinExtFunc("rtreedepth", 1, utf8, rtreedepth, 0);
+  doltliteRegisterBuiltinExtFunc("rtreecheck", -1, utf8, rtreecheck, 0);
+#if defined(SQLITE_DEBUG) && !defined(SQLITE_RTREE_INT_ONLY)
+  doltliteRegisterBuiltinExtFunc("rtree_round", 2, utf8, rtreeRoundFunc, 0);
+#endif
+#ifdef SQLITE_ENABLE_GEOPOLY
+  {
+    const int pure = SQLITE_UTF8|SQLITE_DETERMINISTIC|SQLITE_INNOCUOUS;
+    const int direct = SQLITE_UTF8|SQLITE_DIRECTONLY;
+    (void)sqlite3_geopoly_init;
+    doltliteRegisterBuiltinExtFunc("geopoly_area", 1, pure, geopolyAreaFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_blob", 1, pure, geopolyBlobFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_json", 1, pure, geopolyJsonFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_svg", -1, pure, geopolySvgFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_within", 2, pure, geopolyWithinFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_contains_point", 3, pure, geopolyContainsPointFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_overlap", 2, pure, geopolyOverlapFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_debug", 1, direct, geopolyDebugFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_bbox", 1, pure, geopolyBBoxFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_xform", 7, pure, geopolyXformFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_regular", 4, pure, geopolyRegularFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_ccw", 1, pure, geopolyCcwFunc, 0);
+    doltliteRegisterBuiltinExtFunc("geopoly_group_bbox", 1, pure, geopolyBBoxStep, geopolyBBoxFinal);
+  }
+#endif
+}
+#endif
+
 /*
 ** Register the r-tree module with database handle db. This creates the
 ** virtual table module "rtree" and the debugging/analysis scalar 
 ** function "rtreenode".
 */
 int sqlite3RtreeInit(sqlite3 *db){
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+  int rc = SQLITE_OK;
+#else
   const int utf8 = SQLITE_UTF8;
   int rc;
 
@@ -4436,6 +4477,7 @@ int sqlite3RtreeInit(sqlite3 *db){
                                  rtreeRoundFunc, 0, 0);
   }
 #endif /* SQLITE_DEBUG && !SQLITE_RTREE_INT_ONLY */
+#endif /* SQLITE_CORE && DOLTLITE_PROLLY */
   if( rc==SQLITE_OK ){
 #ifdef SQLITE_RTREE_INT_ONLY
     void *c = (void *)RTREE_COORD_INT32;
@@ -4450,7 +4492,11 @@ int sqlite3RtreeInit(sqlite3 *db){
   }
 #ifdef SQLITE_ENABLE_GEOPOLY
   if( rc==SQLITE_OK ){
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+    rc = sqlite3_create_module_v2(db, "geopoly", &geopolyModule, 0, 0);
+#else
     rc = sqlite3_geopoly_init(db);
+#endif
   }
 #endif
 

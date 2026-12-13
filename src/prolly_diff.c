@@ -106,7 +106,32 @@ static SQLITE_INLINE int diffValidateSmallHdr(
   return SQLITE_OK;
 }
 
-static int diffRecordsEqualFieldwise(
+static SQLITE_INLINE int diffReadSmallSerial(
+  const u8 **pp, const u8 *pHdrEnd, int nField,
+  int nData, int *pOff, u64 *pSt, int *pLen
+){
+  const u8 *p = *pp;
+  u64 st;
+  int len;
+  if( *p < 0x80 ){
+    st = *p++;
+  }else{
+    int stBytes = dlReadVarint(p, pHdrEnd, &st);
+    if( stBytes<=0 ) return SQLITE_CORRUPT;
+    p += stBytes;
+  }
+  if( st==10 || st==11 || st>(u64)INT_MAX ) return SQLITE_CORRUPT;
+  if( nField >= DOLTLITE_MAX_RECORD_FIELDS ) return SQLITE_CORRUPT;
+  len = dlSerialTypeLen(st);
+  if( len<0 || len > nData - *pOff ) return SQLITE_CORRUPT;
+  *pp = p;
+  *pOff += len;
+  *pSt = st;
+  *pLen = len;
+  return SQLITE_OK;
+}
+
+static SQLITE_NOINLINE int diffRecordsEqualSlow(
   const u8 *pA, int nA,
   const u8 *pB, int nB,
   ProllyFieldAbsentIsNull xAbsentIsNull,
@@ -121,27 +146,6 @@ static int diffRecordsEqualFieldwise(
   int i;
   int rc;
 
-  *pEqual = 0;
-  if( pnFieldA ) *pnFieldA = 0;
-  if( pnFieldB ) *pnFieldB = 0;
-  if( nA>=1 && nA==nB && pA && pB
-   && pA[0]==pB[0] && pA[0]>=1 && pA[0]<0x80 && pA[0]<=nA ){
-    int nHdr = pA[0];
-    if( memcmp(pA, pB, (size_t)nHdr)==0 ){
-      if( memcmp(pA+nHdr, pB+nHdr, (size_t)(nA-nHdr))!=0 ){
-        return SQLITE_OK;
-      }
-      {
-        int nHdrField = 0;
-        rc = diffValidateSmallHdr(pA, nA, nHdr, &nHdrField);
-        if( rc!=SQLITE_OK ) return rc;
-        if( pnFieldA ) *pnFieldA = nHdrField;
-        if( pnFieldB ) *pnFieldB = nHdrField;
-        *pEqual = 1;
-        return SQLITE_OK;
-      }
-    }
-  }
   doltliteRecordInfoInit(&aInfo);
   doltliteRecordInfoInit(&bInfo);
   if( nA < 1 || nB < 1 ){
@@ -236,6 +240,152 @@ diff_eq_done:
   return SQLITE_OK;
 }
 
+static int diffRecordsEqualFieldwise(
+  const u8 *pA, int nA,
+  const u8 *pB, int nB,
+  ProllyFieldAbsentIsNull xAbsentIsNull,
+  void *pAbsentCtx,
+  int bValidateOnDiff,
+  int *pEqual,
+  int *pnFieldA,
+  int *pnFieldB
+){
+  int nHdrA, nHdrB;
+  const u8 *hA, *hEndA, *hB, *hEndB;
+  int offA, offB, nFA, nFB, eq, bCrossInt;
+
+  *pEqual = 0;
+  if( pnFieldA ) *pnFieldA = 0;
+  if( pnFieldB ) *pnFieldB = 0;
+  if( nA<1 || nB<1 || !pA || !pB
+   || pA[0]<1 || pA[0]>=0x80 || pA[0]>nA
+   || pB[0]<1 || pB[0]>=0x80 || pB[0]>nB ){
+    return diffRecordsEqualSlow(pA, nA, pB, nB, xAbsentIsNull, pAbsentCtx,
+                                pEqual, pnFieldA, pnFieldB);
+  }
+
+  nHdrA = pA[0];
+  nHdrB = pB[0];
+  if( nA==nB && nHdrA==nHdrB && memcmp(pA, pB, (size_t)nHdrA)==0 ){
+    int nHdrField = 0;
+    int rc;
+    if( nA>nHdrA
+     && (pA[nA-1]!=pB[nB-1]
+         || memcmp(pA+nHdrA, pB+nHdrA, (size_t)(nA-nHdrA))!=0) ){
+      return SQLITE_OK;
+    }
+    rc = diffValidateSmallHdr(pA, nA, nHdrA, &nHdrField);
+    if( rc!=SQLITE_OK ) return rc;
+    if( pnFieldA ) *pnFieldA = nHdrField;
+    if( pnFieldB ) *pnFieldB = nHdrField;
+    *pEqual = 1;
+    return SQLITE_OK;
+  }
+
+  /* Header-first lockstep scan for small-header records: checks serial types,
+  ** cross-width int values, and trailing absent-field NULLness BEFORE touching
+  ** unchanged payload bytes (such as wide TEXT columns on UPDATE). When
+  ** !bValidateOnDiff (prollyValuesInterchangeable), returns immediately on the
+  ** first mismatch without validating the remaining header tail. */
+  hA = pA + 1; hEndA = pA + nHdrA; offA = nHdrA; nFA = 0;
+  hB = pB + 1; hEndB = pB + nHdrB; offB = nHdrB; nFB = 0;
+  eq = 1;
+  bCrossInt = 0;
+  while( hA < hEndA && hB < hEndB ){
+    int posA = offA, posB = offB;
+    u64 stA, stB;
+    int lenA, lenB;
+    if( diffReadSmallSerial(&hA, hEndA, nFA, nA, &offA, &stA, &lenA)!=SQLITE_OK ){
+      return SQLITE_CORRUPT;
+    }
+    if( diffReadSmallSerial(&hB, hEndB, nFB, nB, &offB, &stB, &lenB)!=SQLITE_OK ){
+      return SQLITE_CORRUPT;
+    }
+    nFA++; nFB++;
+    if( stA != stB ){
+      if( dlSerialIsInt((int)stA) && dlSerialIsInt((int)stB) ){
+        i64 vA = (stA==9) ? 1 : (stA==8 ? 0 : dlReadIntBytes(pA + posA, lenA));
+        i64 vB = (stB==9) ? 1 : (stB==8 ? 0 : dlReadIntBytes(pB + posB, lenB));
+        if( vA != vB ){
+          if( !bValidateOnDiff ) return SQLITE_OK;
+          eq = 0; break;
+        }
+        bCrossInt = 1;
+      }else{
+        if( !bValidateOnDiff ) return SQLITE_OK;
+        eq = 0; break;
+      }
+    }
+  }
+  if( !eq ){
+    u64 st; int len;
+    while( hA < hEndA ){
+      if( diffReadSmallSerial(&hA, hEndA, nFA, nA, &offA, &st, &len)!=SQLITE_OK ){
+        return SQLITE_CORRUPT;
+      }
+      nFA++;
+    }
+    while( hB < hEndB ){
+      if( diffReadSmallSerial(&hB, hEndB, nFB, nB, &offB, &st, &len)!=SQLITE_OK ){
+        return SQLITE_CORRUPT;
+      }
+      nFB++;
+    }
+  }else if( hA < hEndA ){
+    if( !xAbsentIsNull ){
+      if( !bValidateOnDiff ) return SQLITE_OK;
+      eq = 0;
+    }
+    while( hA < hEndA ){
+      u64 st; int len;
+      if( diffReadSmallSerial(&hA, hEndA, nFA, nA, &offA, &st, &len)!=SQLITE_OK ){
+        return SQLITE_CORRUPT;
+      }
+      if( eq && (st!=0 || !xAbsentIsNull(pAbsentCtx, nFA)) ){
+        assert( !bValidateOnDiff );
+        return SQLITE_OK;
+      }
+      nFA++;
+    }
+  }else if( hB < hEndB ){
+    if( !xAbsentIsNull ){
+      if( !bValidateOnDiff ) return SQLITE_OK;
+      eq = 0;
+    }
+    while( hB < hEndB ){
+      u64 st; int len;
+      if( diffReadSmallSerial(&hB, hEndB, nFB, nB, &offB, &st, &len)!=SQLITE_OK ){
+        return SQLITE_CORRUPT;
+      }
+      if( eq && (st!=0 || !xAbsentIsNull(pAbsentCtx, nFB)) ){
+        assert( !bValidateOnDiff );
+        return SQLITE_OK;
+      }
+      nFB++;
+    }
+  }
+  if( hA != hEndA || offA != nA || hB != hEndB || offB != nB ){
+    return SQLITE_CORRUPT;
+  }
+  if( eq ){
+    if( !bCrossInt ){
+      assert( nA - nHdrA == nB - nHdrB );
+      if( nA > nHdrA
+       && (pA[nA-1]!=pB[nB-1]
+           || memcmp(pA+nHdrA, pB+nHdrB, (size_t)(nA-nHdrA))!=0) ){
+        eq = 0;
+      }
+    }else{
+      return diffRecordsEqualSlow(pA, nA, pB, nB, xAbsentIsNull, pAbsentCtx,
+                                  pEqual, pnFieldA, pnFieldB);
+    }
+  }
+  if( pnFieldA ) *pnFieldA = nFA;
+  if( pnFieldB ) *pnFieldB = nFB;
+  *pEqual = eq;
+  return SQLITE_OK;
+}
+
 /* True when the stored record may stand in for the new one, so an update that
 ** changes nothing can keep the old bytes and leave the table hash alone.
 ** Semantic equality is not enough: a record that drops trailing fields compares
@@ -261,7 +411,7 @@ int prollyValuesInterchangeable(
 
   *pOk = 0;
   rc = diffRecordsEqualFieldwise(pOld, nOld, pNew, nNew,
-                                 xAbsentIsNull, pAbsentCtx,
+                                 xAbsentIsNull, pAbsentCtx, 0,
                                  &equal, &nFieldOld, &nFieldNew);
   if( rc!=SQLITE_OK ) return rc;
   if( !equal ) return SQLITE_OK;
@@ -336,7 +486,7 @@ int prollyValuesEqual(
       return SQLITE_OK;
     }
   }
-  return diffRecordsEqualFieldwise(pA, nA, pB, nB, 0, 0, pEqual, 0, 0);
+  return diffRecordsEqualFieldwise(pA, nA, pB, nB, 0, 0, 1, pEqual, 0, 0);
 }
 
 static int diffValuesEqual(ProllyDiffIter *pIter, int *pEqual){

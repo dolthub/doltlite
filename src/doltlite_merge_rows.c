@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_merge_int.h"
+#include "doltlite_json.h"
 #include "vdbeInt.h"
 
 static const RecField kNullField = { 0, 0, 0 };
@@ -314,7 +315,12 @@ static int recordsEqualFields(
 }
 
 typedef struct MergeWinner MergeWinner;
-struct MergeWinner { const u8 *pRec; RecField *pField; };
+struct MergeWinner {
+  const u8 *pRec;
+  RecField *pField;
+  u8 *pOwned;
+  RecField fOwned;
+};
 
 static int buildMergedRecord(
   MergeWinner *aWinners, int nFields, u8 **ppOut, int *pnOut
@@ -396,6 +402,7 @@ static int fieldHasUnknownBase(const MergeRowPolicy *pPolicy, int iField){
 }
 
 static int tryCellMerge(
+  Table *pTable,
   Table *pGeneratedTable,
   const MergeRowPolicy *pPolicy,
   const MergeDefaultFields *pDef,
@@ -409,8 +416,9 @@ static int tryCellMerge(
   int *pnMerged
 ){
   RecField *aBase=0, *aOurs=0, *aTheirs=0;
+  MergeWinner *winners = 0;
   int nfBase=0, nfOurs=0, nfTheirs=0;
-  int nfMax, i, rc;
+  int nfMax = 0, nWinnersInit = 0, i, rc;
 
   *ppMerged = 0;
   *pnMerged = 0;
@@ -426,7 +434,6 @@ static int tryCellMerge(
   if(nfTheirs > nfMax) nfMax = nfTheirs;
 
   {
-    MergeWinner *winners;
     int nEmit = 0;
 
     winners = sqlite3_malloc((nfMax ? nfMax : 1) * (int)sizeof(*winners));
@@ -434,7 +441,7 @@ static int tryCellMerge(
     if( paKeptBase ){
       *pnKeptBase = 0;
       *paKeptBase = sqlite3_malloc((nfMax ? nfMax : 1) * (int)sizeof(int));
-      if( !*paKeptBase ){ sqlite3_free(winners); rc = SQLITE_NOMEM; goto fail; }
+      if( !*paKeptBase ){ rc = SQLITE_NOMEM; goto fail; }
     }
 
     for(i=0; i<nfMax; i++){
@@ -443,6 +450,8 @@ static int tryCellMerge(
       int oursChanged, theirsChanged;
       int j;
       int bDropped = 0;
+      winners[i].pOwned = 0;
+      nWinnersInit = i + 1;
       if( i<nfBase ){ fB = &aBase[i]; }
       else{ mergeDefaultField(pDef, i, &pRecB, &fB); }
       if( i<nfOurs ){ fO = &aOurs[i]; }
@@ -462,7 +471,6 @@ static int tryCellMerge(
            && !fieldNumbersEqual(pRecB, fB, pSurv, fSurv)
            && (fSurv->st!=0 || (fieldEquals(pRecB, fB, pDrop, fDrop)!=0
                && !fieldNumbersEqual(pRecB, fB, pDrop, fDrop))) ){
-            sqlite3_free(winners);
             goto fail;
           }
         }
@@ -505,11 +513,35 @@ static int tryCellMerge(
              || fieldNumbersEqual(pRecO, fO, pRecT, fT) ){
 
         winners[i].pRec = pRecO; winners[i].pField = fO;
-      }else if( paKeptBase && pBase && nBase>0 ){
-        winners[i].pRec = pRecB; winners[i].pField = fB;
-        (*paKeptBase)[(*pnKeptBase)++] = i;
       }else{
-        sqlite3_free(winners); goto fail;
+        int bJsonMerged = 0, nJsonLen = 0;
+        u64 jsonSt = 0;
+        u8 *pJsonOut = 0;
+        if( pTable && !fieldHasUnknownBase(pPolicy, i) ){
+          rc = doltliteMergeJsonCell(pTable, i, pBase && nBase>0,
+              fB->st, pRecB, fB->off, fB->len,
+              fO->st, pRecO, fO->off, fO->len,
+              fT->st, pRecT, fT->off, fT->len,
+              &bJsonMerged, &pJsonOut, &jsonSt, &nJsonLen);
+          if( rc!=SQLITE_OK ) goto fail;
+        }
+        if( bJsonMerged ){
+          if( pJsonOut ){
+            winners[i].pOwned = pJsonOut;
+            winners[i].fOwned.st = jsonSt;
+            winners[i].fOwned.off = 0;
+            winners[i].fOwned.len = nJsonLen;
+            winners[i].pRec = pJsonOut;
+            winners[i].pField = &winners[i].fOwned;
+          }else{
+            winners[i].pRec = pRecO; winners[i].pField = fO;
+          }
+        }else if( paKeptBase && pBase && nBase>0 ){
+          winners[i].pRec = pRecB; winners[i].pField = fB;
+          (*paKeptBase)[(*pnKeptBase)++] = i;
+        }else{
+          goto fail;
+        }
       }
       /* An encoded NULL is stored (serial type 0). Only the synthetic
       ** absent field is left off, so a missing column still takes its
@@ -522,16 +554,19 @@ static int tryCellMerge(
     ** default in place of an explicit NULL. */
     if( nEmit==0 && nfMax>0 ) nEmit = nfMax;
     rc = buildMergedRecord(winners, nEmit, ppMerged, pnMerged);
-    sqlite3_free(winners);
     if( rc!=SQLITE_OK ) goto fail;
   }
 
+  for(i=0; i<nWinnersInit; i++) sqlite3_free(winners[i].pOwned);
+  sqlite3_free(winners);
   sqlite3_free(aBase);
   sqlite3_free(aOurs);
   sqlite3_free(aTheirs);
   return SQLITE_OK;
 
 fail:
+  for(i=0; i<nWinnersInit; i++) sqlite3_free(winners[i].pOwned);
+  sqlite3_free(winners);
   sqlite3_free(aBase);
   sqlite3_free(aOurs);
   sqlite3_free(aTheirs);
@@ -719,7 +754,7 @@ static int vbKeepBase(
     int *aKept = 0;
     int nKept = 0, nMerged = 0;
     u8 *pMerged = 0;
-    rc = tryCellMerge(ctx->pGeneratedTable, 0, &ctx->defaults,
+    rc = tryCellMerge(ctx->pTable, ctx->pGeneratedTable, 0, &ctx->defaults,
         p->pBaseVal, p->nBaseVal, p->pOurVal, p->nOurVal,
         p->pTheirVal, p->nTheirVal, pForced, &aKept, &nKept,
         &pMerged, &nMerged);
@@ -871,7 +906,7 @@ static int rowMergeConflictMM(
     }
   }
 
-  rc = tryCellMerge(ctx->pGeneratedTable, ctx->pPolicy, &ctx->defaults,
+  rc = tryCellMerge(ctx->pTable, ctx->pGeneratedTable, ctx->pPolicy, &ctx->defaults,
       pChange->pBaseVal, pChange->nBaseVal,
       pChange->pOurVal, pChange->nOurVal,
       pChange->pTheirVal, pChange->nTheirVal,

@@ -4,6 +4,7 @@
 #include "sqliteInt.h"
 #include "prolly_hash.h"
 #include "prolly_stats.h"
+#include "sortkey.h"
 
 #define PROLLY_EDIT_INSERT 1
 #define PROLLY_EDIT_DELETE 2
@@ -21,7 +22,8 @@ typedef struct ProllyMutMapOrderBlock ProllyMutMapOrderBlock;
 
 struct ProllyMutMapOrderBlock {
   u64 firstPrefix;
-  int iStart;
+  /* 1-based Fenwick tree (BIT) sum of nCount for (b+1 - lsb(b+1), b+1]. */
+  int iBit;
   int nCount;
   int *aPhys;
 };
@@ -74,6 +76,9 @@ struct ProllyMutMap {
   u8 orderIdentity;
   u8 nRecentDel;
   u8 bRecentDelOverflow;
+  u8 nPrefixHashField;
+  u8 bPrefixHashDisabled;
+  u16 nNonMonoWrites;
   int nEntries;
   int nInserts;
   int nNeedVerify;
@@ -81,6 +86,7 @@ struct ProllyMutMap {
   int nAlloc;
   int nOrderBlocks;
   int nOrderBlockAlloc;
+  int orderBitPow2;
   int iLastOrderIdx;
   int levelBase;
   ProllyMutMapEntry *aEntries;
@@ -91,6 +97,16 @@ struct ProllyMutMap {
   u32 *aHash;
   u32 *aKeyHash;
   int nHashAlloc;
+  u32 *aPrefixHash;
+  int nPrefixHashAlloc;
+  int nPrefixHashCount;
+  u32 prefixHashGen;
+  u32 prefixMissGen;
+  u32 prefixMissHashGen;
+  u32 prefixMissHash;
+  int prefixMissSlot;
+  u8 nPrefixMiss;
+  u8 aPrefixMiss[32];
   int aRecentDel[MUTMAP_VERIFY_TRACK_MAX];
   void *aSortScratch;
   int nSortScratchBytes;
@@ -145,6 +161,59 @@ struct ProllyMutMap {
   u8 aInlineArena[MUTMAP_INLINE_ARENA];
 };
 
+static SQLITE_INLINE int prollyMutMapOrderBlockStart(const ProllyMutMap *mm, int b){
+  int s = 0;
+  assert( b>=0 && b<=mm->nOrderBlocks );
+  for(; b > 0; b -= b & -b) s += mm->aOrder[b - 1].iBit;
+  return s;
+}
+
+static SQLITE_INLINE void prollyMutMapOrderBitAdd(ProllyMutMap *mm, int b, int delta){
+  int j, n = mm->nOrderBlocks;
+  for(j = b + 1; j <= n; j += j & -j) mm->aOrder[j - 1].iBit += delta;
+}
+
+static SQLITE_INLINE void prollyMutMapOrderBitAppendLast(ProllyMutMap *mm, int count){
+  int j = mm->nOrderBlocks, low = j - (j & -j), s = count, k = j - 1;
+  while( k > low ){ s += mm->aOrder[k - 1].iBit; k -= k & -k; }
+  mm->aOrder[j - 1].iBit = s;
+  if( (j & (j - 1)) == 0 ) mm->orderBitPow2 = j;
+}
+
+static SQLITE_INLINE void prollyMutMapOrderBitRebuild(ProllyMutMap *mm){
+  int i, n = mm->nOrderBlocks, pow2 = 0;
+  for(i = 0; i < n; i++) mm->aOrder[i].iBit = mm->aOrder[i].nCount;
+  for(i = 1; i <= n; i++){
+    int p = i + (i & -i);
+    if( p <= n ) mm->aOrder[p - 1].iBit += mm->aOrder[i - 1].iBit;
+  }
+  if( n > 0 ){
+    pow2 = 1;
+    while( (pow2 << 1) <= n ) pow2 <<= 1;
+  }
+  mm->orderBitPow2 = pow2;
+}
+
+static SQLITE_INLINE int prollyMutMapOrderFindBlockForRank(
+  const ProllyMutMap *mm, int idx, int *pBlkStart
+){
+  const ProllyMutMapOrderBlock *aBlk = mm->aOrder;
+  int pos = 0, sum = 0, bit = mm->orderBitPow2, n = mm->nOrderBlocks;
+  assert( bit>0 && (bit & (bit - 1))==0 && bit<=n && (bit<<1)>n );
+  while( bit > 0 ){
+    int next = pos + bit;
+    if( next <= n && sum + aBlk[next - 1].iBit <= idx ){
+      pos = next;
+      sum += aBlk[next - 1].iBit;
+    }
+    bit >>= 1;
+  }
+  if( pBlkStart ) *pBlkStart = sum;
+  return pos;
+}
+
+int prollyMutMapOrderPhysSlow(const ProllyMutMap *mm, int idx);
+
 static SQLITE_INLINE int prollyMutMapOrderPhys(const ProllyMutMap *mm, int idx){
   assert( idx>=0 && idx<mm->nEntries );
   if( mm->orderIdentity ) return idx;
@@ -153,20 +222,7 @@ static SQLITE_INLINE int prollyMutMapOrderPhys(const ProllyMutMap *mm, int idx){
     assert( idx<mm->aOrder[0].nCount );
     return mm->aOrder[0].aPhys[idx];
   }
-  {
-    const ProllyMutMapOrderBlock *aBlk = mm->aOrder;
-    int lo = 0, hi = mm->nOrderBlocks - 1;
-    while( lo < hi ){
-      int mid = lo + ((hi - lo + 1) >> 1);
-      if( aBlk[mid].iStart <= idx ){
-        lo = mid;
-      }else{
-        hi = mid - 1;
-      }
-    }
-    assert( idx>=aBlk[lo].iStart && idx<aBlk[lo].iStart+aBlk[lo].nCount );
-    return aBlk[lo].aPhys[idx - aBlk[lo].iStart];
-  }
+  return prollyMutMapOrderPhysSlow(mm, idx);
 }
 
 /* One row edit by tree key; a NULL pVal deletes. */
@@ -274,10 +330,130 @@ int prollyMutMapFindHintRc(
   u32 *pKeyHash, int *pHashSlot, u32 *pHashGen
 );
 
+int prollyMutMapFindDeleteOnlyRc(
+  ProllyMutMap *mm,
+  const u8 *pKey, int nKey, i64 intKey,
+  ProllyMutMapEntry **ppEntry
+);
+
+static SQLITE_INLINE u64 prollyMutMapLoadU64(const u8 *p){
+  u64 v; memcpy(&v, p, 8); return v;
+}
+
+static SQLITE_INLINE u64 prollyMutMapKeyPrefix64(const u8 *pKey, int nKey){
+  u64 r;
+  if( nKey >= 8 ) return sortKeyLoadBE64(pKey);
+  r = 0;
+  switch( nKey ){
+    case 7: r |= (u64)pKey[6] << 8;
+    case 6: r |= (u64)pKey[5] << 16;
+    case 5: r |= (u64)pKey[4] << 24;
+    case 4: r |= (u64)pKey[3] << 32;
+    case 3: r |= (u64)pKey[2] << 40;
+    case 2: r |= (u64)pKey[1] << 48;
+    case 1: r |= (u64)pKey[0] << 56;
+    default: break;
+  }
+  return r;
+}
+
+static SQLITE_INLINE u64 prollyMutMapHashMix(u64 acc, u64 v){
+  acc ^= v;
+  acc *= 0xbf58476d1ce4e5b9ULL;
+  return acc ^ (acc >> 31);
+}
+
+/* Hash-table filter only: every consumer re-checks with a full key compare,
+** so a large key hashes a head+tail window instead of all of it. */
+static SQLITE_INLINE u32 prollyMutMapHashKey(const u8 *pKey, int nKey, u64 keyPrefix){
+  u64 h;
+  if( nKey <= 0 ) return 0;
+  h = keyPrefix ^ ((u64)(u32)nKey * 0x9e3779b97f4a7c15ULL);
+  if( nKey > 8 ){
+    int i, nHead = nKey <= 128 ? nKey : 64;
+    for(i = 8; i + 8 <= nHead; i += 8){
+      h = prollyMutMapHashMix(h, prollyMutMapLoadU64(pKey + i));
+    }
+    if( nKey <= 128 ){
+      if( i < nKey ) h = prollyMutMapHashMix(h, prollyMutMapLoadU64(pKey + nKey - 8));
+    }else{
+      const u8 *pTail = pKey + nKey - 64;
+      for(i = 0; i < 64; i += 8) h = prollyMutMapHashMix(h, prollyMutMapLoadU64(pTail + i));
+    }
+  }
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  return (u32)(h ^ (h >> 31));
+}
+
+/* Byte length of the first nPrefixField SortKey fields in pKey[0..nKey),
+** or -1 if malformed / shorter than nPrefixField fields. */
+static SQLITE_INLINE int prollyMutMapSortKeyPrefixLen(
+  const u8 *pKey, int nKey, int nPrefixField
+){
+  int pos = 0, f;
+  if( !pKey || nKey<=0 || nPrefixField<=0 ) return -1;
+  if( nPrefixField==1 && pKey[0]==SORTKEY_NUM && nKey>=9 ){
+    if( nKey==9
+     || (pKey[9]!=SORTKEY_NUM_EXT && pKey[9]!=SORTKEY_NUM_DESC_END) ){
+      return 9;
+    }
+  }
+  for(f=0; f<nPrefixField; f++){
+    u8 b, tag;
+    int desc;
+    if( pos>=nKey ) return -1;
+    b = pKey[pos];
+    desc = (b >= 0x80);
+    tag = desc ? (u8)~b : b;
+    if( tag==SORTKEY_NULL ){
+      pos += 1;
+    }else if( tag==SORTKEY_NUM ){
+      if( pos+9>nKey ) return -1;
+      if( !desc ){
+        if( pos+18<=nKey && pKey[pos+9]==SORTKEY_NUM_EXT ) pos += 18;
+        else if( pos+10<=nKey && pKey[pos+9]==SORTKEY_NUM_DESC_END ) pos += 10;
+        else pos += 9;
+      }else{
+        if( pos+10<=nKey && pKey[pos+9]==(u8)~SORTKEY_NUM_DESC_END ) pos += 10;
+        else if( pos+18<=nKey
+              && pKey[pos+9]==(u8)~SORTKEY_NUM_EXT ) pos += 18;
+        else pos += 9;
+      }
+    }else if( tag==SORTKEY_TEXT || tag==SORTKEY_BLOB ){
+      const u8 zero = desc ? 0xFF : 0x00;
+      const u8 esc = desc ? 0xFE : 0x01;
+      pos++;
+      for(;;){
+        const u8 *pZ;
+        if( pos>=nKey ) return -1;
+        pZ = sortKeyFindZeroOrFF(pKey + pos, pKey + nKey, desc);
+        if( !pZ ) return -1;
+        pos = (int)(pZ - pKey);
+        if( pos+1>=nKey ) return -1;
+        if( pKey[pos+1]==zero ){ pos += 2; break; }
+        if( pKey[pos+1]!=esc ) return -1;
+        pos += 2;
+      }
+    }else{
+      return -1;
+    }
+  }
+  return pos;
+}
+
 int prollyMutMapFindScanRc(
   ProllyMutMap *mm,
   const u8 *pKey, int nKey, i64 intKey,
   ProllyMutMapEntry **ppEntry
+);
+
+int prollyMutMapFindPrefixRc(
+  ProllyMutMap *mm,
+  const u8 *pPrefix, int nPrefix, int nPrefixField,
+  ProllyMutMapEntry **ppEntry, int *pHandled
 );
 
 int prollyMutMapResolveSortedPos(
@@ -300,6 +476,7 @@ struct ProllyMutMapIter {
   int idx;
   int iBlk;
   int iOff;
+  int iBlkStart;
   u32 iterGen;
 };
 

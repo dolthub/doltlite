@@ -333,7 +333,7 @@ def gate_status(result, case):
     return "PASS"
 
 
-def report(result):
+def report(result, *, collapse_measurements=False):
     config = result["configuration"]
     lines = ["# File remote performance", "",
              f"Status: {'passed' if gates_pass(result) else 'failed'}. Transport: local file-backed remote.", "",
@@ -371,6 +371,8 @@ def report(result):
         if key in result:
             lines += [f"{label} file bytes: base {result[key]['base_file_bytes']:,}; "
                       f"delta {result[key]['delta_file_bytes']:,}.", ""]
+    if collapse_measurements:
+        lines += ["<details>", "<summary>Detailed file-remote measurements</summary>", ""]
     lines += ["| Operation | Binary | Median ms | Min–max ms | CPU ms | Payload MB/s | Destination growth bytes |",
               "|---|---|---:|---:|---:|---:|---:|"]
     for name in CASES:
@@ -387,6 +389,8 @@ def report(result):
                          f"{min(times) / 1000:.3f}–{max(times) / 1000:.3f} | "
                          f"{statistics.median(s['cpu_us'] for s in samples) / 1000:.3f} | {rate} | "
                          f"{statistics.median(s['destination_growth_bytes'] for s in samples):.0f} |")
+    if collapse_measurements:
+        lines += ["", "</details>"]
     if config.get("metrics"):
         lines += ["", "<details>", "<summary>Memory and file I/O</summary>", "",
                   "Successful VFS bytes and VFS requests cover local and remote files during the operation; "

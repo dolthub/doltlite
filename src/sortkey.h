@@ -113,15 +113,19 @@ static inline void sortKeyStoreBE64(u8 *p, u64 v){
 #endif
 }
 
-/* SWAR 8-byte search for 0x00 (desc==0) or 0xFF (desc!=0) in [p, pEnd). */
+/* Portable 8B SWAR search for 0x00 (desc==0) or 0xFF (desc!=0) in [p, pEnd).
+** Hoists desc into a constant xorMask outside the loop (eliminating per-iter
+** branches/cmovs) while keeping code size compact so callers never bloat
+** sqlite3VdbeExec. */
 static inline const u8 *sortKeyFindZeroOrFF(
   const u8 *p, const u8 *pEnd, int desc
 ){
   const u8 target = desc ? 0xFF : 0x00;
+  const u64 xorMask = desc ? ~(u64)0 : (u64)0;
   while( p + 8 <= pEnd ){
     u64 w, m;
     memcpy(&w, p, 8);
-    if( desc ) w = ~w;
+    w ^= xorMask;
     m = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
     if( m ){
 #if (defined(__GNUC__) || defined(__clang__)) \
@@ -139,6 +143,49 @@ static inline const u8 *sortKeyFindZeroOrFF(
     p++;
   }
   return 0;
+}
+
+/* 16B/8B SWAR search used by sortKeyDecodeFastField (outside sqlite3VdbeExec)
+** to scan longer TEXT/BLOB index keys at 16 bytes per iteration. */
+static inline const u8 *sortKeyFindZeroOrFF16(
+  const u8 *p, const u8 *pEnd, int desc
+){
+  const u64 xorMask = desc ? ~(u64)0 : (u64)0;
+  while( p + 16 <= pEnd ){
+    u64 w0, w1, t0, t1;
+    memcpy(&w0, p, 8);
+    memcpy(&w1, p + 8, 8);
+    w0 ^= xorMask;
+    w1 ^= xorMask;
+    t0 = (w0 - 0x0101010101010101ULL) & ~w0;
+    t1 = (w1 - 0x0101010101010101ULL) & ~w1;
+    if( ((t0 | t1) & 0x8080808080808080ULL)!=0 ){
+      u64 m0 = t0 & 0x8080808080808080ULL;
+      if( m0 ){
+#if (defined(__GNUC__) || defined(__clang__)) \
+ && defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+        return p + ((unsigned)__builtin_ctzll(m0) >> 3);
+#else
+        const u8 target = desc ? 0xFF : 0x00;
+        while( *p != target ) p++;
+        return p;
+#endif
+      }
+      p += 8;
+#if (defined(__GNUC__) || defined(__clang__)) \
+ && defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
+      return p + ((unsigned)__builtin_ctzll(t1 & 0x8080808080808080ULL) >> 3);
+#else
+      {
+        const u8 target = desc ? 0xFF : 0x00;
+        while( *p != target ) p++;
+        return p;
+      }
+#endif
+    }
+    p += 16;
+  }
+  return sortKeyFindZeroOrFF(p, pEnd, desc);
 }
 
 static inline sqlite3_int64 sortKeyCountZerosSWAR(const u8 *p, const u8 *pEnd){
@@ -282,7 +329,59 @@ struct SortKeyField {
   int nEnc;          /* TEXT/BLOB: escaped length, terminator excluded */
   int nData;         /* TEXT/BLOB: plain length */
 };
+/* Fast inline decode for common unescaped fields (9B ASC / 10B DESC numeric,
+** NULL, or escape-free TEXT/BLOB). Returns next offset, or -1 for fallback. */
+static SQLITE_INLINE int sortKeyDecodeFastField(
+  const u8 *pKey, int nKey, int pos, int desc, SortKeyField *pField
+){
+  u8 b = desc ? (u8)~pKey[pos] : pKey[pos];
+  if( b==SORTKEY_NUM ){
+    int nextPos = sortKeySkipFastNumericOrNull(pKey, nKey, pos, desc);
+    if( nextPos>0 ){
+      u64 x = sortKeyLoadBE64(pKey + pos + 1);
+      double d;
+      if( desc ) x = ~x;
+      x = (x & ((u64)1 << 63)) ? (x ^ ((u64)1 << 63)) : ~x;
+      memcpy(&d, &x, 8);
+      pField->eType = SORTKEY_NUM; pField->desc = (u8)desc;
+      if( d >= -9223372036854775808.0 && d < 9223372036854775808.0
+       && (double)(i64)d == d ){
+        pField->isReal = 0; pField->iVal = (i64)d;
+      }else{
+        pField->isReal = 1; pField->rVal = d;
+      }
+      return nextPos;
+    }
+  }else if( b==SORTKEY_TEXT || b==SORTKEY_BLOB ){
+    const u8 zero = desc ? 0xFF : 0x00;
+    const u8 *pZero = sortKeyFindZeroOrFF16(pKey + pos + 1, pKey + nKey, desc);
+    if( pZero && pZero + 1 < pKey + nKey && pZero[1]==zero ){
+      int nData = (int)(pZero - (pKey + pos + 1));
+      pField->eType = b; pField->desc = (u8)desc;
+      pField->pEnc = pKey + pos + 1; pField->nEnc = nData; pField->nData = nData;
+      return (int)(pZero - pKey) + 2;
+    }
+  }else if( b==SORTKEY_NULL ){
+    pField->eType = SORTKEY_NULL; pField->desc = (u8)desc;
+    return pos + 1;
+  }
+  return -1;
+}
+static inline u32 sortKeyFieldSerialClass(const SortKeyField *pField){
+  switch( pField->eType ){
+    case SORTKEY_NULL: return 0;
+    case SORTKEY_NUM:  return pField->isReal ? 7 : 6;
+    case SORTKEY_TEXT: return 13;
+    default:           return 12;
+  }
+}
 struct ProllyStats;
+int sortKeyFieldAtFrom(
+  const u8 *pSortKey, int nSortKey, const KeyInfo *pKeyInfo,
+  int iStartField, int iStartPos,
+  int iField, SortKeyField *pField, u32 *aSerial,
+  int *piNextPos, struct ProllyStats *pStats
+);
 int sortKeyFieldAt(
   const u8 *pSortKey, int nSortKey, const KeyInfo *pKeyInfo,
   int iField, SortKeyField *pField, u32 *aSerial,

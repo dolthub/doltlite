@@ -290,26 +290,18 @@ static int doltliteSqliteSidecar(
   return rc;
 }
 
-/* A SQLite connection creating a 0-byte file holds its RESERVED lock or
-** has a valid journal or WAL beside it; DoltLite leaves neither. Opening that
-** file as a new DoltLite store would never see the tables it commits. */
+/* A SQLite connection creating a 0-byte file holds its RESERVED lock (without
+** a DoltLite graph-lock sidecar held) or has a valid journal or WAL beside it.
+** Opening that file as a new DoltLite store would never see its tables. */
 static int doltliteEmptyFileInSqliteCreation(
   sqlite3_vfs *pVfs, const char *zFilename, int *pbSqlite
 ){
-  sqlite3_file *pFile = 0;
-  char *zDup = 0;
-  int bOpened = 0, res = 0, rc;
+  int res = 0, rc;
 
   *pbSqlite = 0;
   if( !chunkStoreHostFileIsZero(zFilename) ) return SQLITE_OK;
   if( !pVfs && !(pVfs = sqlite3_vfs_find(0)) ) return SQLITE_OK;
-  rc = btreeOpenCanonicalReadonly(pVfs, zFilename, &pFile, &zDup, &bOpened);
-  if( rc!=SQLITE_OK ) return rc;
-  if( bOpened ){
-    rc = sqlite3OsCheckReservedLock(pFile, &res);
-    sqlite3OsCloseFree(pFile);
-    sqlite3_free(zDup);
-  }
+  rc = chunkStoreEmptyFileHasSqliteReservedLock(pVfs, zFilename, &res);
   if( rc==SQLITE_OK && res ){ *pbSqlite = 1; return SQLITE_OK; }
   if( rc!=SQLITE_OK ) return rc;
   return doltliteSqliteSidecar(pVfs, zFilename, pbSqlite);

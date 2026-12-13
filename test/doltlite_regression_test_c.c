@@ -5926,6 +5926,8 @@ static void run_transfer_row_blobkey_uses_record(void){
   Pgno iSrc = 0;
   Pgno iDest = 0;
   BtreePayload payload;
+  KeyInfo *pKi = 0;
+  u8 sortFlag = 0;
   char dbpath[256];
   int nCur;
   int rc;
@@ -5937,6 +5939,19 @@ static void run_transfer_row_blobkey_uses_record(void){
   make_dbpath(dbpath, sizeof(dbpath), "test_transfer_row_blobkey");
   removeDbFiles(dbpath);
   check("xfer_open", open_db(dbpath, &db)==SQLITE_OK);
+  pKi = (KeyInfo*)sqlite3_malloc(sizeof(KeyInfo) + sizeof(CollSeq*));
+  check("xfer_ki_alloc", pKi!=0);
+  if( !pKi ){
+    sqlite3_close(db);
+    removeDbFiles(dbpath);
+    return;
+  }
+  memset(pKi, 0, sizeof(KeyInfo) + sizeof(CollSeq*));
+  pKi->db = db;
+  pKi->enc = SQLITE_UTF8;
+  pKi->nKeyField = 1;
+  pKi->nAllField = 1;
+  pKi->aSortFlags = &sortFlag;
   check("xfer_write_txn",
         execSql(db, "BEGIN; CREATE TABLE _lock(id INTEGER PRIMARY KEY);")
         ==SQLITE_OK);
@@ -5951,6 +5966,7 @@ static void run_transfer_row_blobkey_uses_record(void){
   if( !pSrc || !pDest ){
     sqlite3_free(pSrc);
     sqlite3_free(pDest);
+    sqlite3_free(pKi);
     sqlite3BtreeLeave(pBt);
     sqlite3_close(db);
     removeDbFiles(dbpath);
@@ -5964,9 +5980,9 @@ static void run_transfer_row_blobkey_uses_record(void){
   rc = sqlite3BtreeCreateTable(pBt, &iDest, BTREE_BLOBKEY);
   check("xfer_create_dest", rc==SQLITE_OK && iDest>0 && iDest!=iSrc);
 
-  rc = sqlite3BtreeCursor(pBt, iSrc, BTREE_WRCSR, 0, pSrc);
+  rc = sqlite3BtreeCursor(pBt, iSrc, BTREE_WRCSR, pKi, pSrc);
   check("xfer_open_src", rc==SQLITE_OK);
-  rc = sqlite3BtreeCursor(pBt, iDest, BTREE_WRCSR, 0, pDest);
+  rc = sqlite3BtreeCursor(pBt, iDest, BTREE_WRCSR, pKi, pDest);
   check("xfer_open_dest", rc==SQLITE_OK);
 
   memset(&payload, 0, sizeof(payload));
@@ -5994,9 +6010,9 @@ static void run_transfer_row_blobkey_uses_record(void){
   sqlite3BtreeCursorZero(pDest);
   rc = sqlite3BtreeCreateTable(pBt, &iDest, BTREE_BLOBKEY);
   check("xfer_create_tree_dest", rc==SQLITE_OK && iDest>0);
-  rc = sqlite3BtreeCursor(pBt, iSrc, BTREE_WRCSR, 0, pSrc);
+  rc = sqlite3BtreeCursor(pBt, iSrc, BTREE_WRCSR, pKi, pSrc);
   check("xfer_reopen_src", rc==SQLITE_OK);
-  rc = sqlite3BtreeCursor(pBt, iDest, BTREE_WRCSR, 0, pDest);
+  rc = sqlite3BtreeCursor(pBt, iDest, BTREE_WRCSR, pKi, pDest);
   check("xfer_open_tree_dest", rc==SQLITE_OK);
   rc = sqlite3BtreeFirst(pSrc, &res);
   check("xfer_tree_src_landed", rc==SQLITE_OK && res==0);
@@ -6011,6 +6027,7 @@ static void run_transfer_row_blobkey_uses_record(void){
   sqlite3BtreeLeave(pBt);
   sqlite3_free(pSrc);
   sqlite3_free(pDest);
+  sqlite3_free(pKi);
   execSqlSilent(db, "ROLLBACK;");
   sqlite3_close(db);
   removeDbFiles(dbpath);
@@ -27959,6 +27976,274 @@ static void run_fast_open_lazy_register_vtabs(const char *zPath){
   removeDbFiles(zPath);
 }
 
+static void run_fast_open_lazy_builtin_extensions(const char *zPath){
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  int rc;
+  const char *azKeepRtree[] = { "rtree", 0 };
+  int bHasRtree = 0, bHasVec1 = 0, bHasDbpage = 0;
+  int bHasDbstat = 0, bHasStmt = 0, bHasBytecode = 0, bHasGeopoly = 0;
+
+  /* Probe compiled-in extensions via PRAGMA module_list on a fresh :memory: db. */
+  check("lazy_ext_probe_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  bHasRtree = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='rtree'"));
+  bHasVec1 = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='vec1'"));
+  bHasDbpage = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='sqlite_dbpage'"));
+  bHasDbstat = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='dbstat'"));
+  bHasStmt = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='sqlite_stmt'"));
+  bHasBytecode = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='bytecode'"));
+  bHasGeopoly = atoi(queryScalarText(db,
+    "SELECT count(*) FROM pragma_module_list WHERE name='geopoly'"));
+  check("lazy_ext_modlist_rtree_i32",
+        !bHasRtree || atoi(queryScalarText(db,
+          "SELECT count(*) FROM pragma_module_list WHERE name='rtree_i32'"))==1);
+  check("lazy_ext_modlist_vec1cat",
+        !bHasVec1 || atoi(queryScalarText(db,
+          "SELECT count(*) FROM pragma_module_list WHERE name='vec1cat'"))==1);
+  check("lazy_ext_modlist_tables_used",
+        !bHasBytecode || atoi(queryScalarText(db,
+          "SELECT count(*) FROM pragma_module_list WHERE name='tables_used'"))==1);
+  sqlite3_close(db);
+  db = 0;
+
+  /* 1. Verify rtree & vec1 SQL functions are zero-alloc global builtins. */
+  check("lazy_ext_fn_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+  if( bHasRtree ){
+    check("lazy_ext_rtree_fn_builtin0",
+          strcmp(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name IN ('rtreenode','rtreedepth','rtreecheck') "
+            "AND builtin=0"), "0")==0);
+    check("lazy_ext_rtree_fn_builtin1",
+          strcmp(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name IN ('rtreenode','rtreedepth','rtreecheck') "
+            "AND builtin=1"), "3")==0);
+  }
+  if( bHasVec1 ){
+    check("lazy_ext_vec1_fn_builtin0",
+          strcmp(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name LIKE 'vec1_%' AND builtin=0"), "0")==0);
+    check("lazy_ext_vec1_fn_builtin1",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name LIKE 'vec1_%' AND builtin=1"))>=11);
+    check("lazy_ext_vec1_train_directonly",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name='vec1_train' AND (flags & 524288)!=0"))==2);
+    check("lazy_ext_vec1_info_innocuous",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM pragma_function_list "
+            "WHERE name='vec1_info' AND (flags & 2097152)!=0"))==1);
+  }
+  if( bHasGeopoly ){
+    check("lazy_ext_geopoly_area",
+          strcmp(queryScalarText(db,
+            "SELECT geopoly_area('[[0,0],[2,0],[2,2],[0,2],[0,0]]')"),
+            "4.0")==0);
+    check("lazy_ext_geopoly_vtab",
+          execSql(db, "CREATE VIRTUAL TABLE gp1 USING geopoly(a);")==SQLITE_OK);
+  }
+  sqlite3_close(db);
+  db = 0;
+
+  /* 2. Lazy rtree + rtree_i32 + shadow tables + PRAGMA integrity_check. */
+  if( bHasRtree ){
+    removeDbFiles(zPath);
+    check("lazy_rtree_open1", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_rtree_create", execSql(db,
+      "CREATE VIRTUAL TABLE rt1 USING rtree(id, minX, maxX, minY, maxY);"
+      "INSERT INTO rt1 VALUES(1, 0.0, 10.0, 0.0, 10.0);"
+      "CREATE VIRTUAL TABLE rt2 USING rtree_i32(id, minX, maxX);"
+      "INSERT INTO rt2 VALUES(1, 0, 100);")==SQLITE_OK);
+    check("lazy_rtree_check_fn",
+          strcmp(queryScalarText(db, "SELECT rtreecheck('rt1')"), "ok")==0);
+    check("lazy_rtree_depth_fn",
+          strcmp(queryScalarText(db,
+            "SELECT rtreedepth(data) FROM rt1_node WHERE nodeno=1"), "0")==0);
+    check("lazy_rtree_node_fn",
+          strlen(queryScalarText(db,
+            "SELECT rtreenode(2, data) FROM rt1_node WHERE nodeno=1"))>0);
+    sqlite3_close(db);
+    db = 0;
+
+    /* Reopen fresh: PRAGMA integrity_check first, then select. */
+    check("lazy_rtree_open2", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_rtree_reopen_ic",
+          strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+    check("lazy_rtree_reopen_select",
+          strcmp(queryScalarText(db, "SELECT count(*) FROM rt1"), "1")==0);
+    check("lazy_rtree_reopen_i32",
+          strcmp(queryScalarText(db, "SELECT count(*) FROM rt2"), "1")==0);
+    sqlite3_close(db);
+    db = 0;
+
+    /* Reopen fresh with DEFENSIVE on: shadow table DROP must be rejected. */
+    check("lazy_rtree_open3", open_db(zPath, &db)==SQLITE_OK);
+    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, 0);
+    check("lazy_rtree_shadow_defensive",
+          sqlite3_exec(db, "DROP TABLE rt1_node;", 0, 0, 0)!=SQLITE_OK);
+    /* After sqlite3_drop_modules, integrity_check & shadow check handle missing
+    ** lazy module cleanly. */
+    check("lazy_rtree_drop_mods", sqlite3_drop_modules(db, 0)==SQLITE_OK);
+    check("lazy_rtree_dropped_ic",
+          strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+    check("lazy_rtree_dropped_shadow_check",
+          sqlite3_exec(db, "CREATE TABLE rt1_parent(x);", 0, 0, 0)!=SQLITE_OK);
+    sqlite3_close(db);
+    db = 0;
+    removeDbFiles(zPath);
+  }
+
+  /* 3. Lazy vec1: scalar funcs, vec1_config before vtab, vec1_train, vec1cat. */
+  if( bHasVec1 ){
+    removeDbFiles(zPath);
+    check("lazy_vec1_open1", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_vec1_info",
+          strstr(queryScalarText(db, "SELECT vec1_info()"), "version ")!=0);
+    check("lazy_vec1_json",
+          strcmp(queryScalarText(db,
+            "SELECT vec1_to_json(vec1_from_json('[1,2,3,4]'))"),
+            "[1,2,3,4]")==0);
+    check("lazy_vec1_config_pre_vtab",
+          strcmp(queryScalarText(db, "SELECT vec1_config('nprobe', 2.5)"),
+                 "2.5")==0);
+    check("lazy_vec1_create", execSql(db,
+      "CREATE VIRTUAL TABLE v1 USING vec1(vec);"
+      "INSERT INTO v1 VALUES(vec1_from_json('[1,0,0,0]'));"
+      "INSERT INTO v1 VALUES(vec1_from_json('[0,1,0,0]'));")==SQLITE_OK);
+    check("lazy_vec1_config_persists",
+          strcmp(queryScalarText(db, "SELECT vec1_config('nprobe')"),
+                 "2.5")==0);
+    sqlite3_close(db);
+    db = 0;
+
+    /* Fresh conn: vec1_train first (before any vec1 vtab access). */
+    check("lazy_vec1_open2", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_vec1_train_first",
+          atoi(queryScalarText(db,
+            "SELECT length(vec1_train(vec1_from_json('[1,2,3,4]')))"))>0);
+    check("lazy_vec1_reopen_ic",
+          strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+    sqlite3_close(db);
+    db = 0;
+
+    /* Fresh conn: vec1cat directly, then drop modules and verify stateful
+    ** vec1_config / vec1_train fail cleanly when vec1 module is unavailable. */
+    check("lazy_vec1_open3", open_db(zPath, &db)==SQLITE_OK);
+    check("lazy_vec1cat_direct",
+          atoi(queryScalarText(db, "SELECT count(*) FROM vec1cat"))>=0);
+    check("lazy_vec1_drop_mods", sqlite3_drop_modules(db, 0)==SQLITE_OK);
+    check("lazy_vec1_config_after_drop",
+          sqlite3_exec(db, "SELECT vec1_config('nprobe');", 0, 0, 0)!=SQLITE_OK);
+    check("lazy_vec1_train_after_drop",
+          sqlite3_exec(db, "SELECT vec1_train(vec1_from_json('[1,2,3,4]'));",
+                       0, 0, 0)!=SQLITE_OK);
+    sqlite3_close(db);
+    db = 0;
+    removeDbFiles(zPath);
+  }
+
+  /* 4. Lazy dbstat, sqlite_dbpage, sqlite_stmt, bytecode, tables_used. */
+  if( bHasDbstat ){
+    char *zErr = 0;
+    check("lazy_dbstat_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    rc = sqlite3_exec(db, "SELECT count(*) FROM dbstat;", 0, 0, &zErr);
+    check("lazy_dbstat_prolly_registered", rc!=SQLITE_OK && zErr
+          && strstr(zErr, "dbstat is not supported")!=0);
+    sqlite3_free(zErr);
+    zErr = 0;
+    sqlite3_close(db);
+    db = 0;
+    check("lazy_dbstat_orig_open",
+          sqlite3_open_v2("file::memory:?doltlite_engine=sqlite", &db,
+            SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, 0)==SQLITE_OK);
+    check("lazy_dbstat_orig_setup",
+          execSql(db, "CREATE TABLE ds(a INT); INSERT INTO ds VALUES(1);")==SQLITE_OK);
+    check("lazy_dbstat_orig_query",
+          atoi(queryScalarText(db, "SELECT count(*) FROM dbstat"))>=1);
+    sqlite3_close(db);
+    db = 0;
+  }
+  if( bHasDbpage ){
+    check("lazy_dbpage_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_dbpage_query",
+          atoi(queryScalarText(db, "SELECT count(*) FROM sqlite_dbpage"))>=0);
+    sqlite3_close(db);
+    db = 0;
+  }
+  if( bHasStmt ){
+    check("lazy_stmt_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_stmt_query",
+          atoi(queryScalarText(db, "SELECT count(*) FROM sqlite_stmt"))>=1);
+    sqlite3_close(db);
+    db = 0;
+  }
+  if( bHasBytecode ){
+    check("lazy_bc_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_bytecode_query",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM bytecode('SELECT 1')"))>=1);
+    sqlite3_close(db);
+    db = 0;
+    check("lazy_tu_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_tables_used_query",
+          atoi(queryScalarText(db,
+            "SELECT count(*) FROM tables_used('SELECT * FROM sqlite_master')"))>=1);
+    sqlite3_close(db);
+    db = 0;
+  }
+
+  /* 5. sqlite3_drop_modules respects lazy registration (drop all & keep-list). */
+  if( bHasRtree ){
+    char *zErr = 0;
+    int nMod = 0;
+    check("lazy_drop_all_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_drop_all_call", sqlite3_drop_modules(db, 0)==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "PRAGMA module_list", -1, &pStmt, 0);
+    while( rc==SQLITE_OK && sqlite3_step(pStmt)==SQLITE_ROW ) nMod++;
+    sqlite3_finalize(pStmt);
+    pStmt = 0;
+    check("lazy_drop_all_modlist", rc==SQLITE_OK && nMod==0);
+    rc = sqlite3_exec(db, "CREATE VIRTUAL TABLE x USING rtree(id, x0, x1);",
+                      0, 0, &zErr);
+    check("lazy_drop_all_blocks_rtree", rc==SQLITE_ERROR && zErr
+          && strstr(zErr, "no such module")!=0);
+    sqlite3_free(zErr);
+    zErr = 0;
+    sqlite3_close(db);
+    db = 0;
+
+    nMod = 0;
+    check("lazy_drop_keep_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    check("lazy_drop_keep_call",
+          sqlite3_drop_modules(db, azKeepRtree)==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "PRAGMA module_list", -1, &pStmt, 0);
+    while( rc==SQLITE_OK && sqlite3_step(pStmt)==SQLITE_ROW ) nMod++;
+    sqlite3_finalize(pStmt);
+    pStmt = 0;
+    check("lazy_drop_keep_modlist", rc==SQLITE_OK && nMod==1);
+    check("lazy_drop_keep_rtree_works",
+          execSql(db, "CREATE VIRTUAL TABLE x USING rtree(id, x0, x1);")==SQLITE_OK);
+    rc = sqlite3_exec(db, "CREATE VIRTUAL TABLE y USING rtree_i32(id, x0, x1);",
+                      0, 0, &zErr);
+    check("lazy_drop_keep_blocks_rtree_i32", rc==SQLITE_ERROR && zErr
+          && strstr(zErr, "no such module")!=0);
+    sqlite3_free(zErr);
+    zErr = 0;
+    sqlite3_close(db);
+    db = 0;
+  }
+}
+
 static void run_fast_open_lazy_register_probe(const char *zBase){
   char zPath[544], zWal[560], zUri[640], zSql[640];
   sqlite3 *db = 0;
@@ -28145,6 +28430,8 @@ static void run_fast_open_lazy_register(void){
   run_fast_open_lazy_register_table_list(zPath);
   make_dbpath(zPath, sizeof(zPath), "fast_open_lazy");
   run_fast_open_lazy_register_vtabs(zPath);
+  make_dbpath(zPath, sizeof(zPath), "fast_open_lazy_ext");
+  run_fast_open_lazy_builtin_extensions(zPath);
   make_dbpath(zPath, sizeof(zPath), "fast_open_probe");
   run_fast_open_lazy_register_probe(zPath);
 }
@@ -28465,6 +28752,542 @@ static void run_wal_open_presence_tail_cache(void){
   run_wave3a_tail_cache_and_zero_tail(zPath);
   make_dbpath(zPath, sizeof(zPath), "w3a_cat_cookie");
   run_wave3a_catalog_cookie_and_lazy_dir(zPath);
+}
+
+static void run_json_diff_and_merge(void){
+  sqlite3 *db = 0;
+  char zPath[512];
+  char zBigA[70000];
+  char zBigB[70000];
+  sqlite3_stmt *pStmt = 0;
+  int i, rc;
+
+  printf("=== JSON Diff & Key-Level 3-Way JSON Merge Test ===\n\n");
+  make_dbpath(zPath, sizeof(zPath), "json_diff_merge");
+  removeDbFiles(zPath);
+  check("json_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+
+  /* Lazy module registration visible in PRAGMA module_list */
+  check("json_mod_list",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM pragma_module_list WHERE name='dolt_json_diff'"), "1")==0);
+
+  /* Basic TEXT diff, NULL handling, key ordering, numeric equality, escapes */
+  check("json_diff_nulls",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff(NULL, NULL)"), "0")==0);
+  check("json_diff_null_vs_lit",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff(NULL, 'null')"), "0")==0);
+  check("json_diff_null_to_obj",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff(NULL, '{\"a\":1}')"),
+          "modified|$|null|{\"a\":1}")==0);
+  check("json_diff_obj_to_null",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff('{\"a\":1}', NULL)"),
+          "modified|$|{\"a\":1}|null")==0);
+  check("json_diff_reorder_eq",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "'{\"z\":1,\"a\":2,\"f\":1.0,\"neg\":-0.0}',"
+          "'{\"a\":2,\"f\":1,\"neg\":0,\"z\":1}')"), "0")==0);
+  check("json_diff_dup_keys",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff('{\"a\":1,\"a\":2}', '{\"a\":3}')"),
+          "modified|$.a|2|3")==0);
+  check("json_diff_escapes_and_ctrl",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff("
+          "'{\"s\":\"a\\b\\f\\n\\r\\t\\\"\\\\\\/\\u0001\\u00e9\\uD83D\\uDE00\"}',"
+          "'{\"s\":\"z\"}')"),
+          "modified|$.s|\"a\\b\\f\\n\\r\\t\\\"\\\\/\\u0001\xc3\xa9\xf0\x9f\x98\x80\"|\"z\"")==0);
+  check("json_diff_int_float_boundary",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "'{\"big\":9007199254740993,\"huge\":1e400,\"nhuge\":-1e400}',"
+          "'{\"big\":9007199254740992.0,\"huge\":1e400,\"nhuge\":-1e400}')"), "1")==0);
+  check("json_diff_int_float_args",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff(42, 42.5)"),
+          "modified|42|42.5")==0);
+  check("json_diff_nested_and_array",
+      strcmp(queryScalarText(db,
+          "SELECT group_concat(diff_type||':'||path||':'||coalesce(from_value,'N')||':'||coalesce(to_value,'N'), ';') "
+          "FROM dolt_json_diff("
+          "'{\"b\":[1,{\"x\":2},3],\"c\":true,\"d\":false}',"
+          "'{\"a\":null,\"b\":[1,{\"x\":9,\"y\":10}],\"c\":false,\"d\":false}')"),
+          "added:$.a:N:null;modified:$.b[1].x:2:9;added:$.b[1].y:N:10;removed:$.b[2]:3:N;modified:$.c:true:false")==0);
+  check("json_diff_hidden_cols",
+      strcmp(queryScalarText(db,
+          "SELECT from_doc||'|'||to_doc FROM dolt_json_diff('{\"a\":1}','{\"a\":2}')"),
+          "{\"a\":1}|{\"a\":2}")==0);
+
+  /* JSONB: identical fast-skip, subtree skip, JSON5 wire types (INT5/FLOAT5/TEXT5/TEXTJ/TEXTRAW) */
+  check("json_diff_jsonb_same",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "jsonb('{\"a\":1,\"b\":[1,2,3]}'), jsonb('{\"a\":1,\"b\":[1,2,3]}'))"), "0")==0);
+  check("json_diff_jsonb_json5",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff("
+          "jsonb('{a:0x10,b:-0x10,c:.5,d:1.,e:\"\\x41\\v\\0\\''\\n\",f:0x10000000000000000}'),"
+          "jsonb('{\"a\":16,\"b\":-16,\"c\":0.5,\"d\":1,\"e\":\"A\\u000b\\u0000''\\n\",\"f\":2}'))"),
+          "modified|$.f|1.84467440737096e+19|2")==0);
+  check("json_diff_jsonb_textraw",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "jsonb_object('k', 'a\"b\\c' || char(10)), "
+          "'{\"k\":\"a\\\"b\\\\c\\n\"}')"), "0")==0);
+
+  /* Large (>65535 byte) JSONB 5-byte header + medium (>255 byte) 3-byte header round-trip */
+  {
+    int posA = 0, posB = 0;
+    posA += snprintf(zBigA + posA, sizeof(zBigA) - posA, "{\"pad\":\"");
+    posB += snprintf(zBigB + posB, sizeof(zBigB) - posB, "{\"pad\":\"");
+    for(i=0; i<66000; i++){
+      zBigA[posA++] = 'x';
+      zBigB[posB++] = 'x';
+    }
+    posA += snprintf(zBigA + posA, sizeof(zBigA) - posA, "\",\"k\":1}");
+    posB += snprintf(zBigB + posB, sizeof(zBigB) - posB, "\",\"k\":2}");
+    rc = sqlite3_prepare_v2(db,
+        "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+        "FROM dolt_json_diff(jsonb(?1), jsonb(?2))", -1, &pStmt, 0);
+    check("json_big_prep", rc==SQLITE_OK);
+    sqlite3_bind_text(pStmt, 1, zBigA, posA, SQLITE_STATIC);
+    sqlite3_bind_text(pStmt, 2, zBigB, posB, SQLITE_STATIC);
+    check("json_big_step", sqlite3_step(pStmt)==SQLITE_ROW);
+    check("json_big_val",
+        strcmp((const char*)sqlite3_column_text(pStmt, 0), "modified|$.k|1|2")==0);
+    sqlite3_finalize(pStmt);
+    pStmt = 0;
+  }
+
+  /* Error cases: malformed text, malformed JSONB (bad header, bad int, bad float, bad text, bad obj, trailing bytes, depth) */
+  check("json_err_missing_args",
+      execSql(db, "SELECT * FROM dolt_json_diff('{\"a\":1}')")!=SQLITE_OK);
+  check("json_err_bad_text",
+      execSql(db, "SELECT * FROM dolt_json_diff('{bad', '{}')")!=SQLITE_OK);
+  check("json_err_trailing",
+      execSql(db, "SELECT * FROM dolt_json_diff('1 2', '1')")!=SQLITE_OK);
+  check("json_err_bad_num",
+      execSql(db, "SELECT * FROM dolt_json_diff('01', '1')")!=SQLITE_OK);
+  check("json_err_bad_esc",
+      execSql(db, "SELECT * FROM dolt_json_diff('\"\\q\"', '\"a\"')")!=SQLITE_OK);
+  check("json_err_bad_uhex",
+      execSql(db, "SELECT * FROM dolt_json_diff('\"\\u123g\"', '\"a\"')")!=SQLITE_OK);
+  check("json_err_ctrl_in_str",
+      execSql(db, "SELECT * FROM dolt_json_diff('\"a' || char(1) || '\"', '\"a\"')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_same",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'ff', X'ff')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_trunc",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'c7', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_null_pay",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'1041', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_int",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'233031', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_float",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'253132', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_obj_odd",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'2c1761', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_obj_key",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'2c0000', '{}')")!=SQLITE_OK);
+  check("json_err_bad_jsonb_trail",
+      execSql(db, "SELECT * FROM dolt_json_diff(X'0000', '{}')")!=SQLITE_OK);
+  check("json_err_depth",
+      execSql(db,
+          "WITH RECURSIVE r(n,s) AS (SELECT 0,'1' UNION ALL SELECT n+1,'['||s||']' FROM r WHERE n<1005) "
+          "SELECT * FROM dolt_json_diff((SELECT s FROM r WHERE n=1005), '1')")!=SQLITE_OK);
+
+  /* Key-level JSON & JSONB 3-way merge + expression indexes + correlated diff + cherry-pick + criss-cross */
+  check("json_merge_setup",
+      execSql(db,
+          "CREATE TABLE jm("
+          "  id INTEGER PRIMARY KEY,"
+          "  j JSON,"
+          "  jb JSONB,"
+          "  raw TEXT"
+          ");"
+          "CREATE INDEX idx_jm_a ON jm(json_extract(j, '$.a'));"
+          "CREATE INDEX idx_jm_b ON jm(json_extract(j, '$.b'));"
+          "INSERT INTO jm VALUES("
+          "  1,"
+          "  '{\"a\":1,\"b\":2,\"nested\":{\"x\":1,\"y\":2}}',"
+          "  jsonb('{\"a\":1,\"b\":2,\"s\":\"hi\\n\\\"q\"}'),"
+          "  'same'"
+          ");"
+          "SELECT dolt_commit('-Am', 'base');"
+          "SELECT dolt_checkout('-b', 'feat');"
+          "UPDATE jm SET "
+          "  j='{\"a\":1,\"b\":20,\"nested\":{\"x\":1,\"y\":20,\"z\":3}}',"
+          "  jb=jsonb('{\"a\":1,\"b\":20,\"c\":[1,true,null,1.5],\"s\":\"hi\\n\\\"q\"}') "
+          "WHERE id=1;"
+          "SELECT dolt_commit('-am', 'feat');"
+          "SELECT dolt_checkout('main');"
+          "UPDATE jm SET "
+          "  j='{\"a\":10,\"b\":2,\"nested\":{\"x\":10,\"y\":2}}',"
+          "  jb=jsonb('{\"a\":10,\"b\":2,\"s\":\"hi\\n\\\"q\"}') "
+          "WHERE id=1;"
+          "SELECT dolt_commit('-am', 'main');"
+          "SELECT dolt_merge('feat');")==SQLITE_OK);
+
+  check("json_merge_text_res",
+      strcmp(queryScalarText(db, "SELECT j FROM jm WHERE id=1"),
+          "{\"a\":10,\"b\":20,\"nested\":{\"x\":10,\"y\":20,\"z\":3}}")==0);
+  check("json_merge_jsonb_type",
+      strcmp(queryScalarText(db, "SELECT typeof(jb)||'|'||json_valid(jb,4) FROM jm WHERE id=1"),
+          "blob|1")==0);
+  check("json_merge_jsonb_val",
+      strcmp(queryScalarText(db, "SELECT json(jb) FROM jm WHERE id=1"),
+          "{\"a\":10,\"b\":20,\"c\":[1,true,null,1.5],\"s\":\"hi\\n\\\"q\"}")==0);
+  check("json_merge_expr_idx_a",
+      strcmp(queryScalarText(db, "SELECT id FROM jm WHERE json_extract(j,'$.a')=10"), "1")==0);
+  check("json_merge_expr_idx_b",
+      strcmp(queryScalarText(db, "SELECT id FROM jm WHERE json_extract(j,'$.b')=20"), "1")==0);
+  check("json_merge_integrity",
+      strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* Correlated join with dolt_diff_jm (4 modified edges: 2 + 3 + 3 + 2 = 10 JSON diffs) */
+  check("json_diff_correlated",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_diff_jm d, dolt_json_diff(d.from_j, d.to_j) j "
+          "WHERE d.diff_type='modified'"), "10")==0);
+
+  /* Large (>65535 byte) JSONB 3-way merge preserving 5-byte JSONB header */
+  {
+    int pos0 = 0, pos1 = 0, pos2 = 0;
+    char zBigC[70000];
+    pos0 += snprintf(zBigA + pos0, sizeof(zBigA) - pos0, "{\"a\":1,\"b\":2,\"pad\":\"");
+    pos1 += snprintf(zBigB + pos1, sizeof(zBigB) - pos1, "{\"a\":10,\"b\":2,\"pad\":\"");
+    pos2 += snprintf(zBigC + pos2, sizeof(zBigC) - pos2, "{\"a\":1,\"b\":20,\"pad\":\"");
+    for(i=0; i<66000; i++){
+      zBigA[pos0++] = 'p';
+      zBigB[pos1++] = 'p';
+      zBigC[pos2++] = 'p';
+    }
+    pos0 += snprintf(zBigA + pos0, sizeof(zBigA) - pos0, "\"}");
+    pos1 += snprintf(zBigB + pos1, sizeof(zBigB) - pos1, "\"}");
+    pos2 += snprintf(zBigC + pos2, sizeof(zBigC) - pos2, "\"}");
+    check("json_big_jb_tbl",
+        execSql(db, "CREATE TABLE jb_big(id INTEGER PRIMARY KEY, jb JSONB)")==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "INSERT INTO jb_big VALUES(1, jsonb(?1))", -1, &pStmt, 0);
+    check("json_big_jb_ins_prep", rc==SQLITE_OK);
+    sqlite3_bind_text(pStmt, 1, zBigA, pos0, SQLITE_STATIC);
+    check("json_big_jb_ins", sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_finalize(pStmt);
+    check("json_big_jb_c0", execSql(db, "SELECT dolt_commit('-Am','jb0'); SELECT dolt_checkout('-b','jb_feat')")==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "UPDATE jb_big SET jb=jsonb(?1) WHERE id=1", -1, &pStmt, 0);
+    sqlite3_bind_text(pStmt, 1, zBigC, pos2, SQLITE_STATIC);
+    check("json_big_jb_u1", sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_finalize(pStmt);
+    check("json_big_jb_c1", execSql(db, "SELECT dolt_commit('-am','jb1'); SELECT dolt_checkout('main')")==SQLITE_OK);
+    rc = sqlite3_prepare_v2(db, "UPDATE jb_big SET jb=jsonb(?1) WHERE id=1", -1, &pStmt, 0);
+    sqlite3_bind_text(pStmt, 1, zBigB, pos1, SQLITE_STATIC);
+    check("json_big_jb_u2", sqlite3_step(pStmt)==SQLITE_DONE);
+    sqlite3_finalize(pStmt);
+    check("json_big_jb_merge",
+        execSql(db, "SELECT dolt_commit('-am','jb2'); SELECT dolt_merge('jb_feat')")==SQLITE_OK);
+    check("json_big_jb_valid",
+        strcmp(queryScalarText(db,
+            "SELECT json_valid(jb,4)||'|'||json_extract(jb,'$.a')||'|'||json_extract(jb,'$.b')||'|'||length(json_extract(jb,'$.pad')) "
+            "FROM jb_big WHERE id=1"), "1|10|20|66000")==0);
+  }
+
+  /* Convergent non-object JSON edit + WITHOUT ROWID + cherry-pick + criss-cross VBase */
+  check("json_merge_extra",
+      execSql(db,
+          "CREATE TABLE wr(k TEXT PRIMARY KEY, j JSON) WITHOUT ROWID;"
+          "INSERT INTO wr VALUES('k1','[1,2]'),('k2','{\"a\":1,\"b\":2}');"
+          "SELECT dolt_commit('-Am','wr0');"
+          "SELECT dolt_checkout('-b','wr_f');"
+          "UPDATE wr SET j='[1, 2, 3]' WHERE k='k1';"
+          "UPDATE wr SET j='{\"a\":1,\"b\":20}' WHERE k='k2';"
+          "SELECT dolt_commit('-am','wr_f');"
+          "SELECT dolt_checkout('main');"
+          "UPDATE wr SET j='[1,2,3.0]' WHERE k='k1';"
+          "UPDATE wr SET j='{\"a\":10,\"b\":2}' WHERE k='k2';"
+          "SELECT dolt_commit('-am','wr_m');"
+          "SELECT dolt_cherry_pick('wr_f');")==SQLITE_OK);
+  check("json_wr_res",
+      strcmp(queryScalarText(db, "SELECT j FROM wr WHERE k='k2'"), "{\"a\":10,\"b\":20}")==0);
+  check("json_wr_integrity",
+      strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+
+  /* Additional parser / emitter / diff / merge edge coverage (empty containers,
+  ** 3-byte UTF-8, JSON5 line continuations, >128-char float, JSONB 2/3/9-byte
+  ** headers, TEXTRAW, float exponents, Inf emit, rowid, object remove, array add,
+  ** merge conflicts, invalid JSON in column, non-JSON types, two-sided PK insert) */
+  check("json_cov_empty_and_utf8_3b",
+      strcmp(queryScalarText(db,
+          "SELECT diff_type||'|'||path||'|'||from_value||'|'||to_value "
+          "FROM dolt_json_diff('{\"e\":{},\"a\":[],\"u\":\"\\u20AC\",\"inf\":1e400}',"
+          "'{\"e\":{},\"a\":[],\"u\":\"x\",\"inf\":1}') ORDER BY rowid LIMIT 1"),
+          "modified|$.inf|9e999|1")==0);
+  check("json_cov_rowid_rem_arr_add",
+      strcmp(queryScalarText(db,
+          "SELECT group_concat(rowid||':'||diff_type||':'||path||':'||coalesce(from_value,'N')||':'||coalesce(to_value,'N'), ';') "
+          "FROM dolt_json_diff('{\"a\":[1],\"b\":2,\"c\":[1,2]}','{\"a\":[1,2],\"c\":9}')"),
+          "1:added:$.a[1]:N:2;2:removed:$.b:2:N;3:modified:$.c:[1,2]:9")==0);
+  check("json_cov_heapsort_and_long_num",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "'{\"k9\":1,\"k1\":2,\"k5\":3,\"k3\":4,\"k8\":5,\"k2\":6,\"k7\":7,\"k4\":8,\"k6\":9,"
+          "\"n\":1.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005}',"
+          "'{\"k1\":2,\"k2\":6,\"k3\":4,\"k4\":8,\"k5\":3,\"k6\":9,\"k7\":7,\"k8\":5,\"k9\":1,\"n\":1.0}')"),
+          "0")==0);
+  check("json_cov_jsonb_wire_variants",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "jsonb('{\"f1\":-1.5e+2,\"f2\":1.5e-2,\"h\":0x100000000000000000,\"s\":\"a\\' || char(10) || 'b\\' || char(13) || char(10) || 'c\"}'),"
+          "jsonb('{\"f1\":-150,\"f2\":0.015,\"h\":0x100000000000000000,\"s\":\"abc\"}'))"),
+          "0")==0);
+  check("json_cov_jsonb_9byte_and_textraw",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff(X'f7000000000000000141', '\"A\"')"), "0")==0);
+  check("json_cov_jsonb_textraw_direct",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff(X'2a0102', '\"\\u0001\\u0002\"')"), "0")==0);
+  check("json_cov_jsonb_3byte_hdr",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "jsonb('{\"s\":\"' || replace(hex(zeroblob(300)),'00','a') || '\"}'),"
+          "jsonb('{\"s\":\"' || replace(hex(zeroblob(300)),'00','a') || '\"}'))"), "0")==0);
+  check("json_cov_equal_diff_nested",
+      strcmp(queryScalarText(db,
+          "SELECT count(*) FROM dolt_json_diff("
+          "'{\"a\":[[1,2],[3,4]],\"b\":{\"x\":{\"k\":1}},\"c\":{\"x\":1,\"y\":2}}',"
+          "'{\"a\":[[1,2],[3,5]],\"b\":{\"x\":{\"k\":2}},\"c\":{\"x\":1,\"y\":2}}')"), "2")==0);
+  check("json_cov_malformed_extra",
+      execSql(db, "SELECT * FROM dolt_json_diff('1.', '1')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('1e+', '1')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('{\"a\" 1}', '{}')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('{\"a\":1 2}', '{}')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('[1 2]', '[]')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'0d')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'253031')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'263031')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'3531652b')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'252d31')")!=SQLITE_OK
+   && execSql(db, "SELECT * FROM dolt_json_diff('true', X'35316578')")!=SQLITE_OK);
+
+  /* Merge coverage: ours-first key, nested JSONB emit with 2/3-byte headers,
+  ** conflicts, invalid JSON in JSON column, integer in JSON column, two-sided PK insert */
+  check("json_cov_merge_edges",
+      execSql(db,
+          "CREATE TABLE jcov(id INTEGER PRIMARY KEY, j JSON, jb JSONB);"
+          "INSERT INTO jcov VALUES"
+          "  (1, '{\"z\":1,\"ar\":[1,2],\"ob\":{\"k\":1}}', jsonb('{\"z\":1,\"med\":\"' || replace(hex(zeroblob(20)),'00','a') || '\",\"big\":\"' || replace(hex(zeroblob(300)),'00','b') || '\"}')),"
+          "  (2, '{\"a\":1,\"ar\":[1,2],\"ob\":{\"k\":1}}', NULL),"
+          "  (3, 'not-json', NULL),"
+          "  (4, 123, NULL);"
+          "SELECT dolt_commit('-Am','jc0');"
+          "SELECT dolt_checkout('-b','jc_f');"
+          "UPDATE jcov SET j='{\"m\":2,\"z\":1,\"ar\":[1,2],\"ob\":{\"k\":1}}', jb=jsonb('{\"m\":{\"sub\":1},\"z\":1,\"med\":\"' || replace(hex(zeroblob(20)),'00','a') || '\",\"big\":\"' || replace(hex(zeroblob(300)),'00','b') || '\"}') WHERE id=1;"
+          "UPDATE jcov SET j='{\"a\":2,\"ar\":[1,9],\"ob\":{\"k\":2}}' WHERE id=2;"
+          "UPDATE jcov SET j='{\"x\":1}' WHERE id=3;"
+          "UPDATE jcov SET j=456 WHERE id=4;"
+          "INSERT INTO jcov VALUES(5, '{\"a\":1.0,\"b\":2}', NULL);"
+          "INSERT INTO jcov VALUES(6, 'bad-a', NULL);"
+          "SELECT dolt_commit('-am','jc_f');"
+          "SELECT dolt_checkout('main');"
+          "UPDATE jcov SET j='{\"a\":3,\"z\":1,\"ar\":[1,2],\"ob\":{\"k\":1}}', jb=jsonb('{\"a\":{\"k\":9},\"z\":1,\"med\":\"' || replace(hex(zeroblob(20)),'00','a') || '\",\"big\":\"' || replace(hex(zeroblob(300)),'00','b') || '\"}') WHERE id=1;"
+          "UPDATE jcov SET j='{\"a\":3,\"ar\":[1,8],\"ob\":{\"k\":3}}' WHERE id=2;"
+          "UPDATE jcov SET j='{\"y\":2}' WHERE id=3;"
+          "UPDATE jcov SET j=789 WHERE id=4;"
+          "INSERT INTO jcov VALUES(5, '{\"b\":2,\"a\":1}', NULL);"
+          "INSERT INTO jcov VALUES(6, 'bad-b', NULL);"
+          "SELECT dolt_commit('-am','jc_m');"
+          "BEGIN;")==SQLITE_OK);
+  check("json_cov_merge_conflicts_run",
+      execSql(db, "SELECT dolt_merge('jc_f')")!=SQLITE_OK);
+  check("json_cov_merge_row1",
+      strcmp(queryScalarText(db, "SELECT j||'|'||json_valid(jb,4) FROM jcov WHERE id=1"),
+          "{\"a\":3,\"ar\":[1,2],\"m\":2,\"ob\":{\"k\":1},\"z\":1}|1")==0);
+  check("json_cov_merge_row5_conv",
+      strcmp(queryScalarText(db, "SELECT count(*) FROM dolt_conflicts_jcov WHERE base_id IN (2,3,4) OR our_id=6"), "4")==0);
+  check("json_cov_merge_rb", execSql(db, "ROLLBACK")==SQLITE_OK);
+
+  check("json_close", sqlite3_close(db)==SQLITE_OK);
+  removeDbFiles(zPath);
+}
+
+typedef struct FastLockFairWorkerCtx {
+  const char *zPath;
+  int id;
+  int nIter;
+  int bWaitHold;
+  int rc;
+  int nDone;
+  volatile int *pReady;
+  volatile int *pGo;
+} FastLockFairWorkerCtx;
+
+static int fastLockFairBusyCb(void *pArg, int n){
+  int sleepMs = *(int*)pArg;
+  if( n >= 500 ) return 0;
+  sqlite3_sleep(sleepMs);
+  return 1;
+}
+
+static void *fastLockFairWorker(void *pArg){
+  FastLockFairWorkerCtx *p = (FastLockFairWorkerCtx*)pArg;
+  sqlite3 *db = 0;
+  int sleepMs = p->bWaitHold ? 2 : 5;
+  int i;
+  p->rc = open_db(p->zPath, &db);
+  if( p->rc!=SQLITE_OK || !db ) return 0;
+  sqlite3_busy_handler(db, fastLockFairBusyCb, &sleepMs);
+  /* Warm up so CS_GRAPH_LOCK is cached open before contention starts. */
+  {
+    char zSql[128];
+    snprintf(zSql, sizeof(zSql), "INSERT INTO t VALUES(%d, -1);", p->id);
+    p->rc = execSql(db, zSql);
+  }
+  __sync_fetch_and_add(p->pReady, 1);
+  while( !__sync_fetch_and_add(p->pGo, 0) ){
+    sqlite3_sleep(1);
+  }
+  if( p->rc==SQLITE_OK ){
+    for(i=0; i<p->nIter; i++){
+      char zSql[128];
+      snprintf(zSql, sizeof(zSql), "INSERT INTO t VALUES(%d, %d);", p->id, i);
+      p->rc = execSql(db, zSql);
+      if( p->rc!=SQLITE_OK ) break;
+      p->nDone++;
+    }
+  }
+  sqlite3_close(db);
+  return 0;
+}
+
+static void run_fast_lock_wait_fairness(void){
+  sqlite3 *db1 = 0, *db2 = 0;
+  char zPath[512];
+  int rc;
+
+  make_dbpath(zPath, sizeof(zPath), "fast_lock_wait_fairness");
+  removeDbFiles(zPath);
+
+  check("flw_open1", open_db(zPath, &db1)==SQLITE_OK);
+  check("flw_open2", open_db(zPath, &db2)==SQLITE_OK);
+  if( db1 && db2 ){
+    check("flw_init", execSql(db1,
+        "CREATE TABLE t(tid INTEGER, seq INTEGER);"
+        "INSERT INTO t VALUES(0, 0);")==SQLITE_OK);
+    /* Warm up db2 so both handles cache CS_GRAPH_LOCK. */
+    check("flw_warm2", execSql(db2, "INSERT INTO t VALUES(0, 1);")==SQLITE_OK);
+
+    /* 1. Same-thread contention must return SQLITE_BUSY without self-deadlock. */
+    check("flw_same_begin", execSql(db1, "BEGIN IMMEDIATE; INSERT INTO t VALUES(0, 2);")==SQLITE_OK);
+    sqlite3_busy_timeout(db2, 10);
+    rc = execSql(db2, "INSERT INTO t VALUES(0, 3);");
+    check("flw_same_thread_busy", rc==SQLITE_BUSY);
+    check("flw_same_commit", execSql(db1, "COMMIT;")==SQLITE_OK);
+    sqlite3_close(db2);
+    db2 = 0;
+
+    /* 2. Multiple queued waiters hitting the 2ms timeout slice while holder
+    **    holds an explicit write transaction for 15ms, then all succeeding. */
+    {
+      pthread_t aTid[3];
+      FastLockFairWorkerCtx aCtx[3];
+      volatile int nReady = 0;
+      volatile int bGo = 0;
+      int i;
+      for(i=0; i<3; i++){
+        memset(&aCtx[i], 0, sizeof(aCtx[i]));
+        aCtx[i].zPath = zPath;
+        aCtx[i].id = 10 + i;
+        aCtx[i].nIter = 1;
+        aCtx[i].bWaitHold = 1;
+        aCtx[i].pReady = &nReady;
+        aCtx[i].pGo = &bGo;
+        check("flw_hold_spawn", pthread_create(&aTid[i], 0, fastLockFairWorker, &aCtx[i])==0);
+      }
+      while( __sync_fetch_and_add(&nReady, 0) < 3 ){
+        sqlite3_sleep(1);
+      }
+      check("flw_hold_begin", execSql(db1, "BEGIN IMMEDIATE; INSERT INTO t VALUES(0, 4);")==SQLITE_OK);
+      __sync_lock_test_and_set(&bGo, 1);
+      sqlite3_sleep(15);
+      check("flw_hold_commit", execSql(db1, "COMMIT;")==SQLITE_OK);
+      for(i=0; i<3; i++){
+        pthread_join(aTid[i], 0);
+        check("flw_hold_worker_ok", aCtx[i].rc==SQLITE_OK && aCtx[i].nDone==1);
+      }
+    }
+
+    /* 3. Concurrent writers make balanced progress under 5ms busy_handler
+    **    (no starvation behind a tight writer loop). */
+    {
+      pthread_t aTid[3];
+      FastLockFairWorkerCtx aCtx[3];
+      volatile int nReady = 0;
+      volatile int bGo = 0;
+      int i;
+      for(i=0; i<3; i++){
+        memset(&aCtx[i], 0, sizeof(aCtx[i]));
+        aCtx[i].zPath = zPath;
+        aCtx[i].id = 20 + i;
+        aCtx[i].nIter = 25;
+        aCtx[i].bWaitHold = 0;
+        aCtx[i].pReady = &nReady;
+        aCtx[i].pGo = &bGo;
+        check("flw_fair_spawn", pthread_create(&aTid[i], 0, fastLockFairWorker, &aCtx[i])==0);
+      }
+      while( __sync_fetch_and_add(&nReady, 0) < 3 ){
+        sqlite3_sleep(1);
+      }
+      __sync_lock_test_and_set(&bGo, 1);
+      for(i=0; i<3; i++){
+        pthread_join(aTid[i], 0);
+        check("flw_fair_worker_ok", aCtx[i].rc==SQLITE_OK && aCtx[i].nDone==25);
+      }
+      check("flw_fair_total_rows",
+            strcmp(queryScalarText(db1, "SELECT count(*) FROM t"), "88")==0);
+    }
+  }
+  if( db2 ) sqlite3_close(db2);
+  if( db1 ) sqlite3_close(db1);
+  removeDbFiles(zPath);
+
+#ifndef _WIN32
+  /* 4. Same-second moved-file stranger rejection (#1884 / pager4-1.4):
+  **    a seed-only DB renamed away while open must reject writes when an
+  **    independent DB is created at the vacated path within the same second. */
+  {
+    char zOrig[512], zMoved[512];
+    sqlite3 *m1 = 0, *m2 = 0;
+    make_dbpath(zOrig, sizeof(zOrig), "moved_same_sec_orig");
+    make_dbpath(zMoved, sizeof(zMoved), "moved_same_sec_away");
+    removeDbFiles(zOrig);
+    removeDbFiles(zMoved);
+    check("flw_moved_open1", open_db(zOrig, &m1)==SQLITE_OK);
+    if( m1 ){
+      check("flw_moved_seed1", execSql(m1,
+          "CREATE TABLE t1(a); INSERT INTO t1 VALUES(673);")==SQLITE_OK);
+      check("flw_moved_rename", rename(zOrig, zMoved)==0);
+      check("flw_moved_open2", open_db(zOrig, &m2)==SQLITE_OK);
+      if( m2 ){
+        check("flw_moved_seed2", execSql(m2,
+            "CREATE TABLE t2(x); INSERT INTO t2 VALUES(1);")==SQLITE_OK);
+      }
+      rc = execSql(m1, "UPDATE t1 SET a=948;");
+      check("flw_moved_write_readonly", (rc & 0xff)==SQLITE_READONLY);
+      if( m2 ) sqlite3_close(m2);
+      sqlite3_close(m1);
+    }
+    removeDbFiles(zOrig);
+    removeDbFiles(zMoved);
+  }
+#endif
 }
 
 static const RegressionCase aCases[] = {
@@ -28807,7 +29630,9 @@ static const RegressionCase aCases[] = {
   { "w6_read_micro_swar_zero_and_radix", "Wave 6 SWAR Zero-Word SortKey & Common-Prefix Radix Test", run_w6_read_micro_swar_zero_and_radix },
   { "vdbesort_arena_radix", "VdbeSorter Arena & Radix Sort Test", run_vdbesort_arena_radix },
   { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register },
-  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache }
+  { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache },
+  { "json_diff_and_merge", "JSON Diff & Key-Level 3-Way JSON Merge Test", run_json_diff_and_merge },
+  { "fast_lock_wait_fairness", "Fast Exclusive Lock FIFO Waiter Fairness & Same-Second Moved DB Test", run_fast_lock_wait_fairness }
 };
 
 static int run_case_by_name(const char *zName){

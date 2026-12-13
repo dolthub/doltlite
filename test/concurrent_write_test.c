@@ -479,6 +479,507 @@ static void test_reset_probe_deleted_branch(void){
   remove(path);
 }
 
+typedef struct FirstCreateCtx FirstCreateCtx;
+struct FirstCreateCtx {
+  const char *zPath;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  int nReady;
+  int nTotal;
+  int go;
+  int nNotadb;
+  int nOrigEngine;
+  int nBadOpen;
+};
+
+typedef struct FirstCreateArg FirstCreateArg;
+struct FirstCreateArg {
+  FirstCreateCtx *pCtx;
+  int idx;
+};
+
+static void *firstCreateWorker(void *pRaw){
+  FirstCreateArg *pArg = (FirstCreateArg*)pRaw;
+  FirstCreateCtx *p = pArg->pCtx;
+  sqlite3 *db = 0;
+  int rc;
+  int isWriter = (pArg->idx < 2);
+  int isReopener = (pArg->idx >= 6);
+  int iter;
+
+  pthread_mutex_lock(&p->mu);
+  p->nReady++;
+  if( p->nReady == p->nTotal ){
+    p->go = 1;
+    pthread_cond_broadcast(&p->cv);
+  }
+  while( !p->go ) pthread_cond_wait(&p->cv, &p->mu);
+  pthread_mutex_unlock(&p->mu);
+
+  rc = sqlite3_open(p->zPath, &db);
+  if( rc!=SQLITE_OK || !db ){
+    pthread_mutex_lock(&p->mu);
+    p->nBadOpen++;
+    pthread_mutex_unlock(&p->mu);
+    if( db ) sqlite3_close(db);
+    return 0;
+  }
+  sqlite3_busy_timeout(db, 2000);
+
+  for(iter=0; iter<8; iter++){
+    sqlite3_stmt *stmt = 0;
+    if( isReopener && iter>0 ){
+      sqlite3_close(db);
+      db = 0;
+      rc = sqlite3_open(p->zPath, &db);
+      if( rc!=SQLITE_OK || !db ){
+        pthread_mutex_lock(&p->mu);
+        p->nBadOpen++;
+        pthread_mutex_unlock(&p->mu);
+        break;
+      }
+      sqlite3_busy_timeout(db, 2000);
+    }
+    rc = sqlite3_prepare_v2(db, "SELECT doltlite_engine()", -1, &stmt, 0);
+    if( rc==SQLITE_OK && sqlite3_step(stmt)==SQLITE_ROW ){
+      const char *zEng = (const char*)sqlite3_column_text(stmt, 0);
+      if( !zEng || strcmp(zEng, "prolly")!=0 ){
+        pthread_mutex_lock(&p->mu);
+        p->nOrigEngine++;
+        pthread_mutex_unlock(&p->mu);
+      }
+    }else if( (rc & 0xff)==SQLITE_NOTADB ){
+      pthread_mutex_lock(&p->mu);
+      p->nNotadb++;
+      pthread_mutex_unlock(&p->mu);
+    }
+    sqlite3_finalize(stmt);
+
+    if( isWriter ){
+      char sql[128];
+      rc = sqlite3_exec(db,
+          "CREATE TABLE IF NOT EXISTS t1(a INTEGER PRIMARY KEY, b TEXT)",
+          0, 0, 0);
+      if( (rc & 0xff)==SQLITE_NOTADB ){
+        pthread_mutex_lock(&p->mu);
+        p->nNotadb++;
+        pthread_mutex_unlock(&p->mu);
+      }
+      snprintf(sql, sizeof(sql),
+               "INSERT OR REPLACE INTO t1 VALUES(%d, 'v%d')",
+               pArg->idx * 100 + iter, iter);
+      rc = sqlite3_exec(db, sql, 0, 0, 0);
+      if( (rc & 0xff)==SQLITE_NOTADB ){
+        pthread_mutex_lock(&p->mu);
+        p->nNotadb++;
+        pthread_mutex_unlock(&p->mu);
+      }
+    }else{
+      rc = sqlite3_exec(db, "SELECT count(*) FROM sqlite_master", 0, 0, 0);
+      if( (rc & 0xff)==SQLITE_NOTADB ){
+        pthread_mutex_lock(&p->mu);
+        p->nNotadb++;
+        pthread_mutex_unlock(&p->mu);
+      }
+      rc = sqlite3_exec(db, "SELECT count(*) FROM t1", 0, 0, 0);
+      if( (rc & 0xff)==SQLITE_NOTADB ){
+        pthread_mutex_lock(&p->mu);
+        p->nNotadb++;
+        pthread_mutex_unlock(&p->mu);
+      }
+    }
+  }
+
+  if( db ) sqlite3_close(db);
+  return 0;
+}
+
+static void test_concurrent_first_create_open_no_notadb(void){
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_concurrent_first_create.db";
+  const char *zCorrupt = DOLTLITE_TEST_TMPDIR "/test_concurrent_corrupt.db";
+  int totalNotadb = 0;
+  int totalOrig = 0;
+  int totalBadOpen = 0;
+  int passMode;
+
+  printf("--- Test 15: Concurrent first-create + open never hits SQLITE_NOTADB (#6576) ---\n");
+  for(passMode=0; passMode<2; passMode++){
+    int nRounds = passMode==0 ? 25 : 10;
+    int round;
+    sqlite3_enable_shared_cache(passMode==0 ? 1 : 0);
+    for(round=0; round<nRounds; round++){
+      FirstCreateCtx ctx;
+      FirstCreateArg args[10];
+      pthread_t threads[10];
+      int i;
+
+      dlTestRemoveDb(zPath);
+      memset(&ctx, 0, sizeof(ctx));
+      ctx.zPath = zPath;
+      ctx.nTotal = 10;
+      pthread_mutex_init(&ctx.mu, 0);
+      pthread_cond_init(&ctx.cv, 0);
+      for(i=0; i<10; i++){
+        args[i].pCtx = &ctx;
+        args[i].idx = i;
+        pthread_create(&threads[i], 0, firstCreateWorker, &args[i]);
+      }
+      for(i=0; i<10; i++) pthread_join(threads[i], 0);
+      totalNotadb += ctx.nNotadb;
+      totalOrig += ctx.nOrigEngine;
+      totalBadOpen += ctx.nBadOpen;
+      pthread_cond_destroy(&ctx.cv);
+      pthread_mutex_destroy(&ctx.mu);
+    }
+    sqlite3_enable_shared_cache(0);
+  }
+  dlTestRemoveDb(zPath);
+  check("first_create_zero_notadb", totalNotadb==0);
+  check("first_create_zero_orig_misroute", totalOrig==0);
+  check("first_create_zero_bad_open", totalBadOpen==0);
+
+  /* Genuinely non-DoltLite garbage files still return SQLITE_NOTADB. */
+  {
+    FILE *f;
+    sqlite3 *db = 0;
+    int rc;
+    dlTestRemoveDb(zCorrupt);
+    f = fopen(zCorrupt, "wb");
+    if( f ){
+      fwrite("not a valid database header!", 1, 28, f);
+      fclose(f);
+    }
+    check("corrupt_open_ok", sqlite3_open(zCorrupt, &db)==SQLITE_OK);
+    rc = sqlite3_exec(db, "SELECT * FROM sqlite_master", 0, 0, 0);
+    check("corrupt_first_use_notadb", (rc & 0xff)==SQLITE_NOTADB);
+    sqlite3_close(db);
+    dlTestRemoveDb(zCorrupt);
+  }
+}
+
+typedef struct CreatorProbeVfsCtx CreatorProbeVfsCtx;
+struct CreatorProbeVfsCtx {
+  sqlite3_vfs *pBase;
+  const char *zDbPath;
+  sqlite3_file *pHeldDb;
+  sqlite3_file *pHeldLock;
+  const unsigned char *pDoltImg;
+  int nDoltImg;
+  const unsigned char *pSqliteImg;
+  int nSqliteImg;
+  int mode; /* 1=write DLTC+unlock, 2=write SQLite+unlock, 3=rollback unlock,
+            ** 4=fail sidecar open, 5=fail db RO probe open */
+  int fired;
+};
+
+static int cpVfsOpen(
+  sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile,
+  int flags, int *pOutFlags
+){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  if( zName ){
+    if( p->mode==4 && strstr(zName, "-lock")!=0
+     && (flags & SQLITE_OPEN_READONLY)!=0 ){
+      p->fired = 1;
+      return SQLITE_CANTOPEN;
+    }
+    if( p->mode==5 && !p->fired && strstr(zName, p->zDbPath)!=0
+     && strstr(zName, "-lock")==0
+     && (flags & SQLITE_OPEN_READONLY)!=0 ){
+      p->fired = 1;
+      return SQLITE_CANTOPEN;
+    }
+  }
+  return p->pBase->xOpen(p->pBase, zName, pFile, flags, pOutFlags);
+}
+
+static int cpVfsDelete(sqlite3_vfs *pVfs, const char *zName, int syncDir){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  return p->pBase->xDelete(p->pBase, zName, syncDir);
+}
+
+static int cpVfsAccess(
+  sqlite3_vfs *pVfs, const char *zName, int flags, int *pResOut
+){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  if( zName && strstr(zName, "-lock")!=0 && !p->fired
+   && (p->mode==1 || p->mode==2 || p->mode==3) ){
+    p->fired = 1;
+    if( p->mode==1 && p->pHeldDb && p->pDoltImg && p->nDoltImg>0 ){
+      p->pHeldDb->pMethods->xWrite(p->pHeldDb, p->pDoltImg, p->nDoltImg, 0);
+    }else if( p->mode==2 && p->pHeldDb && p->pSqliteImg && p->nSqliteImg>0 ){
+      p->pHeldDb->pMethods->xWrite(p->pHeldDb, p->pSqliteImg, p->nSqliteImg, 0);
+    }
+    if( p->pHeldDb ) p->pHeldDb->pMethods->xUnlock(p->pHeldDb, SQLITE_LOCK_NONE);
+    if( p->pHeldLock ){
+      p->pHeldLock->pMethods->xUnlock(p->pHeldLock, SQLITE_LOCK_NONE);
+    }
+  }
+  return p->pBase->xAccess(p->pBase, zName, flags, pResOut);
+}
+
+static int cpVfsFullPathname(
+  sqlite3_vfs *pVfs, const char *zName, int nOut, char *zOut
+){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  return p->pBase->xFullPathname(p->pBase, zName, nOut, zOut);
+}
+
+static int cpVfsRandomness(sqlite3_vfs *pVfs, int nByte, char *zOut){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  return p->pBase->xRandomness(p->pBase, nByte, zOut);
+}
+
+static int cpVfsSleep(sqlite3_vfs *pVfs, int microseconds){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  return p->pBase->xSleep(p->pBase, microseconds);
+}
+
+static int cpVfsCurrentTime(sqlite3_vfs *pVfs, double *prNow){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  return p->pBase->xCurrentTime(p->pBase, prNow);
+}
+
+static int cpVfsGetLastError(sqlite3_vfs *pVfs, int nBuf, char *zBuf){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  return p->pBase->xGetLastError(p->pBase, nBuf, zBuf);
+}
+
+static int cpVfsCurrentTimeInt64(sqlite3_vfs *pVfs, sqlite3_int64 *piNow){
+  CreatorProbeVfsCtx *p = (CreatorProbeVfsCtx*)pVfs->pAppData;
+  return p->pBase->xCurrentTimeInt64(p->pBase, piNow);
+}
+
+typedef struct CpLockedFile CpLockedFile;
+struct CpLockedFile {
+  sqlite3_file *pFile;
+  char *zPath;
+};
+
+static void cpUnlockAndClose(CpLockedFile *p){
+  if( !p || !p->pFile ) return;
+  p->pFile->pMethods->xUnlock(p->pFile, SQLITE_LOCK_NONE);
+  p->pFile->pMethods->xClose(p->pFile);
+  free(p->pFile);
+  free(p->zPath);
+  p->pFile = 0;
+  p->zPath = 0;
+}
+
+static int cpOpenAndLock(
+  sqlite3_vfs *pVfs, const char *zPath, int bExcl, CpLockedFile *pOut
+){
+  size_t n = strlen(zPath);
+  int outFlags = 0;
+  int rc;
+  memset(pOut, 0, sizeof(*pOut));
+  pOut->pFile = (sqlite3_file*)calloc(1, (size_t)pVfs->szOsFile);
+  pOut->zPath = (char*)calloc(1, n + 2);
+  if( !pOut->pFile || !pOut->zPath ){
+    free(pOut->pFile);
+    free(pOut->zPath);
+    memset(pOut, 0, sizeof(*pOut));
+    return 0;
+  }
+  memcpy(pOut->zPath, zPath, n);
+  rc = pVfs->xOpen(pVfs, pOut->zPath, pOut->pFile,
+                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB,
+                   &outFlags);
+  if( rc!=SQLITE_OK ){
+    free(pOut->pFile);
+    free(pOut->zPath);
+    memset(pOut, 0, sizeof(*pOut));
+    return 0;
+  }
+  rc = pOut->pFile->pMethods->xLock(pOut->pFile, SQLITE_LOCK_SHARED);
+  if( rc==SQLITE_OK ){
+    rc = pOut->pFile->pMethods->xLock(pOut->pFile, SQLITE_LOCK_RESERVED);
+  }
+  if( rc==SQLITE_OK && bExcl ){
+    rc = pOut->pFile->pMethods->xLock(pOut->pFile, SQLITE_LOCK_EXCLUSIVE);
+  }
+  if( rc!=SQLITE_OK ){
+    cpUnlockAndClose(pOut);
+    return 0;
+  }
+  return 1;
+}
+
+static unsigned char *cpCaptureSeedImage(
+  const char *zTmpPath, int bSqlite, int *pnOut
+){
+  char zUri[512];
+  sqlite3 *db = 0;
+  FILE *f;
+  long len;
+  unsigned char *pBuf = 0;
+  *pnOut = 0;
+  dlTestRemoveDb(zTmpPath);
+  if( bSqlite ){
+    snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zTmpPath);
+    if( sqlite3_open_v2(zUri, &db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, 0)!=SQLITE_OK ){
+      if( db ) sqlite3_close(db);
+      return 0;
+    }
+  }else{
+    if( sqlite3_open(zTmpPath, &db)!=SQLITE_OK ){
+      if( db ) sqlite3_close(db);
+      return 0;
+    }
+  }
+  (void)dlExecSql(db, "CREATE TABLE seed(v INTEGER PRIMARY KEY); INSERT INTO seed VALUES(1)");
+  sqlite3_close(db);
+  f = fopen(zTmpPath, "rb");
+  if( f ){
+    if( fseek(f, 0, SEEK_END)==0 ){
+      len = ftell(f);
+      if( len>0 && fseek(f, 0, SEEK_SET)==0 ){
+        pBuf = (unsigned char*)malloc((size_t)len);
+        if( pBuf && fread(pBuf, 1, (size_t)len, f)==(size_t)len ){
+          *pnOut = (int)len;
+        }else{
+          free(pBuf);
+          pBuf = 0;
+        }
+      }
+    }
+    fclose(f);
+  }
+  dlTestRemoveDb(zTmpPath);
+  return pBuf;
+}
+
+static void test_zero_byte_creator_sidecar_distinction(void){
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_zero_byte_sidecar_dist.db";
+  const char *zLock = DOLTLITE_TEST_TMPDIR "/.test_zero_byte_sidecar_dist.db-lock";
+  const char *zSeed = DOLTLITE_TEST_TMPDIR "/test_zero_byte_sidecar_seed.db";
+  char zUri[512];
+  sqlite3_vfs *pBase = sqlite3_vfs_find(0);
+  sqlite3_vfs wrapVfs;
+  CreatorProbeVfsCtx vctx;
+  CpLockedFile fDb, fLock;
+  sqlite3 *peer = 0, *creator = 0;
+  unsigned char *pDoltImg = 0, *pSqliteImg = 0;
+  int nDoltImg = 0, nSqliteImg = 0;
+  FILE *f;
+  int mode;
+
+  printf("--- Test 16: Zero-byte creator lock + sidecar distinction (#6576) ---\n");
+  if( !pBase ) return;
+  memset(&fDb, 0, sizeof(fDb));
+  memset(&fLock, 0, sizeof(fLock));
+  pDoltImg = cpCaptureSeedImage(zSeed, 0, &nDoltImg);
+  pSqliteImg = cpCaptureSeedImage(zSeed, 1, &nSqliteImg);
+  check("sidecar_16_seed_images", pDoltImg!=0 && nDoltImg>0 && pSqliteImg!=0 && nSqliteImg>0);
+
+  /* 16a: DoltLite creator holds .db-lock (RESERVED) + 0-byte db (EXCLUSIVE).
+  ** Peer must open on prolly engine and read rows once creator commits. */
+  dlTestRemoveDb(zPath);
+  remove(zLock);
+  check("sidecar_16a_locks_acquired",
+        cpOpenAndLock(pBase, zLock, 0, &fLock)
+        && cpOpenAndLock(pBase, zPath, 1, &fDb));
+  check("sidecar_16a_peer_open", sqlite3_open(zPath, &peer)==SQLITE_OK);
+  check("sidecar_16a_peer_is_prolly",
+        strcmp(dlQueryScalarText(peer, "SELECT doltlite_engine()"), "prolly")==0);
+  cpUnlockAndClose(&fDb);
+  cpUnlockAndClose(&fLock);
+  check("sidecar_16a_creator_open", sqlite3_open(zPath, &creator)==SQLITE_OK);
+  check("sidecar_16a_creator_write",
+        dlExecSql(creator, "CREATE TABLE t(a INTEGER PRIMARY KEY); INSERT INTO t VALUES(42)")==SQLITE_OK);
+  check("sidecar_16a_peer_sees_row",
+        strcmp(dlQueryScalarText(peer, "SELECT a FROM t"), "42")==0);
+  sqlite3_close(creator);
+  sqlite3_close(peer);
+  creator = peer = 0;
+
+  /* 16b: Stale unlocked .db-lock beside a Stock SQLite creator holding
+  ** RESERVED on a 0-byte db. Peer must still follow Stock SQLite ("orig"). */
+  dlTestRemoveDb(zPath);
+  remove(zLock);
+  f = fopen(zPath, "wb"); if( f ) fclose(f);
+  f = fopen(zLock, "wb"); if( f ) fclose(f);
+  snprintf(zUri, sizeof(zUri), "file:%s?doltlite_engine=sqlite", zPath);
+  check("sidecar_16b_sqlite_open",
+        sqlite3_open_v2(zUri, &creator,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, 0)==SQLITE_OK);
+  check("sidecar_16b_sqlite_begin",
+        dlExecSql(creator, "BEGIN IMMEDIATE; CREATE TABLE s(x); INSERT INTO s VALUES(7)")==SQLITE_OK);
+  check("sidecar_16b_peer_open", sqlite3_open(zPath, &peer)==SQLITE_OK);
+  check("sidecar_16b_peer_is_orig",
+        strcmp(dlQueryScalarText(peer, "SELECT doltlite_engine()"), "orig")==0);
+  check("sidecar_16b_sqlite_commit", dlExecSql(creator, "COMMIT")==SQLITE_OK);
+  check("sidecar_16b_peer_sees_row",
+        strcmp(dlQueryScalarText(peer, "SELECT x FROM s"), "7")==0);
+  sqlite3_close(peer);
+  sqlite3_close(creator);
+  peer = creator = 0;
+
+  /* 16c: TOCTOU and open-error edge cases via wrapper VFS. */
+  memset(&wrapVfs, 0, sizeof(wrapVfs));
+  wrapVfs.iVersion = 2;
+  wrapVfs.szOsFile = pBase->szOsFile;
+  wrapVfs.mxPathname = pBase->mxPathname;
+  wrapVfs.zName = "cp_toctou_vfs";
+  wrapVfs.pAppData = &vctx;
+  wrapVfs.xOpen = cpVfsOpen;
+  wrapVfs.xDelete = cpVfsDelete;
+  wrapVfs.xAccess = cpVfsAccess;
+  wrapVfs.xFullPathname = cpVfsFullPathname;
+  wrapVfs.xRandomness = cpVfsRandomness;
+  wrapVfs.xSleep = cpVfsSleep;
+  wrapVfs.xCurrentTime = cpVfsCurrentTime;
+  wrapVfs.xGetLastError = cpVfsGetLastError;
+  wrapVfs.xCurrentTimeInt64 = cpVfsCurrentTimeInt64;
+  check("sidecar_16c_register_vfs", sqlite3_vfs_register(&wrapVfs, 0)==SQLITE_OK);
+
+  for(mode=1; mode<=5; mode++){
+    const char *zExpect = (mode==2 || mode==4) ? "orig" : "prolly";
+    char lbl[64];
+    dlTestRemoveDb(zPath);
+    remove(zLock);
+    memset(&vctx, 0, sizeof(vctx));
+    vctx.pBase = pBase;
+    vctx.zDbPath = zPath;
+    vctx.pDoltImg = pDoltImg;
+    vctx.nDoltImg = nDoltImg;
+    vctx.pSqliteImg = pSqliteImg;
+    vctx.nSqliteImg = nSqliteImg;
+    vctx.mode = mode;
+    if( mode==1 || mode==3 ){
+      cpOpenAndLock(pBase, zLock, 0, &fLock);
+      cpOpenAndLock(pBase, zPath, 1, &fDb);
+    }else if( mode==2 || mode==5 ){
+      cpOpenAndLock(pBase, zPath, 0, &fDb);
+    }else if( mode==4 ){
+      f = fopen(zLock, "wb"); if( f ) fclose(f);
+      cpOpenAndLock(pBase, zPath, 0, &fDb);
+    }
+    vctx.pHeldDb = fDb.pFile;
+    vctx.pHeldLock = fLock.pFile;
+    peer = 0;
+    snprintf(lbl, sizeof(lbl), "sidecar_16c_mode%d_open", mode);
+    check(lbl, sqlite3_open_v2(zPath, &peer,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "cp_toctou_vfs")==SQLITE_OK);
+    snprintf(lbl, sizeof(lbl), "sidecar_16c_mode%d_fired", mode);
+    check(lbl, vctx.fired==1);
+    if( peer ){
+      snprintf(lbl, sizeof(lbl), "sidecar_16c_mode%d_engine", mode);
+      check(lbl, strcmp(dlQueryScalarText(peer, "SELECT doltlite_engine()"), zExpect)==0);
+      sqlite3_close(peer);
+    }
+    cpUnlockAndClose(&fDb);
+    cpUnlockAndClose(&fLock);
+  }
+
+  sqlite3_vfs_unregister(&wrapVfs);
+  free(pDoltImg);
+  free(pSqliteImg);
+  dlTestRemoveDb(zPath);
+  remove(zLock);
+}
+
 int main(){
   sqlite3 *db1 = 0, *db2 = 0, *db3 = 0, *db4 = 0;
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_concurrent_write.db";
@@ -645,6 +1146,8 @@ int main(){
   test_cross_thread_transaction();
   test_open_statement_snapshot();
   test_reset_probe_deleted_branch();
+  test_concurrent_first_create_open_no_notadb();
+  test_zero_byte_creator_sidecar_distinction();
 
   return dlTestSummary();
 }

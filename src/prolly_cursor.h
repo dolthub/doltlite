@@ -31,11 +31,11 @@ struct ProllyCursor {
   u8 bScanFromStart;
   u8 bWriteScan;
   u8 nFarSeek;
+  u8 eState;
 
   int iLevel;
   ProllyCursorLevel aLevel[PROLLY_CURSOR_MAX_DEPTH];
 
-  u8 eState;
   /* One restored prefix. OP_Column holds this until the cursor moves. */
   u8 aPrefixExpand[PROLLY_PREFIX_EXPAND + PROLLY_NODE_BUFFER_SLOP];
   /* The last value prollyCursorValueFull() had to fetch. */

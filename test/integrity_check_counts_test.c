@@ -72,6 +72,7 @@ static void oneShape(const char *zName, const char *zSchema, int nRow){
   check("main btree present", pBt!=0);
   if( !pBt ){ sqlite3_close(db); return; }
 
+  sqlite3_mutex_enter(db->mutex);
   rc = sqlite3BtreeBeginTrans(pBt, 0, 0);
   check("read txn", rc==SQLITE_OK);
 
@@ -94,6 +95,7 @@ static void oneShape(const char *zName, const char *zSchema, int nRow){
   }
 
   sqlite3BtreeCommit(pBt);
+  sqlite3_mutex_leave(db->mutex);
 
   {
     sqlite3_stmt *pStmt = 0;
@@ -151,8 +153,10 @@ static void wideRecord(int bShared){
     check("shared: setup", dlExecSql(db,
         "DELETE FROM t;"
         "CREATE TABLE u(a INTEGER PRIMARY KEY, b TEXT, c TEXT);")==SQLITE_OK);
+    sqlite3_mutex_enter(db->mutex);
     check("shared: u root",
           doltliteResolveTableName(db, "u", &uRoot)==SQLITE_OK && uRoot>0);
+    sqlite3_mutex_leave(db->mutex);
   }
   if( sqlite3_prepare_v2(db,
           "SELECT rootpage FROM sqlite_master WHERE name='t'", -1, &pStmt, 0)
@@ -172,6 +176,7 @@ static void wideRecord(int bShared){
     return;
   }
   memset(pCur, 0, sqlite3BtreeCursorSize());
+  sqlite3_mutex_enter(db->mutex);
   check("wide: write txn", sqlite3BtreeBeginTrans(pBt, 1, 0)==SQLITE_OK);
   check("wide: cursor",
         sqlite3BtreeCursor(pBt, root, BTREE_WRCSR, 0, pCur)==SQLITE_OK);
@@ -230,6 +235,7 @@ static void wideRecord(int bShared){
     sqlite3_free(zOut);
     check("shared: end read", sqlite3BtreeCommit(pBt)==SQLITE_OK);
   }
+  sqlite3_mutex_leave(db->mutex);
 
   if( sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &pStmt, 0)
       ==SQLITE_OK ){

@@ -146,6 +146,17 @@ int sqlite3_drop_modules(sqlite3 *db, const char** azNames){
   if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  if( azNames ){
+    int ii;
+    for(ii=0; azNames[ii]!=0; ii++){
+      if( sqlite3HashFind(&db->aModule, azNames[ii])==0 ){
+        doltliteLazyModuleRegister(db, azNames[ii]);
+      }
+    }
+  }
+  db->mDbFlags |= DBFLAG_DoltliteModulesDropped;
+#endif
   for(pThis=sqliteHashFirst(&db->aModule); pThis; pThis=pNext){
     Module *pMod = (Module*)sqliteHashData(pThis);
     pNext = sqliteHashNext(pThis);
@@ -714,8 +725,7 @@ int sqlite3VtabCallConnect(Parse *pParse, Table *pTab){
   zMod = pTab->u.vtab.azArg[0];
   pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
 #ifdef DOLTLITE_PROLLY
-  if( pMod==0 && zMod && (zMod[0]=='d' || zMod[0]=='D')
-   && sqlite3StrNICmp(zMod, "dolt_", 5)==0 ){
+  if( pMod==0 ){
     pMod = doltliteLazyModuleRegister(db, zMod);
   }
 #endif
@@ -792,8 +802,7 @@ int sqlite3VtabCallCreate(sqlite3 *db, int iDb, const char *zTab, char **pzErr){
   zMod = pTab->u.vtab.azArg[0];
   pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
 #ifdef DOLTLITE_PROLLY
-  if( pMod==0 && zMod && (zMod[0]=='d' || zMod[0]=='D')
-   && sqlite3StrNICmp(zMod, "dolt_", 5)==0 ){
+  if( pMod==0 ){
     pMod = doltliteLazyModuleRegister(db, zMod);
   }
 #endif

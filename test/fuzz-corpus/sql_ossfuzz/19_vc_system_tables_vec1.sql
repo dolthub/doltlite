@@ -1,0 +1,11 @@
+CREATE TABLE t1(id INT PRIMARY KEY, v TEXT);
+INSERT INTO t1 VALUES(1,'hello');
+SELECT dolt_commit('-A','-m','init');
+SELECT * FROM dolt_schemas;
+SELECT * FROM dolt_docs;
+SELECT * FROM dolt_ignore;
+SELECT * FROM dolt_engine_stats;
+SELECT dolt_version();
+CREATE VIRTUAL TABLE v1 USING vec1(dim=3, metric=l2);
+INSERT INTO v1(rowid, vector) VALUES(1, vec1_f32('[1.0, 0.0, 0.0]')),(2, vec1_f32('[0.0, 1.0, 0.0]'));
+SELECT rowid, distance FROM v1 WHERE vector MATCH vec1_f32('[0.9, 0.1, 0.0]') AND k = 2;

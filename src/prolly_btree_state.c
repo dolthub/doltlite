@@ -528,6 +528,7 @@ void btreeApplyBranchStateToSession(
   p->vc.stagedCatalog = pState->stagedCatalog;
   p->vc.isMerging = pState->isMerging;
   if( !bPreserveReplay ){
+    btreeClearTrustedClean(p);
     btreeClearReplayState(p);
   }
   p->vc.mergeCommitHash = pState->mergeCommit;

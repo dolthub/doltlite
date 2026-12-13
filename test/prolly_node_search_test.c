@@ -1,3 +1,4 @@
+#include <limits.h>
 #include "prolly_node.h"
 #include "prolly_xxhash.h"
 #include "prolly_check.h"
@@ -1616,6 +1617,146 @@ static void testXXH32Straddle16Exact(void){
 #endif
 }
 
+static void testSearchFixedPtrAndIntEdges(void){
+  static const int aCounts[] = { 1, 2, 3, 7, 8, 9, 15, 16, 63, 64, 65, 129 };
+  int ci, i;
+
+  /* 1. prollyNodeSearchInt across empty + small/large counts + INT64 extremes */
+  {
+    ProllyNode emptyNode;
+    u8 aEmpty[8];
+    int res = 0, idx;
+    ProllyStats stats;
+    memset(aEmpty, 0, sizeof(aEmpty));
+    PROLLY_PUT_U32(aEmpty, PROLLY_NODE_MAGIC);
+    aEmpty[7] = PROLLY_NODE_INTKEY;
+    check("w6_int_empty_parse", prollyNodeParse(&emptyNode, aEmpty, 8)==SQLITE_OK);
+    memset(&stats, 0, sizeof(stats));
+    idx = prollyNodeSearchInt(&emptyNode, 0, &res, &stats);
+    check("w6_int_empty_search", idx==0 && res==-1 && stats.nCompare==0);
+  }
+  for(ci = 0; ci < (int)(sizeof(aCounts)/sizeof(aCounts[0])); ci++){
+    int cnt = aCounts[ci];
+    ProllyNodeBuilder b;
+    ProllyNode node;
+    u8 *pData = 0;
+    int nData = 0;
+    u8 kbuf[8], vbuf[1] = { 'x' };
+    i64 aKeys[130];
+
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY);
+    for(i = 0; i < cnt; i++){
+      i64 k;
+      if( i == 0 && cnt >= 3 ) k = LLONG_MIN;
+      else if( i == cnt - 1 && cnt >= 3 ) k = LLONG_MAX;
+      else k = ((i64)i - (i64)(cnt / 2)) * 10LL;
+      aKeys[i] = k;
+      prollyEncodeIntKey(k, kbuf);
+      check("w6_int_add", prollyNodeBuilderAdd(&b, kbuf, 8, vbuf, 1)==SQLITE_OK);
+    }
+    check("w6_int_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+    check("w6_int_parse", prollyNodeParse(&node, pData, nData)==SQLITE_OK);
+
+    for(i = 0; i < cnt; i++){
+      int res = 99, idx;
+      ProllyStats stats;
+      memset(&stats, 0, sizeof(stats));
+      idx = prollyNodeSearchInt(&node, aKeys[i], &res, &stats);
+      check("w6_int_hit", idx==i && res==0 && stats.nCompare>=1);
+
+      if( aKeys[i] > LLONG_MIN ){
+        i64 probe = aKeys[i] - 1;
+        int expIdx = i, expRes = -1;
+        if( i > 0 && aKeys[i - 1] == probe ){ expIdx = i - 1; expRes = 0; }
+        idx = prollyNodeSearchInt(&node, probe, &res, 0);
+        check("w6_int_before", idx==expIdx && res==expRes);
+      }
+      if( aKeys[i] < LLONG_MAX ){
+        i64 probe = aKeys[i] + 1;
+        int expIdx = (i + 1 < cnt) ? (i + 1) : (cnt - 1);
+        int expRes = (i + 1 < cnt) ? ((aKeys[i + 1] == probe) ? 0 : -1) : 1;
+        idx = prollyNodeSearchInt(&node, probe, &res, 0);
+        check("w6_int_after", idx==expIdx && res==expRes);
+      }
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+
+  /* 2. searchBlobFixed across all 3 paths (short <8B, word 8..16B, long >8B tail)
+  **    with exact, shorter, and longer probe lengths + 8B prefix ties. */
+  {
+    static const int aStrides[] = { 4, 8, 12, 24 };
+    int si;
+    for(si = 0; si < (int)(sizeof(aStrides)/sizeof(aStrides[0])); si++){
+      int stride = aStrides[si];
+      for(ci = 0; ci < (int)(sizeof(aCounts)/sizeof(aCounts[0])); ci++){
+        int cnt = aCounts[ci];
+        ProllyNodeBuilder b;
+        ProllyNode node;
+        u8 *pData = 0;
+        int nData = 0;
+        u8 kbuf[32], probe[32], vbuf[1] = { 'v' };
+        if( cnt > 65 && stride < 12 ) continue;
+
+        prollyNodeBuilderInit(&b, 0, PROLLY_NODE_BLOBKEY);
+        for(i = 0; i < cnt; i++){
+          memset(kbuf, 0x30, (size_t)stride);
+          /* Share first 8B among pairs on stride==24 to exercise midWord0==keyWord0 ties */
+          if( stride == 24 ){
+            kbuf[6] = (u8)((i / 4) >> 8);
+            kbuf[7] = (u8)((i / 4) & 0xff);
+            kbuf[stride - 2] = (u8)((i * 2) >> 8);
+            kbuf[stride - 1] = (u8)((i * 2) & 0xff);
+          }else{
+            kbuf[stride - 2] = (u8)((i * 2) >> 8);
+            kbuf[stride - 1] = (u8)((i * 2) & 0xff);
+          }
+          check("w6_fix_add", prollyNodeBuilderAdd(&b, kbuf, stride, vbuf, 1)==SQLITE_OK);
+        }
+        check("w6_fix_fin", prollyNodeBuilderFinish(&b, &pData, &nData)==SQLITE_OK);
+        check("w6_fix_parse", prollyNodeParse(&node, pData, nData)==SQLITE_OK);
+        check("w6_fix_stride", node.fixedKeyLen==(u16)stride);
+
+        /* Probe every stored key at exact, shorter, longer, and +/-1 byte values */
+        for(i = 0; i < cnt; i++){
+          const u8 *pStored;
+          int nStored;
+          int res = 99, idx;
+          ProllyStats stats;
+          prollyNodeKey(&node, i, &pStored, &nStored);
+          memcpy(probe, pStored, (size_t)nStored);
+          probe[nStored] = 0x00;
+
+          memset(&stats, 0, sizeof(stats));
+          idx = prollyNodeSearchBlob(&node, probe, nStored, &res, &stats);
+          check("w6_fix_exact_hit", idx==i && res==0 && stats.nCompare>=1);
+
+          search(&node, probe, nStored - 1);
+          search(&node, probe, nStored + 1);
+          if( probe[nStored - 1] > 0 ){
+            probe[nStored - 1]--;
+            search(&node, probe, nStored);
+            probe[nStored - 1]++;
+          }
+          if( probe[nStored - 1] < 0xff ){
+            probe[nStored - 1]++;
+            search(&node, probe, nStored);
+          }
+        }
+        /* Probe strictly below first key and strictly above last key */
+        memset(probe, 0x00, (size_t)stride);
+        search(&node, probe, stride);
+        memset(probe, 0xff, (size_t)stride);
+        search(&node, probe, stride);
+
+        sqlite3_free(pData);
+        prollyNodeBuilderFree(&b);
+      }
+    }
+  }
+}
+
 int main(void){
   int i;
   sqlite3_initialize();
@@ -1644,5 +1785,6 @@ int main(void){
   testProllyCheckSparseAndNullErr();
   testProllyCheckCrossSubtreeAndCountsAndDepth();
 #endif
+  testSearchFixedPtrAndIntEdges();
   return dlTestSummary();
 }

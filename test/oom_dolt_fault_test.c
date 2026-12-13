@@ -464,6 +464,44 @@ static int opRebaseStateSet(sqlite3 *db){
   return stateValid ? rc : SQLITE_CORRUPT;
 }
 
+static int opJsonDiff(sqlite3 *db){
+  int rc = runQuerySilent(db,
+      "SELECT diff_type, path, from_value, to_value "
+      "FROM dolt_json_diff("
+      "  '{\"z\":1,\"b\":{\"x\":1,\"y\":[1,2,\"a\\nb\"]},\"a\":1,\"long\":\"' || replace(hex(zeroblob(150)),'00','a') || '\"}',"
+      "  '{\"a\":1,\"b\":{\"x\":1,\"y\":[1,9,\"c\\td\"],\"k\":true},\"d\":null,\"long\":\"' || replace(hex(zeroblob(150)),'00','b') || '\"}'"
+      ")");
+  if( rc!=SQLITE_OK ) return rc;
+  return runQuerySilent(db,
+      "SELECT diff_type, path, from_value, to_value "
+      "FROM dolt_json_diff("
+      "  jsonb('{\"a\":1,\"b\":{\"x\":1}}'),"
+      "  jsonb('{\"a\":2,\"b\":{\"x\":1},\"c\":[1,2]}')"
+      ")");
+}
+
+static int setupJsonMerge(sqlite3 *db){
+  int rc;
+  rc = dlExecSqlQuiet(db,
+      "CREATE TABLE tj(id INTEGER PRIMARY KEY, j JSON, jb JSONB);"
+      "INSERT INTO tj VALUES(1,'{\"a\":1,\"b\":2,\"n\":{\"x\":1,\"y\":2}}',"
+      "  jsonb('{\"a\":1,\"b\":2}'));"
+      "SELECT dolt_commit('-Am','jbase');"
+      "SELECT dolt_checkout('-b','jfeat');"
+      "UPDATE tj SET j='{\"a\":1,\"b\":20,\"n\":{\"x\":1,\"y\":20,\"z\":3}}',"
+      "  jb=jsonb('{\"a\":1,\"b\":20,\"c\":3}') WHERE id=1;"
+      "SELECT dolt_commit('-am','jfeat');"
+      "SELECT dolt_checkout('main');"
+      "UPDATE tj SET j='{\"a\":10,\"b\":2,\"n\":{\"x\":10,\"y\":2}}',"
+      "  jb=jsonb('{\"a\":10,\"b\":2}') WHERE id=1;"
+      "SELECT dolt_commit('-am','jmain');");
+  return rc;
+}
+
+static int opJsonMerge(sqlite3 *db){
+  return dlExecSqlQuiet(db, "SELECT dolt_merge('jfeat')");
+}
+
 typedef struct OpEntry {
   const char *name;
   OpFn fn;
@@ -534,6 +572,10 @@ static OpEntry kOps[] = {
     0, 4, "four", 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
   { "rebase_state_set",    opRebaseStateSet, setupSavepointState,
     0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+  { "dolt_json_diff",      opJsonDiff, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { "dolt_json_merge",     opJsonMerge, setupJsonMerge,
+    "jfeat", 0, 0, 0, 0, "Merge branch 'jfeat' into main", "jmain", 0, 0, 0, 0, 0, 0 },
 };
 #define N_OPS (int)(sizeof(kOps)/sizeof(kOps[0]))
 

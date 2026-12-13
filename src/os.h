@@ -195,6 +195,7 @@ struct DoltliteFileMode {
 int sqlite3OsDoltliteModeOf(sqlite3_file *, const char *, int);
 #define SQLITE_FCNTL_DOLTLITE_GRAPH_LOCK 0x444c4701
 #define SQLITE_FCNTL_DOLTLITE_FAST_LOCK  0x444c4c01
+#define SQLITE_FCNTL_DOLTLITE_FAST_LOCK_WAIT 0x444c4c02
 #define SQLITE_FCNTL_DOLTLITE_LARGE_WRITE 0x444c5701
 typedef struct DoltliteLargeWriteProbe DoltliteLargeWriteProbe;
 struct DoltliteLargeWriteProbe {

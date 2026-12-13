@@ -391,8 +391,113 @@ static void test_zero_byte_peer_follows_sqlite_creator(void){
   dlTestRemoveDb(zPath);
 }
 
+static void test_fork_cached_pid_resets_in_child(void){
+#ifdef _WIN32
+  check("fork_cached_pid_skipped_on_windows", 1);
+#else
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_fork_cached_pid.db";
+  sqlite3 *db = 0;
+  ChunkStore *cs = 0;
+  DoltliteFileIdent parentIdent;
+  pid_t parentPid = getpid();
+  pid_t pid;
+  int status = 0;
+  int rc;
+
+  printf("--- cached pid resets across fork and nested grandchild fork ---\n");
+  dlTestRemoveDb(zPath);
+  check("fork_pid_setup", create_committed_db(zPath)==SQLITE_OK);
+  check("fork_pid_parent_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  if( !db ) return;
+  /* Populate cached pid, unixPresRef table (including local presence check),
+  ** and graphLockPid in parent. */
+  check("fork_pid_parent_branch_check",
+        dlExecSql(db,
+          "SELECT dolt_branch('fork_tmp');"
+          "SELECT dolt_branch('-d','fork_tmp');")==SQLITE_OK);
+  check("fork_pid_parent_begin",
+        dlExecSql(db, "BEGIN IMMEDIATE; INSERT INTO t VALUES(2,'parent')")==SQLITE_OK);
+  cs = doltliteGetChunkStore(db);
+  check("fork_pid_parent_cs", cs!=0 && cs->file.pFile!=0);
+  memset(&parentIdent, 0, sizeof(parentIdent));
+  rc = doltliteOsFileIdent(cs->file.pFile, &parentIdent);
+  check("fork_pid_parent_ident", rc==SQLITE_OK && parentIdent.pid==(int)parentPid);
+
+  fflush(stdout);
+  fflush(stderr);
+  pid = fork();
+  check("fork_pid_fork_ok", pid>=0);
+  if( pid==0 ){
+    sqlite3 *childDb = 0;
+    ChunkStore *childCs = 0;
+    DoltliteFileIdent childIdent;
+    pid_t childPid = getpid();
+    pid_t gpid;
+    int gstatus = 0;
+    int ok = (childPid != parentPid);
+
+    /* Cached pid must refresh immediately in child without inheriting parent's. */
+    memset(&childIdent, 0, sizeof(childIdent));
+    if( doltliteOsFileIdent(cs->file.pFile, &childIdent)!=SQLITE_OK
+     || childIdent.pid!=(int)childPid ){
+      ok = 0;
+    }
+    /* Opening DB in child resets unixPresRef and sees parent's write lock as BUSY. */
+    if( ok && sqlite3_open(zPath, &childDb)!=SQLITE_OK ){
+      ok = 0;
+    }
+    if( ok ){
+      childCs = doltliteGetChunkStore(childDb);
+      memset(&childIdent, 0, sizeof(childIdent));
+      if( !childCs || !childCs->file.pFile
+       || doltliteOsFileIdent(childCs->file.pFile, &childIdent)!=SQLITE_OK
+       || childIdent.pid!=(int)childPid ){
+        ok = 0;
+      }
+      if( ok && dlQueryInt64(childDb, "SELECT count(*) FROM t", -1)!=1 ){
+        ok = 0;
+      }
+      if( ok && sqlite3_exec(childDb, "INSERT INTO t VALUES(3,'child')", 0, 0, 0)!=SQLITE_BUSY ){
+        ok = 0;
+      }
+    }
+    /* Grandchild verifies pthread_atfork handler remains active across nested forks. */
+    if( ok ){
+      fflush(stdout);
+      fflush(stderr);
+      gpid = fork();
+      if( gpid==0 ){
+        DoltliteFileIdent grandIdent;
+        pid_t grandPid = getpid();
+        int gok = (grandPid != childPid && grandPid != parentPid);
+        memset(&grandIdent, 0, sizeof(grandIdent));
+        if( !childCs || !childCs->file.pFile
+         || doltliteOsFileIdent(childCs->file.pFile, &grandIdent)!=SQLITE_OK
+         || grandIdent.pid!=(int)grandPid ){
+          gok = 0;
+        }
+        exit(gok ? 0 : 1);
+      }
+      if( gpid<0 || waitpid(gpid, &gstatus, 0)<0
+       || !WIFEXITED(gstatus) || WEXITSTATUS(gstatus)!=0 ){
+        ok = 0;
+      }
+    }
+    sqlite3_close(childDb);
+    exit(ok ? 0 : 1);
+  }
+  if( pid>0 ) waitpid(pid, &status, 0);
+  check("fork_pid_child_and_grandchild_ok",
+        pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==0);
+  check("fork_pid_parent_commit", dlExecSql(db, "COMMIT")==SQLITE_OK);
+  sqlite3_close(db);
+  dlTestRemoveDb(zPath);
+#endif
+}
+
 int main(void){
   test_fork_child_does_not_keep_parent_lock();
+  test_fork_cached_pid_resets_in_child();
   test_zero_byte_open_keeps_peer_lock(0);
   test_zero_byte_open_keeps_peer_lock(1);
   test_zero_byte_peer_follows_sqlite_creator();

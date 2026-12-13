@@ -4022,6 +4022,20 @@ int sqlite3VdbeCheckFkDeferred(Vdbe *p){
 ** lock contention, return SQLITE_BUSY.  If SQLITE_BUSY is returned, it
 ** means the close did not happen and needs to be repeated.
 */
+#ifdef DOLTLITE_PROLLY
+/* True if any attached database currently holds an active write transaction. */
+static int vdbeHasWriteTxn(sqlite3 *db){
+  int i;
+  for(i=0; i<db->nDb; i++){
+    Btree *pBt = db->aDb[i].pBt;
+    if( pBt && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE ){
+      return 1;
+    }
+  }
+  return 0;
+}
+#endif
+
 int sqlite3VdbeHalt(Vdbe *p){
   int rc;                         /* Used to store transient return codes */
   sqlite3 *db = p->db;
@@ -4168,6 +4182,9 @@ int sqlite3VdbeHalt(Vdbe *p){
      && db->nVdbeWrite==(p->readOnly==0)
     ){
       if( p->rc==SQLITE_OK || (p->errorAction==OE_Fail && !isSpecialError) ){
+#ifdef DOLTLITE_PROLLY
+        int hadWriteTxn = 0;
+#endif
         rc = sqlite3VdbeCheckFkDeferred(p);
         if( rc!=SQLITE_OK ){
           if( NEVER(p->readOnly) ){
@@ -4183,15 +4200,27 @@ int sqlite3VdbeHalt(Vdbe *p){
           ** or hit an 'OR FAIL' constraint and there are no deferred foreign
           ** key constraints to hold up the transaction. This means a commit
           ** is required. */
+#ifdef DOLTLITE_PROLLY
+          hadWriteTxn = vdbeHasWriteTxn(db);
+#endif
           rc = vdbeCommit(db, p);
         }
         if( rc==SQLITE_BUSY && p->readOnly ){
           sqlite3VdbeLeave(p);
           return SQLITE_BUSY;
         }else if( rc!=SQLITE_OK ){
+#ifdef DOLTLITE_PROLLY
+          int needRollbackHook = hadWriteTxn && !vdbeHasWriteTxn(db);
+#endif
           sqlite3SystemError(db, rc);
           p->rc = rc;
           sqlite3RollbackAll(db, SQLITE_OK);
+#ifdef DOLTLITE_PROLLY
+          if( needRollbackHook && db->xRollbackCallback
+           && !doltliteInCommandTxn(db) ){
+            db->xRollbackCallback(db->pRollbackArg);
+          }
+#endif
           p->nChange = 0;
         }else{
 #ifdef DOLTLITE_PROLLY

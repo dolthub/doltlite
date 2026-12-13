@@ -1,0 +1,207 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+# 1. Core key-level 3-way JSON merge on JSON column (disjoint, nested, delete, convergent)
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, j JSON);
+  INSERT INTO t VALUES
+    (1, '{"a":1,"b":2}'),
+    (2, '{"nested":{"x":1,"y":2},"k":0}'),
+    (3, '{"a":1,"b":2}'),
+    (4, '{"a":1}'),
+    (5, '{"a":1,"b":2}'),
+    (6, '{"a":0}'),
+    (7, '{"a":1,"b":2,"c":3}');
+  SELECT dolt_commit('-Am', 'base');
+
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET j = '{"a":1,"b":20,"c":3}' WHERE id = 1;
+  UPDATE t SET j = '{"nested":{"x":1,"y":20,"z":30},"k":0}' WHERE id = 2;
+  UPDATE t SET j = '{"a":1}' WHERE id = 3;
+  UPDATE t SET j = '{"a":1.0,"b":2}' WHERE id = 4;
+  UPDATE t SET j = '{"a":1}' WHERE id = 5;
+  UPDATE t SET j = '{"a":1.0}' WHERE id = 6;
+  UPDATE t SET j = '{"a":10,"c":3}' WHERE id = 7;
+  INSERT INTO t VALUES (8, '{"a":1.0,"b":2}');
+  SELECT dolt_commit('-am', 'feat');
+
+  SELECT dolt_checkout('main');
+  UPDATE t SET j = '{"a":10,"b":2}' WHERE id = 1;
+  UPDATE t SET j = '{"nested":{"x":10,"y":2},"k":99}' WHERE id = 2;
+  UPDATE t SET j = '{"a":10,"b":2}' WHERE id = 3;
+  UPDATE t SET j = '{"a":1,"c":3}' WHERE id = 4;
+  UPDATE t SET j = '{"b":2}' WHERE id = 5;
+  UPDATE t SET j = '{"a":1}' WHERE id = 6;
+  UPDATE t SET j = '{"a":1,"c":30}' WHERE id = 7;
+  INSERT INTO t VALUES (8, '{"b":2,"a":1}');
+  SELECT dolt_commit('-am', 'main');
+}
+do_execsql_test json-merge-1.1 {
+  SELECT length(dolt_merge('feat')) > 0;
+  SELECT id, j FROM t ORDER BY id;
+} {1 1 {{"a":10,"b":20,"c":3}} 2 {{"k":99,"nested":{"x":10,"y":20,"z":30}}} 3 {{"a":10}} 4 {{"a":1,"b":2,"c":3}} 5 {{}} 6 {{"a":1}} 7 {{"a":10,"c":30}} 8 {{"b":2,"a":1}}}
+
+# 2. Conflicts: same key conflict, delete-vs-modify, array conflict, NULL base, scalar, invalid JSON
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, j JSON);
+  INSERT INTO t VALUES
+    (1, '{"a":1,"b":2}'),
+    (2, '{"a":1,"b":2}'),
+    (3, '{"a":[1,2]}'),
+    (4, NULL),
+    (5, '[1,2]'),
+    (6, 'not-json'),
+    (7, '{}');
+  SELECT dolt_commit('-Am', 'base');
+
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET j = '{"a":2,"b":2}' WHERE id = 1;
+  UPDATE t SET j = '{"a":1}' WHERE id = 2;
+  UPDATE t SET j = '{"a":[1,2,3]}' WHERE id = 3;
+  UPDATE t SET j = '{"x":1}' WHERE id = 4;
+  UPDATE t SET j = '[1,2,3]' WHERE id = 5;
+  UPDATE t SET j = '{"a":1}' WHERE id = 6;
+  UPDATE t SET j = '{"sub":{"b":2}}' WHERE id = 7;
+  SELECT dolt_commit('-am', 'feat');
+
+  SELECT dolt_checkout('main');
+  UPDATE t SET j = '{"a":3,"b":2}' WHERE id = 1;
+  UPDATE t SET j = '{"a":1,"b":99}' WHERE id = 2;
+  UPDATE t SET j = '{"a":[1,99]}' WHERE id = 3;
+  UPDATE t SET j = '{"y":2}' WHERE id = 4;
+  UPDATE t SET j = '[1,99]' WHERE id = 5;
+  UPDATE t SET j = '{"b":2}' WHERE id = 6;
+  UPDATE t SET j = '{"sub":{"a":1}}' WHERE id = 7;
+  SELECT dolt_commit('-am', 'main');
+}
+do_test json-merge-2.1 {
+  db eval BEGIN
+  set rc [lindex [catchsql {SELECT dolt_merge('feat')}] 0]
+  set ids [db eval {SELECT base_id FROM dolt_conflicts_t ORDER BY base_id}]
+  db eval ROLLBACK
+  list $rc $ids
+} {1 {1 2 3 4 5 6 7}}
+
+# 3. Non-JSON TEXT column MUST NOT auto-merge JSON objects
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, txt TEXT);
+  INSERT INTO t VALUES (1, '{"a":1,"b":2}');
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET txt = '{"a":1,"b":20}' WHERE id = 1;
+  SELECT dolt_commit('-am', 'feat');
+  SELECT dolt_checkout('main');
+  UPDATE t SET txt = '{"a":10,"b":2}' WHERE id = 1;
+  SELECT dolt_commit('-am', 'main');
+}
+do_test json-merge-3.1 {
+  db eval BEGIN
+  set rc [lindex [catchsql {SELECT dolt_merge('feat')}] 0]
+  set cnt [db one {SELECT count(*) FROM dolt_conflicts_t}]
+  db eval ROLLBACK
+  list $rc $cnt
+} {1 1}
+
+# 4. JSONB preservation: merged output stays valid JSONB BLOB (json_valid(j, 4) == 1)
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, j JSONB);
+  INSERT INTO t VALUES (1, jsonb('{"a":1,"b":{"x":1,"y":2},"s":"hi\n\"there"}'));
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET j = jsonb('{"a":1,"b":{"x":1,"y":20,"z":3},"s":"hi\n\"there"}') WHERE id = 1;
+  SELECT dolt_commit('-am', 'feat');
+  SELECT dolt_checkout('main');
+  UPDATE t SET j = jsonb('{"a":10,"b":{"x":1,"y":2},"s":"hi\n\"there"}') WHERE id = 1;
+  SELECT dolt_commit('-am', 'main');
+}
+do_execsql_test json-merge-4.1 {
+  SELECT length(dolt_merge('feat')) > 0;
+  SELECT typeof(j), json_valid(j, 4), json(j) FROM t WHERE id = 1;
+  PRAGMA integrity_check;
+} {1 blob 1 {{"a":10,"b":{"x":1,"y":20,"z":3},"s":"hi\n\"there"}} ok}
+
+# 5. Expression index + CHECK constraint + integrity_check after JSON 3-way merge
+reset_db
+db eval {
+  CREATE TABLE t(
+    id INTEGER PRIMARY KEY,
+    j JSON CHECK(json_extract(j, '$.a') > 0)
+  );
+  CREATE INDEX idx_ja ON t(json_extract(j, '$.a'));
+  CREATE INDEX idx_jb ON t(json_extract(j, '$.b'));
+  INSERT INTO t VALUES (1, '{"a":1,"b":2}');
+  SELECT dolt_commit('-Am', 'base');
+
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET j = '{"a":1,"b":20}' WHERE id = 1;
+  SELECT dolt_commit('-am', 'feat');
+
+  SELECT dolt_checkout('main');
+  UPDATE t SET j = '{"a":10,"b":2}' WHERE id = 1;
+  SELECT dolt_commit('-am', 'main');
+}
+do_execsql_test json-merge-5.1 {
+  SELECT length(dolt_merge('feat')) > 0;
+  SELECT id FROM t WHERE json_extract(j, '$.a') = 10;
+  SELECT id FROM t WHERE json_extract(j, '$.b') = 20;
+  PRAGMA integrity_check;
+} {1 1 1 ok}
+
+# 6. WITHOUT ROWID table + dolt_cherry_pick
+reset_db
+db eval {
+  CREATE TABLE kv(k TEXT PRIMARY KEY, doc JSON) WITHOUT ROWID;
+  INSERT INTO kv VALUES ('k1', '{"a":1,"b":2}');
+  SELECT dolt_commit('-Am', 'base');
+
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE kv SET doc = '{"a":1,"b":20,"c":3}' WHERE k = 'k1';
+  SELECT dolt_commit('-am', 'feat');
+
+  SELECT dolt_checkout('main');
+  UPDATE kv SET doc = '{"a":10,"b":2}' WHERE k = 'k1';
+  SELECT dolt_commit('-am', 'main');
+}
+do_execsql_test json-merge-6.1 {
+  SELECT length(dolt_cherry_pick('feat')) > 0;
+  SELECT k, doc FROM kv;
+  PRAGMA integrity_check;
+} {1 k1 {{"a":10,"b":20,"c":3}} ok}
+
+# 7. Criss-cross merge (virtual merge base) with JSON 3-way merge
+reset_db
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, j JSON);
+  INSERT INTO t VALUES (1, '{"a":1,"b":2,"c":3}');
+  SELECT dolt_commit('-Am', 'root');
+
+  SELECT dolt_checkout('-b', 'b1');
+  UPDATE t SET j = '{"a":10,"b":2,"c":3}' WHERE id = 1;
+  SELECT dolt_commit('-am', 'b1_a');
+
+  SELECT dolt_checkout('main');
+  SELECT dolt_checkout('-b', 'b2');
+  UPDATE t SET j = '{"a":1,"b":20,"c":3}' WHERE id = 1;
+  SELECT dolt_commit('-am', 'b2_b');
+
+  SELECT dolt_checkout('-b', 'c1', 'b1');
+  SELECT dolt_merge('b2');
+  UPDATE t SET j = '{"a":10,"b":20,"c":3,"d":40}' WHERE id = 1;
+  SELECT dolt_commit('-am', 'c1_d');
+
+  SELECT dolt_checkout('-b', 'c2', 'b2');
+  SELECT dolt_merge('b1');
+  UPDATE t SET j = '{"a":10,"b":20,"c":30}' WHERE id = 1;
+  SELECT dolt_commit('-am', 'c2_c');
+}
+do_execsql_test json-merge-7.1 {
+  SELECT length(dolt_merge('c1')) > 0;
+  SELECT id, j FROM t;
+  PRAGMA integrity_check;
+} {1 1 {{"a":10,"b":20,"c":30,"d":40}} ok}
+
+finish_test

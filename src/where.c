@@ -3683,12 +3683,7 @@ static int whereLoopAddBtreeIndex(
     ){
       continue;
     }
-#ifdef DOLTLITE_PROLLY
-    if( sqlite3IndexIsUniqueForQuery(db, pProbe)
-     && saved_nEq==pProbe->nKeyCol-1 ){
-#else
     if( IsUniqueIndex(pProbe) && saved_nEq==pProbe->nKeyCol-1 ){
-#endif
       pBuilder->bldFlags1 |= SQLITE_BLDF1_UNIQUE;
     }else{
       pBuilder->bldFlags1 |= SQLITE_BLDF1_INDEXED;

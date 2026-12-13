@@ -1001,7 +1001,8 @@ static int csOpenCheckNewFileParent(
   int parentOk = 1;
   int rc;
 
-  if( !emptyFile && !(flags & SQLITE_OPEN_CREATE) ){
+  if( emptyFile ) return SQLITE_OK;
+  if( !(flags & SQLITE_OPEN_CREATE) ){
     return SQLITE_CANTOPEN;
   }
   /* Report a missing parent at open. Probe both access modes: Windows can
@@ -1025,9 +1026,8 @@ static int csOpenCheckNewFileParent(
     if( rc==SQLITE_OK && !canWrite ){
       rc = sqlite3OsAccess(pVfs, zDir, SQLITE_ACCESS_EXISTS, &exists);
 #if SQLITE_OS_UNIX && !defined(__EMSCRIPTEN__)
-      /* A new file cannot be created here. An existing empty file
-      ** still opens, as it does in stock. */
-      if( !emptyFile ) exists = 0;
+      /* A new file cannot be created in a read-only directory. */
+      exists = 0;
 #endif
     }
     sqlite3_free(zDir);
@@ -1496,8 +1496,10 @@ int chunkStoreReserveBatchSlot(
   pDst = st->pWriteBuf + (cs->isMemory ? iSlotOff : (iSlotOff - st->iMemBase));
   pSlot->iSlotOff = iSlotOff; pSlot->nData = nData;
   if( cs->isMemory ){
+    u64 z = 0;
+    assert( CHUNK_STORE_BORROW_PAD == sizeof(z) );
     pSlot->pPayload = pDst + 4;
-    memset(pSlot->pPayload + nData, 0, CHUNK_STORE_BORROW_PAD);
+    memcpy(pSlot->pPayload + nData, &z, sizeof(z));
   }else{
     pSlot->pPayload = pDst + CS_WAL_CHUNK_HDR_SIZE;
   }
