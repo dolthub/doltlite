@@ -162,7 +162,7 @@ do_test doltlite_recover_corruption-2.2 {
   set ::csSz [file size rch2.db]
   set ::csCc [rdU32 rch2.db 28]
   set ::csIo [rdI64 rch2.db 32]
-  set ::csIs [rdI64 rch2.db 40]
+  set ::csIs [rdI64 rch2.db 92]
   list [expr {$::csCc > 0}] \
        [expr {$::csIo > 192}] \
        [expr {$::csIs == $::csCc * 32}] \
