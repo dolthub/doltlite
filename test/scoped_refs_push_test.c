@@ -510,7 +510,7 @@ int main(void){
     chunkStorePut(&working, commitData, nCommit, &commitHash);
     sqlite3_free(commitData);
     memset(wsData, 0, sizeof(wsData));
-    wsData[0] = WS_FORMAT_VERSION;
+    chunkStoreWorkingSetHeader(wsData);
     memcpy(wsData + WS_WORKING_CAT_OFF, Ha.data, PROLLY_HASH_SIZE);
     memcpy(wsData + WS_WORKING_COMMIT_OFF, commitHash.data, PROLLY_HASH_SIZE);
     memcpy(wsData + WS_STAGED_OFF, Hb.data, PROLLY_HASH_SIZE);

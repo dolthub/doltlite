@@ -10290,7 +10290,7 @@ static void run_open_rejects_corrupt_working_set(void){
 
   printf("=== Open Rejects Corrupt Working Set Test ===\n\n");
   memset(badBlob, 0, sizeof(badBlob));
-  badBlob[0] = WS_FORMAT_VERSION;
+  chunkStoreWorkingSetHeader(badBlob);
   make_dbpath(dbpath, sizeof(dbpath), "test_open_rejects_corrupt_working_set");
   removeDbFiles(dbpath);
 
@@ -10357,7 +10357,8 @@ static void run_working_set_blob_size_validation(void){
   for(i=0; i<(int)(sizeof(aCase)/sizeof(aCase[0])); i++){
     char zName[80];
     memset(data, 0, sizeof(data));
-    data[0] = (u8)aCase[i].version;
+    chunkStoreWorkingSetHeader(data);
+    data[3] = (u8)aCase[i].version;
     sqlite3_snprintf(sizeof(zName), zName,
                      "working_set_v%d_exact_size", aCase[i].version);
     check(zName, loadWorkingSetBytes(data, aCase[i].size)==SQLITE_OK);
@@ -10371,8 +10372,13 @@ static void run_working_set_blob_size_validation(void){
           loadWorkingSetBytes(data, aCase[i].size+1)==SQLITE_CORRUPT);
   }
   memset(data, 0, sizeof(data));
-  data[0] = WS_FORMAT_VERSION-1;
+  chunkStoreWorkingSetHeader(data);
+  data[3] = WS_FORMAT_VERSION-1;
   check("working_set_older_version_rejected",
+        loadWorkingSetBytes(data, WS_TOTAL_SIZE)==SQLITE_CORRUPT);
+  chunkStoreWorkingSetHeader(data);
+  data[0] = 0;
+  check("working_set_without_magic_rejected",
         loadWorkingSetBytes(data, WS_TOTAL_SIZE)==SQLITE_CORRUPT);
 }
 
@@ -20642,8 +20648,9 @@ static void run_storage_format_v13(void){
 
   rc = chunkStoreGetBranchWorkingSet(cs, "main", &wsHash);
   if( rc==SQLITE_OK ) rc = chunkStoreGet(cs, &wsHash, &pData, &nData);
-  check("storage_v13_working_set_is_v5",
-        rc==SQLITE_OK && nData>0 && pData[0]==WS_FORMAT_VERSION);
+  check("storage_v13_working_set_is_v6",
+        rc==SQLITE_OK && nData>3 && memcmp(pData, "DWS", 3)==0
+        && pData[3]==WS_FORMAT_VERSION);
   sqlite3_free(pData);
   pData = 0;
   nData = 0;

@@ -26,7 +26,7 @@ def read_manifest(f):
         "version": version,
         "n_chunks": struct.unpack_from("<I", buf, 28)[0],
         "index_offset": struct.unpack_from("<q", buf, 32)[0],
-        "index_size": struct.unpack_from("<I", buf, 40)[0],
+        "index_size": struct.unpack_from("<q", buf, 92)[0],
         "wal_offset": struct.unpack_from("<q", buf, 84)[0],
     }
 

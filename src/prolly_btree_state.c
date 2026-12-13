@@ -211,7 +211,7 @@ int btreeFillWorkingSetState(u8 *buf, const BtreeBranchState *pState){
   }
 
   memset(buf, 0, WS_TOTAL_SIZE);
-  buf[0] = WS_FORMAT_VERSION;
+  chunkStoreWorkingSetHeader(buf);
   memcpy(buf + WS_WORKING_CAT_OFF, pState->catalog.data, PROLLY_HASH_SIZE);
   memcpy(buf + WS_WORKING_COMMIT_OFF, pState->headCommit.data, PROLLY_HASH_SIZE);
   memcpy(buf + WS_STAGED_OFF, pState->stagedCatalog.data, PROLLY_HASH_SIZE);

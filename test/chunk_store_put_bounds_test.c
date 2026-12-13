@@ -2118,7 +2118,7 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
 
   memset(&hDummy, 0x11, sizeof(hDummy));
 
-  for(i=0; i<3; i++){
+  for(i=0; i<5; i++){
     FILE *f;
     dlTestRemoveDb(zPath);
     memset(aHdr, 0, sizeof(aHdr));
@@ -2137,12 +2137,24 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
       CS_WRITE_I64(aHdr + CS_MANIFEST_INDEX_OFFSET_OFF, 64);
       CS_WRITE_U32(aHdr + CS_MANIFEST_INDEX_SIZE_OFF, CHUNK_INDEX_ENTRY_SIZE);
       CS_WRITE_I64(aHdr + CS_MANIFEST_WAL_OFFSET_OFF, CHUNK_MANIFEST_SIZE);
-    }else{
+    }else if( i==2 ){
       /* nIndexSize > INT_MAX. */
       CS_WRITE_U32(aHdr + CS_MANIFEST_CHUNK_COUNT_OFF, 1);
       CS_WRITE_I64(aHdr + CS_MANIFEST_INDEX_OFFSET_OFF, CHUNK_MANIFEST_SIZE);
       CS_WRITE_U32(aHdr + CS_MANIFEST_INDEX_SIZE_OFF, 0x80000000u);
       CS_WRITE_I64(aHdr + CS_MANIFEST_WAL_OFFSET_OFF, (i64)0x80000100u);
+    }else if( i==3 ){
+      /* An index size whose low half alone would pass. */
+      CS_WRITE_U32(aHdr + CS_MANIFEST_CHUNK_COUNT_OFF, 1);
+      CS_WRITE_I64(aHdr + CS_MANIFEST_INDEX_OFFSET_OFF, CHUNK_MANIFEST_SIZE);
+      CS_WRITE_I64(aHdr + CS_MANIFEST_INDEX_SIZE_OFF,
+                   ((i64)1<<32) + CHUNK_INDEX_ENTRY_SIZE);
+      CS_WRITE_I64(aHdr + CS_MANIFEST_WAL_OFFSET_OFF,
+                   ((i64)1<<33));
+    }else{
+      /* A format flag this build does not know. */
+      CS_WRITE_I64(aHdr + CS_MANIFEST_WAL_OFFSET_OFF, CHUNK_MANIFEST_SIZE);
+      CS_WRITE_U32(aHdr + CS_MANIFEST_FLAGS_OFF, 1);
     }
 
     f = fopen(zPath, "wb");
@@ -2154,6 +2166,13 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
 
     memset(&cs, 0, sizeof(cs));
     rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE);
+    if( i==4 ){
+      check("manifest_unknown_flag_refused",
+            rc==SQLITE_NOTADB || (rc==SQLITE_OK && cs.notADatabase));
+      if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+      dlTestRemoveDb(zPath);
+      continue;
+    }
     check("c6116_open_marks_corrupt",
           rc==SQLITE_CORRUPT
           || (rc==SQLITE_OK && cs.corruptHeader && cs.corruptMidStream

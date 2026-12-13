@@ -38,7 +38,8 @@ typedef char chunk_index_entry_size_check[
 #endif
 
 int chunkStoreValidateWorkingSetBlob(const u8 *data, int nData){
-  if( !data || nData!=WS_TOTAL_SIZE || data[0]!=WS_FORMAT_VERSION ){
+  if( !data || nData!=WS_TOTAL_SIZE || memcmp(data, "DWS", 3)!=0
+   || data[3]!=WS_FORMAT_VERSION ){
     return SQLITE_CORRUPT;
   }
   return SQLITE_OK;
@@ -533,12 +534,10 @@ void csSerializeManifest(const ChunkStore *cs, u8 *aBuf){
   CS_WRITE_U32(aBuf + CS_MANIFEST_MAGIC_OFF, CHUNK_STORE_MAGIC);
   CS_WRITE_U32(aBuf + CS_MANIFEST_VERSION_OFF, CHUNK_STORE_VERSION);
 
-  /* nChunks and nIndexSize are u32 on disk; truncating would corrupt. */
-  assert( cs->index.nChunks>=0 && (u64)cs->index.nChunks<=0xffffffffu );
-  assert( cs->index.nIndexSize>=0 && (u64)cs->index.nIndexSize<=0xffffffffu );
+  assert( cs->index.nChunks>=0 && cs->index.nIndexSize>=0 );
   CS_WRITE_U32(aBuf + CS_MANIFEST_CHUNK_COUNT_OFF, (u32)cs->index.nChunks);
   CS_WRITE_I64(aBuf + CS_MANIFEST_INDEX_OFFSET_OFF, cs->index.iIndexOffset);
-  CS_WRITE_U32(aBuf + CS_MANIFEST_INDEX_SIZE_OFF, (u32)cs->index.nIndexSize);
+  CS_WRITE_I64(aBuf + CS_MANIFEST_INDEX_SIZE_OFF, cs->index.nIndexSize);
 
   CS_WRITE_I64(aBuf + CS_MANIFEST_WAL_OFFSET_OFF, cs->wal.iWalOffset);
   memcpy(aBuf + CS_MANIFEST_REFS_HASH_OFF, cs->refs.refsHash.data, PROLLY_HASH_SIZE);
@@ -582,11 +581,11 @@ int csManifestHashState(const u8 *aBuf, i64 iOffset){
 
 static int csValidateManifestHeaderBounds(
   u32 nChunks,
-  u32 nIndexSize,
+  i64 nIndexSize,
   i64 iIndexOffset,
   i64 iWalOffset
 ){
-  if( nChunks>(u32)INT_MAX || nIndexSize>(u32)INT_MAX
+  if( nChunks>(u32)INT_MAX || nIndexSize<0 || nIndexSize>(i64)INT_MAX
    || iIndexOffset<0 || iWalOffset<CHUNK_MANIFEST_SIZE
    || (nIndexSize>0 && iIndexOffset<CHUNK_MANIFEST_SIZE) ){
     return SQLITE_CORRUPT;
@@ -594,7 +593,7 @@ static int csValidateManifestHeaderBounds(
   /* Do not sum: iIndexOffset + nIndexSize can wrap i64. */
   if( iIndexOffset>0
    && (iWalOffset<iIndexOffset
-       || iWalOffset-iIndexOffset<(i64)nIndexSize) ){
+       || iWalOffset-iIndexOffset<nIndexSize) ){
     return SQLITE_CORRUPT;
   }
   return SQLITE_OK;
@@ -606,7 +605,7 @@ int csValidateWalRootManifest(
   i64 iRootOffset
 ){
   u32 nChunks = CS_READ_U32(aBuf + CS_MANIFEST_CHUNK_COUNT_OFF);
-  u32 nIndexSize = CS_READ_U32(aBuf + CS_MANIFEST_INDEX_SIZE_OFF);
+  i64 nIndexSize = CS_READ_I64(aBuf + CS_MANIFEST_INDEX_SIZE_OFF);
   i64 iIndexOffset = CS_READ_I64(aBuf + CS_MANIFEST_INDEX_OFFSET_OFF);
   i64 iWalOffset = CS_READ_I64(aBuf + CS_MANIFEST_WAL_OFFSET_OFF);
   i64 durableTo = CS_READ_I64(aBuf + CS_MANIFEST_DURABLE_TO_OFF);
@@ -616,16 +615,17 @@ int csValidateWalRootManifest(
 
   if( CS_READ_U32(aBuf + CS_MANIFEST_MAGIC_OFF)!=CHUNK_STORE_MAGIC
    || CS_READ_U32(aBuf + CS_MANIFEST_VERSION_OFF)!=CHUNK_STORE_VERSION
+   || CS_READ_U32(aBuf + CS_MANIFEST_FLAGS_OFF)!=0
    || csValidateManifestHeaderBounds(nChunks, nIndexSize,
                                      iIndexOffset, iWalOffset)!=SQLITE_OK
    || nIndexSize%CHUNK_INDEX_ENTRY_SIZE!=0
-   || nIndexSize/CHUNK_INDEX_ENTRY_SIZE>nChunks ){
+   || nIndexSize/CHUNK_INDEX_ENTRY_SIZE>(i64)nChunks ){
     return SQLITE_CORRUPT;
   }
   if( cs
    && (iWalOffset!=cs->wal.iWalOffset
        || iIndexOffset!=cs->index.iIndexOffset
-       || (i64)nIndexSize!=cs->index.nIndexSize) ){
+       || nIndexSize!=cs->index.nIndexSize) ){
     return SQLITE_CORRUPT;
   }
   if( iRootOffset<iWalOffset
@@ -705,6 +705,12 @@ static int csReadManifest(ChunkStore *cs, const u8 *pPreRead){
       version, CHUNK_STORE_VERSION);
     return SQLITE_NOTADB;
   }
+  if( CS_READ_U32(aBuf + CS_MANIFEST_FLAGS_OFF)!=0 ){
+    sqlite3_log(SQLITE_NOTADB,
+      "doltlite: chunk store uses format features 0x%x this build does not "
+      "read", CS_READ_U32(aBuf + CS_MANIFEST_FLAGS_OFF));
+    return SQLITE_NOTADB;
+  }
 
   /* A header with no seal at all still opens. */
   if( csManifestHashState(aBuf, 0)==CS_MANIFEST_HASH_BAD ){
@@ -715,7 +721,7 @@ static int csReadManifest(ChunkStore *cs, const u8 *pPreRead){
   ** Replay bounds it against the file size when it stats the file. */
   {
     u32 nChunks = CS_READ_U32(aBuf + CS_MANIFEST_CHUNK_COUNT_OFF);
-    u32 nIndexSize = CS_READ_U32(aBuf + CS_MANIFEST_INDEX_SIZE_OFF);
+    i64 nIndexSize = CS_READ_I64(aBuf + CS_MANIFEST_INDEX_SIZE_OFF);
     i64 iIndexOffset = CS_READ_I64(aBuf + CS_MANIFEST_INDEX_OFFSET_OFF);
     i64 iWalOffset = CS_READ_I64(aBuf + CS_MANIFEST_WAL_OFFSET_OFF);
     if( csValidateManifestHeaderBounds(nChunks, nIndexSize,
@@ -723,7 +729,7 @@ static int csReadManifest(ChunkStore *cs, const u8 *pPreRead){
       return SQLITE_CORRUPT;
     }
     cs->index.nChunks = (int)nChunks;
-    cs->index.nIndexSize = (i64)nIndexSize;
+    cs->index.nIndexSize = nIndexSize;
     cs->index.iIndexOffset = iIndexOffset;
     cs->wal.iWalOffset = iWalOffset;
   }

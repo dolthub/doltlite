@@ -62,7 +62,6 @@
 #define CS_MANIFEST_CHECKPOINT_SIZE_OFF 20
 #define CS_MANIFEST_CHUNK_COUNT_OFF  28
 #define CS_MANIFEST_INDEX_OFFSET_OFF 32
-#define CS_MANIFEST_INDEX_SIZE_OFF   40
 /* Root commit metadata (zero in legacy / offset-0 header):
 **   DURABLE_TO: valid prefix at batch start. Damage below is mid-stream
 **     corruption; at/above every sealed DURABLE_TO is a torn tail.
@@ -79,6 +78,10 @@
 #define CS_MANIFEST_CHECKPOINT_REPLAY_OFF 68
 #define CS_MANIFEST_CHECKPOINT_DATA_END_OFF 76
 #define CS_MANIFEST_WAL_OFFSET_OFF   84
+/* Eight bytes, though this build reads no index past INT_MAX bytes. */
+#define CS_MANIFEST_INDEX_SIZE_OFF   92
+/* Zero. A bit set here is a format this build does not read. */
+#define CS_MANIFEST_FLAGS_OFF        100
 #define CS_MANIFEST_REFS_HASH_OFF    104
 #define CS_MANIFEST_SELF_HASH_OFF    124
 #define CS_MANIFEST_CHECKPOINT_HASH_OFF 144
@@ -159,8 +162,12 @@
 #define CS_INDEX_PAGE_HEADER_SIZE 8
 #define CS_INDEX_CHILD_SIZE (PROLLY_HASH_SIZE + 8 + 4 + PROLLY_HASH_SIZE)
 
-#define WS_FORMAT_VERSION    5
-#define WS_VERSION_SIZE     1
+/* A working set opens with "DWS" and its version. */
+#define WS_FORMAT_VERSION    6
+#define WS_VERSION_SIZE     4
+static inline void chunkStoreWorkingSetHeader(u8 *p){
+  p[0] = 'D'; p[1] = 'W'; p[2] = 'S'; p[3] = WS_FORMAT_VERSION;
+}
 #define WS_WORKING_CAT_OFF  WS_VERSION_SIZE
 #define WS_WORKING_COMMIT_OFF (WS_WORKING_CAT_OFF + PROLLY_HASH_SIZE)
 #define WS_STAGED_OFF       (WS_WORKING_COMMIT_OFF + PROLLY_HASH_SIZE)
@@ -174,7 +181,7 @@
 ** --empty=keep, so a replay that does not change the catalog is still
 ** committed. Bit 4: an edit step was applied and the remaining plan is
 ** saved; dolt_commit --amend may rewrite that commit. Bit 4 is not the
-** conflict-pause bit. Keep the v5 length; GC uses it. */
+** conflict-pause bit. */
 #define WS_REBASE_FLAG_ACTIVE      0x01
 #define WS_REBASE_FLAG_META_MIRROR 0x02
 #define WS_REBASE_FLAG_PAUSED      0x04
@@ -184,9 +191,7 @@
 #define WS_REBASE_ONTO_OFF  (WS_PRE_REBASE_CAT_OFF + PROLLY_HASH_SIZE)
 #define WS_REBASE_BRANCH_OFF (WS_REBASE_ONTO_OFF + PROLLY_HASH_SIZE)
 #define WS_REBASE_BRANCH_LEN 64
-/* PROLLY_HASH_SIZE unused bytes follow the branch name. */
-#define WS_REBASE_RETURN_BRANCH_OFF \
-    (WS_REBASE_BRANCH_OFF + WS_REBASE_BRANCH_LEN + PROLLY_HASH_SIZE)
+#define WS_REBASE_RETURN_BRANCH_OFF (WS_REBASE_BRANCH_OFF + WS_REBASE_BRANCH_LEN)
 #define WS_CONSTRAINT_VIOLATIONS_OFF (WS_REBASE_RETURN_BRANCH_OFF + WS_REBASE_BRANCH_LEN)
 #define WS_TOTAL_SIZE       (WS_CONSTRAINT_VIOLATIONS_OFF + PROLLY_HASH_SIZE)
 

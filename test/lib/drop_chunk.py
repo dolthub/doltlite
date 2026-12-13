@@ -15,7 +15,7 @@ import sys
 HASH = 20
 MANIFEST = 192
 REFS_HASH_OFF = 104
-WS_STAGED_OFF = 1 + HASH + HASH
+WS_STAGED_OFF = 4 + HASH + HASH
 
 
 def occurrences(data, needle):
