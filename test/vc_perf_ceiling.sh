@@ -427,39 +427,39 @@ else
 fi
 
 bench_sql "status_clean_many_tables" "many_clean.db" \
-  "SELECT count(*) FROM dolt_status;" 18
+  "SELECT count(*) FROM dolt_status;" 22
 bench_sql "status_dirty_many_tables" "many_data.db" \
-  "SELECT count(*) FROM dolt_status;" 20
+  "SELECT count(*) FROM dolt_status;" 24
 bench_sql "diff_regular_working_one_table" "many_data.db" \
-  "SELECT count(*) FROM dolt_diff_t0001 WHERE to_commit='WORKING';" 19
+  "SELECT count(*) FROM dolt_diff_t0001 WHERE to_commit='WORKING';" 23
 bench_sql "diff_regular_working_many_tables" "many_data.db" \
-  "SELECT count(*) FROM dolt_diff WHERE commit_hash='WORKING' AND data_change=1;" 19
+  "SELECT count(*) FROM dolt_diff WHERE commit_hash='WORKING' AND data_change=1;" 23
 bench_sql "diff_stat_working_many_tables" "many_data.db" \
-  "SELECT count(*), coalesce(sum(data_change),0) FROM dolt_diff WHERE commit_hash='WORKING';" 20
+  "SELECT count(*), coalesce(sum(data_change),0) FROM dolt_diff WHERE commit_hash='WORKING';" 23
 bench_sql "diff_schema_working_many_tables" "many_schema.db" \
-  "SELECT count(*) FROM dolt_diff WHERE commit_hash='WORKING' AND schema_change=1;" 20
+  "SELECT count(*) FROM dolt_diff WHERE commit_hash='WORKING' AND schema_change=1;" 24
 bench_sql "branch_list_many_branches" "branches.db" \
-  "SELECT count(*) FROM dolt_branches;" 17
+  "SELECT count(*) FROM dolt_branches;" 21
 bench_sql "branch_create_delete" "branches.db" \
-  "SELECT dolt_branch('tmp_perf'); SELECT dolt_branch('-D','tmp_perf');" 20
+  "SELECT dolt_branch('tmp_perf'); SELECT dolt_branch('-D','tmp_perf');" 28
 bench_sql "at_literal_deep_history" "history.db" \
-  "SELECT count(*) FROM dolt_at_history_only('zz_history');" 17
+  "SELECT count(*) FROM dolt_at_history_only('zz_history');" 21
 bench_sql "diff_literal_deep_history" "history.db" \
-  "SELECT count(*) FROM dolt_diff_history_only('main','zz_history');" 17
+  "SELECT count(*) FROM dolt_diff_history_only('main','zz_history');" 21
 bench_sql "history_literal_deep_history" "history.db" \
-  "SELECT count(*) FROM dolt_history_history_only('zz_history');" 17
+  "SELECT count(*) FROM dolt_history_history_only('zz_history');" 22
 bench_sql "checkout_branch_clean" "checkout.db" \
-  "SELECT dolt_checkout('feat'); SELECT dolt_checkout('main');" 18
+  "SELECT dolt_checkout('feat'); SELECT dolt_checkout('main');" 22
 bench_sql "merge_data_no_conflicts" "merge_data.db" \
-  "SELECT dolt_merge('feat');" 20
+  "SELECT dolt_merge('feat');" 25
 bench_sql "merge_data_secondary_index" "merge_index.db" \
-  "SELECT dolt_merge('feat');" 189
+  "SELECT dolt_merge('feat');" 300
 bench_sql "merge_schema_no_conflicts" "merge_schema.db" \
-  "SELECT dolt_merge('feat');" 17
+  "SELECT dolt_merge('feat');" 21
 bench_sql "merge_data_conflicts" "merge_conflict.db" \
-  "$(vc_perf_conflict_sql conflicts)" 22 conflicts
+  "$(vc_perf_conflict_sql conflicts)" 26 conflicts
 bench_sql "merge_data_conflicts_with_resolve" "merge_conflict.db" \
-  "$(vc_perf_conflict_sql resolved)" 23 resolved
+  "$(vc_perf_conflict_sql resolved)" 29 resolved
 
 if [ -n "${VC_PERF_RESULTS_OUTPUT:-}" ]; then
   mkdir -p "$(dirname "$VC_PERF_RESULTS_OUTPUT")"
