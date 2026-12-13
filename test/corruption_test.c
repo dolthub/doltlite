@@ -1151,7 +1151,7 @@ static void test_wal_open_checkpoint(void){
   check("open_checkpoint_tail_root", tailOff>MANIFEST_SIZE);
   check("open_checkpoint_magic",
     read_u32_le_at(dbpath, tailOff+1+CS_MANIFEST_CHECKPOINT_MAGIC_OFF)
-      ==CS_WAL_CHECKPOINT_MAGIC_V3);
+      ==CS_WAL_CHECKPOINT_MAGIC);
   checkpointOff = read_i64_le_at(
       dbpath, tailOff+1+CS_MANIFEST_CHECKPOINT_OFFSET_OFF);
   checkpointSize = read_u32_le_at(
@@ -1202,7 +1202,7 @@ static void test_wal_open_checkpoint(void){
   tailOff = file_size(dbpath) - (1 + MANIFEST_SIZE);
   check("open_checkpoint_propagated",
     read_u32_le_at(dbpath, tailOff+1+CS_MANIFEST_CHECKPOINT_MAGIC_OFF)
-      ==CS_WAL_CHECKPOINT_MAGIC_V3
+      ==CS_WAL_CHECKPOINT_MAGIC
     && read_i64_le_at(dbpath,
          tailOff+1+CS_MANIFEST_CHECKPOINT_OFFSET_OFF)==checkpointOff);
   db = 0;
@@ -1265,7 +1265,7 @@ static void test_wal_open_checkpoint(void){
   }
   check("open_checkpoint_gc_stamp_cleared",
     read_u32_le_at(gcpath, CS_MANIFEST_CHECKPOINT_MAGIC_OFF)
-      !=CS_WAL_CHECKPOINT_MAGIC_V3);
+      !=CS_WAL_CHECKPOINT_MAGIC);
   db = 0;
   rc = sqlite3_open(gcpath, &db);
   check("open_checkpoint_gc_reopen", rc==SQLITE_OK);
@@ -1762,14 +1762,28 @@ static void test_header_seal_detects_tampered_wal_offset(void){
   dlTestRemoveDb(dbpath);
 }
 
-/* Header sealing began well after CHUNK_STORE_VERSION reached its current
-** value, so version-current files carrying an all-zero self hash are in the
-** field and must keep opening. */
+/* Writes the seal the header at offset 0 should carry, so a test that
+** changes a field reaches the check behind the seal. */
+static int reseal_header(const char *path){
+  unsigned char aHdr[CHUNK_MANIFEST_SIZE];
+  FILE *f = fopen(path, "r+b");
+  int ok;
+  if( !f ) return -1;
+  ok = fread(aHdr, 1, sizeof(aHdr), f)==sizeof(aHdr);
+  if( ok ){
+    csManifestSeal(aHdr, 0);
+    ok = fseek(f, 0, SEEK_SET)==0 && fwrite(aHdr, 1, sizeof(aHdr), f)==sizeof(aHdr);
+  }
+  fclose(f);
+  return ok ? 0 : -1;
+}
+
+/* Every header is sealed, so one without a seal is not a store. */
 static void test_unsealed_header_still_opens(void){
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_corr_legacyhdr.db";
   unsigned char zeros[PROLLY_HASH_SIZE];
 
-  printf("--- Test 27: Pre-seal header still opens ---\n");
+  printf("--- Test 27: A header without a seal is refused ---\n");
 
   check("create_compacted_27", create_compacted_db(dbpath)==0);
   memset(zeros, 0, sizeof(zeros));
@@ -1777,29 +1791,25 @@ static void test_unsealed_header_still_opens(void){
         corrupt_bytes(dbpath, CS_MANIFEST_SELF_HASH_OFF, zeros,
                       sizeof(zeros))==0);
 
-  check("unsealed_header_opens_clean", open_write_and_probe(dbpath)==0);
+  check("unsealed_header_refused", open_write_and_probe(dbpath)==1);
   dlTestRemoveDb(dbpath);
 }
 
-/* Pre-seal headers are covered by the same bounds check, so they do not keep
-** the destructive path to themselves. */
+/* A header sealed over a bad WAL offset passes the seal and is stopped by
+** the bounds check. */
 static void test_unsealed_header_bounds_checks_wal_offset(void){
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_corr_legacybounds.db";
-  unsigned char zeros[PROLLY_HASH_SIZE];
   unsigned char buf[8];
   off_t before, after;
 
-  printf("--- Test 28: Bounds check covers pre-seal headers ---\n");
+  printf("--- Test 28: Bounds check behind a valid seal ---\n");
 
   check("create_compacted_28", create_compacted_db(dbpath)==0);
   before = file_size(dbpath);
-  memset(zeros, 0, sizeof(zeros));
-  check("unseal_28",
-        corrupt_bytes(dbpath, CS_MANIFEST_SELF_HASH_OFF, zeros,
-                      sizeof(zeros))==0);
   CS_WRITE_I64(buf, (long long)(MANIFEST_SIZE + 32));
   check("corrupt_28",
         corrupt_bytes(dbpath, CS_MANIFEST_WAL_OFFSET_OFF, buf, sizeof(buf))==0);
+  check("reseal_28", reseal_header(dbpath)==0);
 
   check("unsealed_bad_wal_offset_detected", open_write_and_probe(dbpath)==1);
   after = file_size(dbpath);
@@ -1834,6 +1844,7 @@ static void test_index_end_overflow_bounds_wal_offset(void){
   CS_WRITE_I64(buf, (long long)(MANIFEST_SIZE + 32));
   check("corrupt_wal_offset_29",
         corrupt_bytes(dbpath, CS_MANIFEST_WAL_OFFSET_OFF, buf, sizeof(buf))==0);
+  check("reseal_29", reseal_header(dbpath)==0);
 
   check("overflow_index_end_bad_wal_detected", open_write_and_probe(dbpath)==1);
   after = file_size(dbpath);

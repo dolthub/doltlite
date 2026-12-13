@@ -2106,7 +2106,7 @@ cleanup_6114:
 #endif
 
 /* #6116: csReadManifest must enforce INT_MAX bounds on nChunks / nIndexSize
-** and iIndexOffset >= CHUNK_MANIFEST_SIZE on pre-seal legacy offset-0 headers. */
+** and iIndexOffset >= CHUNK_MANIFEST_SIZE on a sealed offset-0 header. */
 static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_6116_legacy_hdr.db";
   u8 aHdr[CHUNK_MANIFEST_SIZE];
@@ -2124,7 +2124,6 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
     memset(aHdr, 0, sizeof(aHdr));
     CS_WRITE_U32(aHdr + CS_MANIFEST_MAGIC_OFF, CHUNK_STORE_MAGIC);
     CS_WRITE_U32(aHdr + CS_MANIFEST_VERSION_OFF, CHUNK_STORE_VERSION);
-    /* Self-hash left all-zero (pre-seal legacy header). */
     if( i==0 ){
       /* nChunks > INT_MAX (would become negative int). */
       CS_WRITE_U32(aHdr + CS_MANIFEST_CHUNK_COUNT_OFF, 0x80000000u);
@@ -2157,6 +2156,7 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
       CS_WRITE_U32(aHdr + CS_MANIFEST_FLAGS_OFF, 1);
     }
 
+    csManifestSeal(aHdr, 0);
     f = fopen(zPath, "wb");
     check("c6116_fopen", f!=0);
     if( f ){
@@ -4079,7 +4079,7 @@ static void testMediumZeroTailCheckpointAndLockVerify(void){
           "INSERT INTO b VALUES(2, randomblob(4200000));", 0, 0, 0);
       check("cp_8mib_insert2", rc==SQLITE_OK);
       check("cp_8mib_cp_at_8_4mb",
-            pDbCs!=0 && pDbCs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC_V3);
+            pDbCs!=0 && pDbCs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC);
       sqlite3_close(db);
       db = 0;
       rc = sqlite3_open(zCpDb, &db);

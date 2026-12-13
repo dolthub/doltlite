@@ -564,11 +564,6 @@ int csManifestHashState(const u8 *aBuf, i64 iOffset){
   blake3_hasher hasher;
   u8 aCopy[CHUNK_MANIFEST_SIZE];
   u8 aHash[PROLLY_HASH_SIZE];
-  int i;
-  for(i=0; i<PROLLY_HASH_SIZE; i++){
-    if( aBuf[CS_MANIFEST_SELF_HASH_OFF+i] ) break;
-  }
-  if( i==PROLLY_HASH_SIZE ) return CS_MANIFEST_HASH_LEGACY;
   memcpy(aCopy, aBuf, CHUNK_MANIFEST_SIZE);
   memset(aCopy + CS_MANIFEST_SELF_HASH_OFF, 0, PROLLY_HASH_SIZE);
   blake3_hasher_init(&hasher);
@@ -712,8 +707,7 @@ static int csReadManifest(ChunkStore *cs, const u8 *pPreRead){
     return SQLITE_NOTADB;
   }
 
-  /* A header with no seal at all still opens. */
-  if( csManifestHashState(aBuf, 0)==CS_MANIFEST_HASH_BAD ){
+  if( csManifestHashState(aBuf, 0)!=CS_MANIFEST_HASH_OK ){
     return SQLITE_CORRUPT;
   }
 

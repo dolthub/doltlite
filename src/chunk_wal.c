@@ -45,9 +45,7 @@ static int csReadCheckpointStamp(
   i64 iOffset, nIndex, iReplay, iCheckpointRoot, iDataEnd = 0;
   int nEntries = 0;
   u32 magic = CS_READ_U32(aManifest + CS_MANIFEST_CHECKPOINT_MAGIC_OFF);
-  if( magic!=CS_WAL_CHECKPOINT_MAGIC_V1 && !CS_CHECKPOINT_IS_TREE(magic) ){
-    return 0;
-  }
+  if( magic!=CS_WAL_CHECKPOINT_MAGIC ) return 0;
   iOffset = CS_READ_I64(aManifest + CS_MANIFEST_CHECKPOINT_OFFSET_OFF);
   nIndex = (i64)CS_READ_U32(aManifest + CS_MANIFEST_CHECKPOINT_SIZE_OFF);
   iReplay = CS_READ_I64(aManifest + CS_MANIFEST_CHECKPOINT_REPLAY_OFF);
@@ -55,21 +53,13 @@ static int csReadCheckpointStamp(
    || iOffset>LARGEST_INT64-CS_WAL_CHUNK_HDR_SIZE-nIndex ){
     return 0;
   }
-  if( magic==CS_WAL_CHECKPOINT_MAGIC_V1 ){
-    if( nIndex%CHUNK_INDEX_ENTRY_SIZE!=0 ) return 0;
-    nEntries = (int)(nIndex/CHUNK_INDEX_ENTRY_SIZE);
-    iDataEnd = iOffset;
-  }else{
-    iDataEnd = CS_READ_I64(aManifest + CS_MANIFEST_CHECKPOINT_DATA_END_OFF);
-    nEntries = (int)CS_READ_U32(aManifest + CS_MANIFEST_CHECKPOINT_COUNT_OFF);
-    if( iDataEnd<pWal->iWalOffset || iDataEnd>iOffset || nEntries<=0 ) return 0;
-    if( magic==CS_WAL_CHECKPOINT_MAGIC_V2
-     ? (nIndex<CS_INDEX_PAGE_HEADER_SIZE || nIndex>CS_INDEX_PAGE_SIZE)
-     : (nIndex<8+CS_INDEX_DIR_RUN_SIZE
-        || nIndex>8+CS_INDEX_MAX_RUNS*CS_INDEX_DIR_RUN_SIZE
-        || (nIndex-8)%CS_INDEX_DIR_RUN_SIZE!=0) ){
-      return 0;
-    }
+  iDataEnd = CS_READ_I64(aManifest + CS_MANIFEST_CHECKPOINT_DATA_END_OFF);
+  nEntries = (int)CS_READ_U32(aManifest + CS_MANIFEST_CHECKPOINT_COUNT_OFF);
+  if( iDataEnd<pWal->iWalOffset || iDataEnd>iOffset || nEntries<=0
+   || nIndex<8+CS_INDEX_DIR_RUN_SIZE
+   || nIndex>8+CS_INDEX_MAX_RUNS*CS_INDEX_DIR_RUN_SIZE
+   || (nIndex-8)%CS_INDEX_DIR_RUN_SIZE!=0 ){
+    return 0;
   }
   iCheckpointRoot = iOffset + CS_WAL_CHUNK_HDR_SIZE + nIndex;
   if( iCheckpointRoot>iRootOffset
@@ -84,31 +74,23 @@ static int csReadCheckpointStamp(
   pWal->iCheckpointDataEnd = iDataEnd;
   pWal->nCheckpointEntries = nEntries;
   pWal->checkpointMagic = magic;
-  if( CS_CHECKPOINT_IS_TREE(magic) ){
-    memcpy(pWal->checkpointHash.data,
-           aManifest + CS_MANIFEST_CHECKPOINT_HASH_OFF,
-           PROLLY_HASH_SIZE);
-  }else{
-    memset(&pWal->checkpointHash, 0, sizeof(pWal->checkpointHash));
-  }
+  memcpy(pWal->checkpointHash.data,
+         aManifest + CS_MANIFEST_CHECKPOINT_HASH_OFF, PROLLY_HASH_SIZE);
   return 1;
 }
 
 void csStampWalCheckpoint(const ChunkStore *cs, u8 *aManifest){
   if( cs->wal.iCheckpointOffset<=0 || cs->wal.nCheckpointIndex<=0
    || cs->wal.iCheckpointReplay<=0
-   || (cs->wal.checkpointMagic!=CS_WAL_CHECKPOINT_MAGIC_V1
-       && !CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic)) ) return;
+   || cs->wal.checkpointMagic!=CS_WAL_CHECKPOINT_MAGIC ) return;
   assert( cs->wal.nCheckpointIndex<=0xffffffffu );
   CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_MAGIC_OFF, cs->wal.checkpointMagic);
   CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_OFFSET_OFF, cs->wal.iCheckpointOffset);
   CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_SIZE_OFF, (u32)cs->wal.nCheckpointIndex);
   CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_REPLAY_OFF, cs->wal.iCheckpointReplay);
-  if( CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic) ){
-    CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_DATA_END_OFF, cs->wal.iCheckpointDataEnd);
-    memcpy(aManifest + CS_MANIFEST_CHECKPOINT_HASH_OFF, cs->wal.checkpointHash.data, PROLLY_HASH_SIZE);
-    CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_COUNT_OFF, (u32)cs->wal.nCheckpointEntries);
-  }
+  CS_WRITE_I64(aManifest + CS_MANIFEST_CHECKPOINT_DATA_END_OFF, cs->wal.iCheckpointDataEnd);
+  memcpy(aManifest + CS_MANIFEST_CHECKPOINT_HASH_OFF, cs->wal.checkpointHash.data, PROLLY_HASH_SIZE);
+  CS_WRITE_U32(aManifest + CS_MANIFEST_CHECKPOINT_COUNT_OFF, (u32)cs->wal.nCheckpointEntries);
 }
 
 static i64 csWalEnvLimit(const char *zName, i64 nDefault){
@@ -349,7 +331,7 @@ int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
   i64 iRoot, iRootEnd, iNext;
 
   *pWritten = 0;
-  nRun = CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic)
+  nRun = cs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC
        ? cs->wal.nCheckpointRun : 0;
   memcpy(aRun, cs->wal.aCheckpointRun, nRun*sizeof(aRun[0]));
   memset(&count, 0, sizeof(count));
@@ -427,7 +409,7 @@ int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
     cs->wal.iCheckpointDataEnd = iDataEnd;
     cs->wal.nCheckpointEntries = (int)nTotal;
     cs->wal.checkpointHash = dir.bodyHash;
-    cs->wal.checkpointMagic = CS_WAL_CHECKPOINT_MAGIC_V3;
+    cs->wal.checkpointMagic = CS_WAL_CHECKPOINT_MAGIC;
     cs->wal.nCheckpointRun = nRun;
     memcpy(cs->wal.aCheckpointRun, aRun, nRun*sizeof(aRun[0]));
     csWalFormatRootRecord(cs, aRoot, iRoot, iDataEnd, iDataEnd, iNext);
@@ -1219,21 +1201,6 @@ int csReplayWalSkipping(ChunkStore *cs, i64 iSkipStart, i64 iSkipEnd, i64 iEnd){
   return csReplayWalFrom(cs, cs->wal.iWalOffset, iSkipStart, iSkipEnd, 0, iEnd, 0);
 }
 
-static int csCheckpointIndexInsert(
-  ChunkIndexEntry *aIndex, int nIndex, const ChunkIndexEntry *pEntry
-){
-  int lo = 0, hi = nIndex;
-  while( lo<hi ){
-    int mid = lo + (hi-lo)/2;
-    if( prollyHashCompare(&aIndex[mid].hash, &pEntry->hash)<0 ) lo = mid + 1;
-    else hi = mid;
-  }
-  if( lo<nIndex && prollyHashCompare(&aIndex[lo].hash, &pEntry->hash)==0 ) return nIndex;
-  memmove(aIndex + lo + 1, aIndex + lo, (nIndex-lo) * sizeof(ChunkIndexEntry));
-  aIndex[lo] = *pEntry;
-  return nIndex + 1;
-}
-
 static int csBufAnyNonZero(const u8 *aBuf, int n){
   int i = 0;
   for( ; i+8<=n; i+=8 ){ u64 w; memcpy(&w, aBuf+i, 8); if( w ) return 1; }
@@ -1357,8 +1324,7 @@ root_scan_done:
 static void csCheckpointSkipRange(
   const WalState *pStamp, i64 *pSkipStart, i64 *pSkipEnd
 ){
-  *pSkipStart = CS_CHECKPOINT_IS_TREE(pStamp->checkpointMagic)
-              ? pStamp->iCheckpointDataEnd : pStamp->iCheckpointOffset;
+  *pSkipStart = pStamp->iCheckpointDataEnd;
   *pSkipEnd = pStamp->iCheckpointReplay;
 }
 
@@ -1436,16 +1402,7 @@ static int csTryLoadTreeWalCheckpoint(
     csCheckpointSkipRange(pStamp, pSkipStart, pSkipEnd);
     return SQLITE_OK;
   }
-  if( pStamp->checkpointMagic==CS_WAL_CHECKPOINT_MAGIC_V2 ){
-    aRun[0].iRootOffset = pStamp->iCheckpointOffset;
-    aRun[0].nRootSize = (int)pStamp->nCheckpointIndex;
-    aRun[0].rootHash = pStamp->checkpointHash;
-    aRun[0].nEntries = pStamp->nCheckpointEntries;
-    aRun[0].iDataEnd = pStamp->iCheckpointDataEnd;
-    nRun = 1; rc = SQLITE_OK;
-  }else{
-    rc = csReadCheckpointDir(cs, pStamp, aRun, &nRun);
-  }
+  rc = csReadCheckpointDir(cs, pStamp, aRun, &nRun);
   for(i=0; rc==SQLITE_OK && i<nRun; i++){
     rc = csVerifyIndexPageChunk(cs, aRun[i].iRootOffset, aRun[i].nRootSize,
                                 &aRun[i].rootHash, 1, 0);
@@ -1481,13 +1438,10 @@ int csTryLoadWalCheckpoint(
   ChunkStore *cs, int *pLoaded, i64 *pSkipStart, i64 *pSkipEnd, i64 iEnd
 ){
   u8 aTail[1 + CHUNK_MANIFEST_SIZE], aRoot[1 + CHUNK_MANIFEST_SIZE];
-  u8 aHeader[CS_WAL_CHUNK_HDR_SIZE], *aBuf = 0;
-  i64 nFile = iEnd, iReplayEnd = iEnd, iTail = 0, iRoot, iRead, nRemain;
+  u8 aHeader[CS_WAL_CHUNK_HDR_SIZE];
+  i64 nFile = iEnd, iReplayEnd = iEnd, iTail = 0, iRoot;
   WalState stamp, rootStamp;
-  ChunkIndexEntry *aIndex = 0, snapshotEntry;
-  ProllyHash bodyHash;
-  blake3_hasher hasher;
-  int nIndex, iEntry = 0, found = 0, bTailZero = 0, rc;
+  int found = 0, bTailZero = 0, rc;
 #if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
   DoltliteFileIdent ident;
   int bHaveIdent = 0;
@@ -1543,15 +1497,11 @@ int csTryLoadWalCheckpoint(
    || rootStamp.nCheckpointIndex!=stamp.nCheckpointIndex
    || rootStamp.iCheckpointReplay!=stamp.iCheckpointReplay
    || rootStamp.checkpointMagic!=stamp.checkpointMagic
-   || (CS_CHECKPOINT_IS_TREE(stamp.checkpointMagic)
-       && (rootStamp.iCheckpointDataEnd!=stamp.iCheckpointDataEnd
-           || rootStamp.nCheckpointEntries!=stamp.nCheckpointEntries
-           || prollyHashCompare(&rootStamp.checkpointHash, &stamp.checkpointHash)!=0))
-   || (CS_CHECKPOINT_IS_TREE(stamp.checkpointMagic)
-       ? (CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)!=stamp.iCheckpointDataEnd
-          || CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)!=stamp.iCheckpointDataEnd)
-       : (CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)<iRoot
-          || CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)!=iRoot))
+   || rootStamp.iCheckpointDataEnd!=stamp.iCheckpointDataEnd
+   || rootStamp.nCheckpointEntries!=stamp.nCheckpointEntries
+   || prollyHashCompare(&rootStamp.checkpointHash, &stamp.checkpointHash)!=0
+   || CS_READ_I64(aRoot+1+CS_MANIFEST_DURABLE_TO_OFF)!=stamp.iCheckpointDataEnd
+   || CS_READ_I64(aRoot+1+CS_MANIFEST_BATCH_START_OFF)!=stamp.iCheckpointDataEnd
    || CS_READ_I64(aRoot+1+CS_MANIFEST_NEXT_OFF_OFF)!=stamp.iCheckpointReplay ){
     return SQLITE_OK;
   }
@@ -1566,78 +1516,15 @@ int csTryLoadWalCheckpoint(
     i64 iTailEnd = MAX(iTail + (i64)sizeof(aTail), stamp.iCheckpointReplay);
     if( iTailEnd <= nFile ) iReplayEnd = iTailEnd;
   }
-  if( CS_CHECKPOINT_IS_TREE(stamp.checkpointMagic) ){
-    rc = csTryLoadTreeWalCheckpoint(cs, aHeader, aRoot, iRoot, iTail, &stamp,
-                                    iReplayEnd, pLoaded, pSkipStart, pSkipEnd);
+  rc = csTryLoadTreeWalCheckpoint(cs, aHeader, aRoot, iRoot, iTail, &stamp,
+                                  iReplayEnd, pLoaded, pSkipStart, pSkipEnd);
 #if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
-    if( rc==SQLITE_OK && *pLoaded && bHaveIdent && ident.bHasLivePeer
-     && (iEnd<0 || iEnd==ident.fileSize) ){
-      csTailCachePublish(cs, &ident, iTail, aTail);
-    }
+  if( rc==SQLITE_OK && *pLoaded && bHaveIdent && ident.bHasLivePeer
+   && (iEnd<0 || iEnd==ident.fileSize) ){
+    csTailCachePublish(cs, &ident, iTail, aTail);
+  }
 #endif
-    return rc;
-  }
-  nIndex = (int)(stamp.nCheckpointIndex / CHUNK_INDEX_ENTRY_SIZE);
-  if( nIndex>=(INT_MAX/(int)sizeof(ChunkIndexEntry)) ) return SQLITE_TOOBIG;
-  aIndex = sqlite3_malloc64(
-      (sqlite3_uint64)(nIndex+1) * sizeof(ChunkIndexEntry));
-  if( !aIndex ) return SQLITE_NOMEM;
-  aBuf = sqlite3_malloc(CS_SCAN_WINDOW);
-  if( !aBuf ){
-    sqlite3_free(aIndex);
-    return SQLITE_NOMEM;
-  }
-
-  blake3_hasher_init(&hasher);
-  iRead = stamp.iCheckpointOffset + CS_WAL_CHUNK_HDR_SIZE;
-  nRemain = stamp.nCheckpointIndex;
-  while( nRemain>0 ){
-    int n = nRemain>(i64)CS_SCAN_WINDOW ? CS_SCAN_WINDOW : (int)nRemain;
-    int i;
-    rc = sqlite3OsRead(cs->file.pFile, aBuf, n, iRead);
-    if( rc!=SQLITE_OK ) goto checkpoint_invalid;
-    blake3_hasher_update(&hasher, aBuf, (size_t)n);
-    for(i=0; i<n; i+=CHUNK_INDEX_ENTRY_SIZE){
-      rc = csDeserializeIndexEntry(aBuf+i, &aIndex[iEntry]);
-      if( rc!=SQLITE_OK ) goto checkpoint_invalid;
-      if( !csIndexEntryInBounds(&aIndex[iEntry], CHUNK_MANIFEST_SIZE,
-                                stamp.iCheckpointOffset)
-       || (iEntry>0
-           && prollyHashCompare(&aIndex[iEntry-1].hash,
-                                &aIndex[iEntry].hash)>=0) ){
-        goto checkpoint_invalid;
-      }
-      iEntry++;
-    }
-    iRead += n;
-    nRemain -= n;
-  }
-  blake3_hasher_finalize(&hasher, bodyHash.data, PROLLY_HASH_SIZE);
-  if( memcmp(bodyHash.data, aHeader+CS_WAL_CHUNK_HASH_OFF,
-             PROLLY_HASH_SIZE)!=0 ){
-    goto checkpoint_invalid;
-  }
-
-  memcpy(snapshotEntry.hash.data, aHeader+CS_WAL_CHUNK_HASH_OFF,
-         PROLLY_HASH_SIZE);
-  snapshotEntry.offset = stamp.iCheckpointOffset + CS_WAL_CHUNK_LEN_OFF;
-  snapshotEntry.size = (int)stamp.nCheckpointIndex;
-  nIndex = csCheckpointIndexInsert(aIndex, nIndex, &snapshotEntry);
-  chunkIndexReplaceEntries(&cs->index, aIndex, nIndex);
-  aIndex = 0;
-  sqlite3_free(aBuf);
-  aBuf = 0;
-  stamp.nCheckpointRun = 0;
-  return csInstallWalCheckpointAndReplay(cs, aRoot, iRoot, iTail, &stamp,
-                                         iReplayEnd, pLoaded);
-
-checkpoint_invalid:
-  sqlite3_free(aIndex);
-  sqlite3_free(aBuf);
-  if( rc!=SQLITE_NOMEM ){
-    csCheckpointSkipRange(&stamp, pSkipStart, pSkipEnd);
-  }
-  return rc==SQLITE_NOMEM ? rc : SQLITE_OK;
+  return rc;
 }
 
 #endif

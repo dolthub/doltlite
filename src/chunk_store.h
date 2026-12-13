@@ -62,7 +62,7 @@
 #define CS_MANIFEST_CHECKPOINT_SIZE_OFF 20
 #define CS_MANIFEST_CHUNK_COUNT_OFF  28
 #define CS_MANIFEST_INDEX_OFFSET_OFF 32
-/* Root commit metadata (zero in legacy / offset-0 header):
+/* Root commit metadata (zero in the offset-0 header):
 **   DURABLE_TO: valid prefix at batch start. Damage below is mid-stream
 **     corruption; at/above every sealed DURABLE_TO is a torn tail.
 **   BATCH_START: first byte of the batch. Without powersafe-overwrite this
@@ -70,8 +70,7 @@
 **   NEXT_OFF: sector-aligned start of the next batch; replay skips the gap.
 **   SELF_HASH: hash of the manifest with this field zeroed plus the root's
 **     file offset. A WAL root with a missing or wrong hash is a torn tail,
-**     not a commit. An all-zero hash on the offset-0 header is a pre-seal
-**     file and still opens. */
+**     not a commit, and a header without it is not a store. */
 #define CS_MANIFEST_DURABLE_TO_OFF   44
 #define CS_MANIFEST_NEXT_OFF_OFF     52
 #define CS_MANIFEST_BATCH_START_OFF  60
@@ -91,20 +90,15 @@
 #define CS_MANIFEST_STORE_ID_OFF 168
 #define CS_STORE_ID_SIZE 16
 
-#define CS_MANIFEST_HASH_LEGACY 0
 #define CS_MANIFEST_HASH_OK     1
 #define CS_MANIFEST_HASH_BAD    2
 
 #define CS_WAL_TAG_CHUNK  0x01
 #define CS_WAL_TAG_ROOT   0x02
-#define CS_WAL_CHECKPOINT_MAGIC_V1 0x31504b43
-#define CS_WAL_CHECKPOINT_MAGIC_V2 0x32504b43
-/* V3 names a directory of up to CS_INDEX_MAX_RUNS page trees instead of one
-** tree, so a checkpoint rewrites only its newest runs. Readers that predate
-** it find no checkpoint and replay the whole WAL. */
-#define CS_WAL_CHECKPOINT_MAGIC_V3 0x33504b43
-#define CS_CHECKPOINT_IS_TREE(m) \
-  ((m)==CS_WAL_CHECKPOINT_MAGIC_V2 || (m)==CS_WAL_CHECKPOINT_MAGIC_V3)
+/* A checkpoint names a directory of up to CS_INDEX_MAX_RUNS page trees, so
+** it rewrites only its newest runs. A stamp with any other magic is no
+** checkpoint, and the whole WAL is replayed. */
+#define CS_WAL_CHECKPOINT_MAGIC 0x33504b43
 #define CS_INDEX_DIR_MAGIC 0x52444943
 #define CS_INDEX_DIR_RUN_SIZE (8+4+PROLLY_HASH_SIZE+4+8)
 /* A checkpoint folds in its newest remaining run while that run holds at

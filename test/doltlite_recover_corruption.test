@@ -429,8 +429,7 @@ do_test doltlite_recover_corruption-6.4 {
   set res
 } {25 3 ok}
 
-# A legacy header carries no seal; its WAL offset is still bounded by the
-# file size.
+# A header without its seal is refused, whatever else it says.
 proc wrBytes {file off bytes} {
   set f [open $file r+]
   fconfigure $f -translation binary

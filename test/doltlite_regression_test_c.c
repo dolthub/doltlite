@@ -24329,7 +24329,7 @@ static void run_wal_checkpoint_fallback_restores_manifest(void){
   if( cs ){
     ckptRefsHash = cs->refs.refsHash;
     check("wal_ckpt_fb: tree checkpoint written",
-          CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic));
+          (cs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC));
     check("wal_ckpt_fb: checkpoint advances refsHash",
           prollyHashCompare(&ckptRefsHash, &baseRefsHash)!=0);
     for(i=0; i<cs->staging.nRecent; i++){
@@ -24394,7 +24394,7 @@ static void run_wal_checkpoint_fallback_restores_manifest(void){
         "INSERT INTO t SELECT x, randomblob(4096) FROM cnt;");
     check("wal_ckpt_fb: multi-level insert", rc==SQLITE_OK);
     cs = doltliteGetChunkStore(db);
-    if( cs && CS_CHECKPOINT_IS_TREE(cs->wal.checkpointMagic)
+    if( cs && (cs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC)
      && cs->wal.nCheckpointRun>0 ){
       const ChunkIndexRun *pLast = &cs->wal.aCheckpointRun[cs->wal.nCheckpointRun-1];
       if( pLast->iRootOffset > pLast->iDataEnd ){

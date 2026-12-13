@@ -869,7 +869,6 @@ static int cacheKeepPrefixes(ProllyCache *cache, ProllyCacheEntry *pEntry){
     return 0;
   }
   nBasePrefix = pNode->nValuePrefix ? PROLLY_NODE_VALUE_PREFIX/2
-              : nAverage>=4096 ? PROLLY_NODE_VALUE_PREFIX
               : nAverage>=512 ? 32 : 16;
   /* A write scan drops the text key below instead of sharing a raw prefix.
   ** The shorter slot then reaches the column that scan reads next. */
@@ -1038,8 +1037,7 @@ i64 prollyCacheCompactBytes(const ProllyNode *pNode){
   if( nAverage>=128 && nAverage<=1024 ){
     nCompact = nHead + 4 + PROLLY_CACHE_SHARED_PREFIX;
   }else{
-    nPrefix = nAverage>=4096 ? PROLLY_NODE_VALUE_PREFIX
-            : nAverage>=512 ? 32 : 16;
+    nPrefix = nAverage>=512 ? 32 : 16;
     if( nAverage<PROLLY_CACHE_WIDE_VALUE
      && (pNode->flags & PROLLY_NODE_BLOBKEY) ) nPrefix = 16;
     nCompact = nHead + (i64)pNode->nItems*(nPrefix

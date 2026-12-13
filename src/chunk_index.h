@@ -117,7 +117,6 @@ int csMaterializeIndex(struct ChunkStore *cs);
 int csSearchIndex(const ChunkIndexEntry *aIdx, int nIdx, const ProllyHash *pHash);
 int csIndexEntryCmp(const void *a, const void *b);
 int csMergeIndex(struct ChunkStore *cs, ChunkIndexEntry **ppMerged, int *pnMerged);
-int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e);
 int csVerifyIndexPageChunk(struct ChunkStore *cs, i64 iOffset, int nBody,
                            const ProllyHash *pHash, int bCheckShape, u8 *aOut);
 

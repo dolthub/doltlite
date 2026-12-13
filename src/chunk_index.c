@@ -501,7 +501,7 @@ int csSearchIndex(
   return -1;
 }
 
-int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e){
+static int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e){
   u32 sz = CS_READ_U32(aBuf + PROLLY_HASH_SIZE + 8);
   if( sz > (u32)0x7fffffff ) return SQLITE_CORRUPT;
   memcpy(e->hash.data, aBuf, PROLLY_HASH_SIZE);
