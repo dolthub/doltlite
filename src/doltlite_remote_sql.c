@@ -14,6 +14,7 @@
 #include "doltlite_cmd.h"
 #include "doltlite_creds.h"
 #include "doltlite_remote_sql_int.h"
+#include "doltlite_remote_int.h"
 #include "prolly_btree_int.h"
 #include <string.h>
 
@@ -1306,5 +1307,17 @@ int doltliteCredsModuleRegister(sqlite3 *db){
 }
 
 #endif
+
+int remoteLoadRefsView(const u8 *pData, int nData, ChunkStore *pRefs){
+  memset(pRefs, 0, sizeof(*pRefs));
+  if( !pData || nData<=0 ) return SQLITE_NOTFOUND;
+  return chunkStoreLoadRefsFromBlob(pRefs, pData, nData);
+}
+
+const char *remoteScopedTagName(const char *zRef){
+  int nPrefix = (int)sizeof(REMOTE_TAG_SCOPE_PREFIX) - 1;
+  if( !zRef || strncmp(zRef, REMOTE_TAG_SCOPE_PREFIX, nPrefix)!=0 ) return 0;
+  return zRef[nPrefix] ? zRef + nPrefix : 0;
+}
 
 #endif

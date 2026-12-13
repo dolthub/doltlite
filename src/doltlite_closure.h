@@ -20,6 +20,11 @@
 int doltliteClosureBuild(ChunkStore *cs, ProllyCache *pCache,
                          DoltliteCommit *c);
 
+/* SQLITE_CORRUPT unless the commit's height and closure are what its parents
+** give it. Nothing is written, so this serves for a commit that came from
+** elsewhere. */
+int doltliteClosureVerifyChunk(ChunkStore *cs, const u8 *pData, int nData);
+
 #define DOLTLITE_CLOSURE_UNKNOWN 0
 #define DOLTLITE_CLOSURE_NO      1
 #define DOLTLITE_CLOSURE_YES     2

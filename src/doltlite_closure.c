@@ -150,6 +150,123 @@ static int closureHas(
   return rc;
 }
 
+typedef struct ClosureParent ClosureParent;
+struct ClosureParent {
+  ProllyHash closure;
+  u8 aKey[CLOSURE_KEY_SIZE];
+};
+
+/* Every key pTo adds to pFrom is one of the parents or in a later parent's
+** closure when bFromChild, and in pChild otherwise. */
+static int closureAddsAllowed(
+  ChunkStore *cs, ProllyCache *pCache,
+  const ProllyHash *pFrom, const ProllyHash *pTo,
+  const ClosureParent *aPar, int nPar, const ProllyHash *pChild,
+  int bFromChild, int *pOk
+){
+  ProllyDiffIter iter;
+  ProllyDiffChange *pChange = 0;
+  int rc;
+  if( prollyHashCompare(pFrom, pTo)==0 ) return SQLITE_OK;
+  rc = prollyDiffIterOpen(&iter, cs, pCache, pFrom, pTo,
+                          CLOSURE_FLAGS, CLOSURE_FLAGS);
+  if( rc!=SQLITE_OK ) return rc;
+  while( *pOk && (rc = prollyDiffIterStep(&iter, &pChange))==SQLITE_ROW
+      && pChange ){
+    int has = 0, i;
+    if( pChange->type!=PROLLY_DIFF_ADD ){
+      if( bFromChild ) *pOk = 0;
+      continue;
+    }
+    if( pChange->nKey!=CLOSURE_KEY_SIZE ){
+      *pOk = 0;
+    }else if( !bFromChild ){
+      rc = closureHas(cs, pCache, pChild, pChange->pKey, &has);
+      if( rc!=SQLITE_OK ) break;
+      *pOk = has;
+    }else{
+      for(i=0; i<nPar && !has; i++){
+        has = memcmp(pChange->pKey, aPar[i].aKey, CLOSURE_KEY_SIZE)==0;
+      }
+      for(i=1; i<nPar && !has && rc==SQLITE_OK; i++){
+        rc = closureHas(cs, pCache, &aPar[i].closure, pChange->pKey, &has);
+      }
+      if( rc!=SQLITE_OK ) break;
+      *pOk = has;
+    }
+  }
+  prollyDiffIterClose(&iter);
+  return rc==SQLITE_ROW || rc==SQLITE_DONE ? SQLITE_OK : rc;
+}
+
+static int doltliteClosureVerify(
+  ChunkStore *cs, const DoltliteCommit *c, int *pOk
+){
+  ProllyCache cache;
+  ClosureParent *aPar;
+  i64 height = 1;
+  int nPar = doltliteCommitParentCount(c);
+  int bAll = 1, i, rc = SQLITE_OK;
+
+  /* A commit without a closure answers nothing, so it has nothing to forge. */
+  *pOk = !c->bClosure;
+  if( !c->bClosure ) return SQLITE_OK;
+  if( nPar==0 ){
+    *pOk = c->height==1 && prollyHashIsEmpty(&c->closure);
+    return SQLITE_OK;
+  }
+  aPar = sqlite3_malloc64((sqlite3_uint64)nPar * sizeof(*aPar));
+  if( !aPar ) return SQLITE_NOMEM;
+  for(i=0; i<nPar && rc==SQLITE_OK; i++){
+    const ProllyHash *pParent = doltliteCommitParentHash(c, i);
+    DoltliteCommit parent;
+    rc = closureLoad(cs, pParent, &parent);
+    if( rc!=SQLITE_OK ) break;
+    if( !parent.bClosure ) bAll = 0;
+    if( parent.height>=height && parent.height<LARGEST_INT64 ){
+      height = parent.height + 1;
+    }
+    aPar[i].closure = parent.closure;
+    closureKey(parent.height, pParent, aPar[i].aKey);
+    doltliteCommitClear(&parent);
+  }
+  if( rc!=SQLITE_OK || !bAll || c->height!=height ){
+    sqlite3_free(aPar);
+    return rc;
+  }
+  rc = prollyCacheInit(&cache, CLOSURE_CACHE_BYTES);
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(aPar);
+    return rc;
+  }
+  *pOk = 1;
+  for(i=0; i<nPar && rc==SQLITE_OK && *pOk; i++){
+    rc = closureHas(cs, &cache, &c->closure, aPar[i].aKey, pOk);
+  }
+  if( rc==SQLITE_OK && *pOk ){
+    rc = closureAddsAllowed(cs, &cache, &aPar[0].closure, &c->closure,
+                            aPar, nPar, 0, 1, pOk);
+  }
+  for(i=1; i<nPar && rc==SQLITE_OK && *pOk; i++){
+    rc = closureAddsAllowed(cs, &cache, &aPar[0].closure, &aPar[i].closure,
+                            0, 0, &c->closure, 0, pOk);
+  }
+  prollyCacheFree(&cache);
+  sqlite3_free(aPar);
+  if( rc!=SQLITE_OK ) *pOk = 0;
+  return rc;
+}
+
+int doltliteClosureVerifyChunk(ChunkStore *cs, const u8 *pData, int nData){
+  DoltliteCommit commit;
+  int ok = 0;
+  int rc = doltliteCommitDeserialize(pData, nData, &commit);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = doltliteClosureVerify(cs, &commit, &ok);
+  doltliteCommitClear(&commit);
+  return rc==SQLITE_OK && !ok ? SQLITE_CORRUPT : rc;
+}
+
 int doltliteClosureReachable(
   sqlite3 *db, const ProllyHash *pHead, const ProllyHash *pTarget,
   int *peAnswer
@@ -241,7 +358,7 @@ static int closureHasSecondBest(
       rc = SQLITE_CORRUPT;
       break;
     }
-    if( memcmp(pChange->pKey, aBest, CLOSURE_KEY_SIZE)>=0 ) continue;
+    if( memcmp(pChange->pKey, aBest, CLOSURE_KEY_SIZE)>=0 ) break;
     rc = closureHas(cs, pCache, pOther, pChange->pKey, &has);
     if( rc!=SQLITE_OK ) break;
     if( has ){

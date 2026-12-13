@@ -3,6 +3,7 @@
 #include "doltlite_commit.h"
 #include "doltlite_remote.h"
 #include "doltlite_remote_int.h"
+#include "doltlite_closure.h"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -252,6 +253,63 @@ static void testLeafSlotDoesNotHideWalk(void){
   chunkStoreClose(&store);
 }
 
+static int putCommit(
+  ChunkStore *pStore, DoltliteCommit *pCommit, const ProllyHash *pParent,
+  int bBuild, ProllyHash *pOut
+){
+  u8 *p = 0;
+  int n = 0;
+  int rc = SQLITE_OK;
+  pCommit->nParents = pParent ? 1 : 0;
+  if( pParent ) pCommit->aParents[0] = *pParent;
+  if( bBuild ) rc = doltliteClosureBuild(pStore, 0, pCommit);
+  if( rc==SQLITE_OK ) rc = doltliteCommitSerialize(pCommit, &p, &n);
+  if( rc==SQLITE_OK ) rc = chunkStorePut(pStore, p, n, pOut);
+  sqlite3_free(p);
+  return rc;
+}
+
+static void testForgedClosure(void){
+  ChunkStore store;
+  DoltliteCommit c;
+  ProllyHash root, mid, tip, forged, rootClosure;
+  int rc;
+
+  memset(&store, 0, sizeof(store));
+  rc = chunkStoreOpen(&store, sqlite3_vfs_find(0), ":memory:",
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB);
+  check("closure: open store", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+  memset(&c, 0, sizeof(c));
+  c.timestamp = 1;
+  c.zName = "n";
+  c.zEmail = "e";
+  c.zMessage = "m";
+  rc = putCommit(&store, &c, 0, 1, &root);
+  if( rc==SQLITE_OK ) rc = putCommit(&store, &c, &root, 1, &mid);
+  rootClosure = c.closure;
+  if( rc==SQLITE_OK ) rc = putCommit(&store, &c, &mid, 1, &tip);
+  check("closure: build history", rc==SQLITE_OK && c.bClosure && c.height==3);
+  rc = remoteValidateGraphEx(&store, &tip, 1, 0, 0, 0);
+  check("closure: built history is accepted", rc==SQLITE_OK);
+
+  c.zMessage = "forged closure";
+  c.closure = rootClosure;
+  rc = putCommit(&store, &c, &mid, 0, &forged);
+  check("closure: store forged closure", rc==SQLITE_OK);
+  rc = remoteValidateGraphEx(&store, &forged, 1, 0, 0, 0);
+  check("closure: one that omits an ancestor is refused", rc==SQLITE_CORRUPT);
+
+  c.zMessage = "forged height";
+  rc = putCommit(&store, &c, &mid, 1, &forged);
+  c.height = 9;
+  if( rc==SQLITE_OK ) rc = putCommit(&store, &c, &mid, 0, &forged);
+  check("closure: store forged height", rc==SQLITE_OK);
+  rc = remoteValidateGraphEx(&store, &forged, 1, 0, 0, 0);
+  check("closure: a wrong height is refused", rc==SQLITE_CORRUPT);
+  chunkStoreClose(&store);
+}
+
 static void putLength(u8 *p, int n){
   p[0] = (u8)(n & 0xff);
   p[1] = (u8)((n >> 8) & 0xff);
@@ -287,6 +345,7 @@ int main(void){
   testMissingChunks(pCommit, nCommit, &actual);
   testVerifyingDestination(pCommit, nCommit, &actual);
   testLeafSlotDoesNotHideWalk();
+  testForgedClosure();
   wrong = actual;
   wrong.data[0] ^= 0xff;
 
