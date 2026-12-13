@@ -966,4 +966,32 @@ void doltliteAdoptRollbackBaseline(
   btreeStoreCommittedFromCurrent(pBtree, pCatalogHash);
 }
 
+int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db){
+  Btree *pBtree;
+  int rc = SQLITE_OK;
+  int target;
+
+  if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
+  pBtree = db->aDb[0].pBt;
+  if( pBtree->bCommandTxn ) pBtree->bCommandWritesRows = 1;
+  /* Explicit txn: take a read first so a stale snapshot refuses the upgrade.
+  ** Autocommit: begin the write directly (the read would stick BUSY forever). */
+  if( pBtree->inTrans==TRANS_NONE && !db->autoCommit ){
+    rc = sqlite3BtreeBeginTrans(pBtree, 0, 0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( pBtree->inTrans!=TRANS_WRITE ){
+    rc = sqlite3BtreeBeginTrans(pBtree, 2, 0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+
+  /* VC writes may skip SQL tables; mirror the savepoint stack first. */
+  target = db->nSavepoint;
+  while( pBtree->nSavepoint < target ){
+    rc = pushSavepoint(pBtree, 0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  return SQLITE_OK;
+}
+
 #endif /* DOLTLITE_PROLLY */

@@ -772,21 +772,9 @@ static int trimTrailingAbsentFieldsZeroTail(
   hdrBytes = sqlite3GetVarint(pIn, &hdrSize);
   if( hdrSize<(u64)hdrBytes || hdrSize>(u64)nIn ) return SQLITE_OK;
   for(i=hdrBytes; i<(int)hdrSize; nField++){
-    iLast = i;
     i += sqlite3GetVarint(pIn+i, &st);
   }
   if( i!=(int)hdrSize ) return SQLITE_OK;
-  /* The run is the tail of the last field, which may itself be a default. */
-  nHave = st<=0x7fffffff ? (i64)sqlite3VdbeSerialTypeLen((u32)st) - nZero : -1;
-  if( nField>1 && nHave>=0 && nHave<=nIn-(i64)hdrSize ){
-    int bAbsent = 0;
-    int rc = fieldIsAbsentValue(db, pTab, 1, pCache, nField-1, (u32)st,
-                                pIn+nIn-nHave, nZero, &bAbsent);
-    if( rc!=SQLITE_OK || !bAbsent ) return rc;
-    *pbZeroGone = 1;
-    return rebuildTrimmedRecord(pIn, hdrBytes, (int)hdrSize, iLast-hdrBytes,
-                                nIn-(int)hdrSize-(int)nHave, ppOut, pnOut);
-  }
   nKeep = nField;
   iEnd = (int)hdrSize;
   while( nKeep>1 && sqlite3VdbeSerialTypeLen(pIn[iEnd-1])==0
@@ -799,7 +787,24 @@ static int trimTrailingAbsentFieldsZeroTail(
     nKeep--;
     iEnd--;
   }
-  if( nKeep==nField ) return SQLITE_OK;
+  /* The run is the tail of the last field left, which may be a default. */
+  for(i=hdrBytes, nField=0; nField<nKeep; nField++){
+    iLast = i;
+    i += sqlite3GetVarint(pIn+i, &st);
+  }
+  nHave = st<=0x7fffffff ? (i64)sqlite3VdbeSerialTypeLen((u32)st) - nZero : -1;
+  if( nKeep>1 && nHave>=0 && nHave<=nIn-(i64)hdrSize ){
+    int bAbsent = 0;
+    int rc = fieldIsAbsentValue(db, pTab, 1, pCache, nKeep-1, (u32)st,
+                                pIn+nIn-nHave, nZero, &bAbsent);
+    if( rc!=SQLITE_OK ) return rc;
+    if( bAbsent ){
+      *pbZeroGone = 1;
+      return rebuildTrimmedRecord(pIn, hdrBytes, (int)hdrSize, iLast-hdrBytes,
+                                  nIn-(int)hdrSize-(int)nHave, ppOut, pnOut);
+    }
+  }
+  if( iEnd==(int)hdrSize ) return SQLITE_OK;
   return rebuildTrimmedRecord(pIn, hdrBytes, (int)hdrSize,
                               iEnd - hdrBytes, nIn - (int)hdrSize,
                               ppOut, pnOut);
@@ -1278,34 +1283,6 @@ int doltliteApplyRawRowMutations(
   for(i=0; i<nIdx; i++) prollyMutMapFree(&aIdx[i].mm);
   sqlite3_free(aIdx);
   return rc;
-}
-
-int doltliteEnsureWriteTxnAndSavepoints(sqlite3 *db){
-  Btree *pBtree;
-  int rc = SQLITE_OK;
-  int target;
-
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
-  pBtree = db->aDb[0].pBt;
-  if( pBtree->bCommandTxn ) pBtree->bCommandWritesRows = 1;
-  /* Explicit txn: take a read first so a stale snapshot refuses the upgrade.
-  ** Autocommit: begin the write directly (the read would stick BUSY forever). */
-  if( pBtree->inTrans==TRANS_NONE && !db->autoCommit ){
-    rc = sqlite3BtreeBeginTrans(pBtree, 0, 0);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  if( pBtree->inTrans!=TRANS_WRITE ){
-    rc = sqlite3BtreeBeginTrans(pBtree, 2, 0);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-
-  /* VC writes may skip SQL tables; mirror the savepoint stack first. */
-  target = db->nSavepoint;
-  while( pBtree->nSavepoint < target ){
-    rc = pushSavepoint(pBtree, 0);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  return SQLITE_OK;
 }
 
 #endif /* DOLTLITE_PROLLY */

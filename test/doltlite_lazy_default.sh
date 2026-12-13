@@ -246,14 +246,15 @@ check "a_clone_reads_the_default" "1|a|7
 DB="$TMPROOT/z.db"
 DB2="$TMPROOT/z2.db"
 for d in "$DB" "$DB2"; do
-  "$DOLTLITE" "$d" "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT DEFAULT 7, b BLOB DEFAULT x'00000000');" >/dev/null 2>&1
+  "$DOLTLITE" "$d" "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT DEFAULT 7, b BLOB DEFAULT x'00000000', c);" >/dev/null 2>&1
 done
-"$DOLTLITE" "$DB" "INSERT INTO t VALUES(1, 7, zeroblob(4)), (2, 8, zeroblob(4)), (3, 7, zeroblob(5)); SELECT dolt_commit('-Am','zeros');" >/dev/null 2>&1
-"$DOLTLITE" "$DB2" "INSERT INTO t VALUES(1, 7, x'00000000'), (2, 8, x'00000000'), (3, 7, x'0000000000'); SELECT dolt_commit('-Am','literal');" >/dev/null 2>&1
+"$DOLTLITE" "$DB" "INSERT INTO t VALUES(1, 7, zeroblob(4), NULL), (2, 8, zeroblob(4), NULL), (3, 7, zeroblob(5), NULL), (4, 7, zeroblob(4), 'c'); SELECT dolt_commit('-Am','zeros');" >/dev/null 2>&1
+"$DOLTLITE" "$DB2" "INSERT INTO t VALUES(1, 7, x'00000000', NULL), (2, 8, x'00000000', NULL), (3, 7, x'0000000000', NULL), (4, 7, x'00000000', 'c'); SELECT dolt_commit('-Am','literal');" >/dev/null 2>&1
 check "a_run_of_zeros_equal_to_the_default_hashes_as_the_default" "$(hashof "$DB2")" "$(hashof "$DB")"
-check "a_run_of_zeros_reads_back" "1|7|00000000
-2|8|00000000
-3|7|0000000000" "$("$DOLTLITE" "$DB" "SELECT id, n, hex(b) FROM t ORDER BY id;" 2>&1)"
+check "a_run_of_zeros_reads_back" "1|7|00000000|
+2|8|00000000|
+3|7|0000000000|
+4|7|00000000|c" "$("$DOLTLITE" "$DB" "SELECT id, n, hex(b), c FROM t ORDER BY id;" 2>&1)"
 
 # A rename and a new default in one commit still changes what the rows read as.
 DB="$TMPROOT/rn.db"
