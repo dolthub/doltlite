@@ -131,6 +131,47 @@ static void testSignatureAndPayload(void){
   sqlite3_free(payload);
 }
 
+/* An extension this reader does not know is still part of the record: what
+** was signed includes it, and writing the commit back keeps it. */
+static void testUnknownExtensionKept(void){
+  DoltliteCommit in, out;
+  u8 *buf = 0, *ext = 0, *back = 0, *payload = 0;
+  int n = 0, nBack = 0, nPayload = 0, nBare, rc;
+  static u8 aSig[] = "sig";
+  static const u8 aExt[] = {0x82, 3, 0, 0, 0, 'x', 'y', 'z'};
+  memset(&in, 0, sizeof(in));
+  memset(&out, 0, sizeof(out));
+  in.timestamp = 7;
+  in.zName = "a"; in.zEmail = "b"; in.zMessage = "c";
+  in.aSignature = aSig;
+  in.nSignature = (int)sizeof(aSig);
+  rc = doltliteCommitSerialize(&in, &buf, &n);
+  nBare = n - 5 - (int)sizeof(aSig);
+  ext = malloc(n + sizeof(aExt));
+  if( rc==SQLITE_OK ){
+    memcpy(ext, buf, n);
+    memcpy(ext+n, aExt, sizeof(aExt));
+    rc = doltliteCommitDeserialize(ext, n+(int)sizeof(aExt), &out);
+  }
+  if( rc==SQLITE_OK ) rc = doltliteCommitSerialize(&out, &back, &nBack);
+  if( rc==SQLITE_OK ) rc = doltliteCommitSignedPayload(&out, &payload, &nPayload);
+  if( rc!=SQLITE_OK
+   || nBack!=n+(int)sizeof(aExt) || memcmp(back, ext, nBack)!=0
+   || nPayload!=nBare+(int)sizeof(aExt)
+   || memcmp(payload, ext, nBare)!=0
+   || memcmp(payload+nBare, aExt, sizeof(aExt))!=0 ){
+    fprintf(stderr, "FAIL unknown extension kept: rc=%d\n", rc);
+    failures++;
+  }else{
+    printf("ok unknown extension kept\n");
+  }
+  doltliteCommitClear(&out);
+  free(ext);
+  sqlite3_free(buf);
+  sqlite3_free(back);
+  sqlite3_free(payload);
+}
+
 /* The closure field round-trips, is part of what a signature covers, and is
 ** refused when it disagrees with the parent list. */
 static void testClosure(void){
@@ -223,6 +264,7 @@ int main(void){
   testValidRoundTrip();
   testSignatureAndPayload();
   testClosure();
+  testUnknownExtensionKept();
   testTrailingByte();
 
   /* Truncated after a non-empty name: the email length prefix would be read

@@ -41,6 +41,10 @@ struct DoltliteCommit {
   int nParents;
   u8 *aSignature;
   int nSignature;
+  /* Extensions this reader does not know, as stored. They sort after the
+  ** ones it does, and a signature covers them. */
+  u8 *aExtra;
+  int nExtra;
   /* See doltlite_closure.h. An empty closure is a commit with no parents. */
   i64 height;
   ProllyHash closure;

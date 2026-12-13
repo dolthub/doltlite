@@ -48,6 +48,7 @@ static int commitSerialize(const DoltliteCommit *c, int bSign, u8 **ppOut, int *
   if( nSig<0 || nSig > 0x100000 ) return SQLITE_TOOBIG;
   if( nSig>0 ) sz += 5 + nSig;
   if( c->bClosure ) sz += 5 + DOLTLITE_COMMIT_CLOSURE_SIZE;
+  if( c->nExtra>0 ) sz += c->nExtra;
   buf = sqlite3_malloc(sz);
   if( !buf ) return SQLITE_NOMEM;
   p = buf;
@@ -101,6 +102,7 @@ static int commitSerialize(const DoltliteCommit *c, int bSign, u8 **ppOut, int *
     p += 4;
     memcpy(p, c->aSignature, nSig); p += nSig;
   }
+  if( c->nExtra>0 ){ memcpy(p, c->aExtra, c->nExtra); p += c->nExtra; }
 
   *ppOut = buf;
   *pnOut = (int)(p - buf);
@@ -213,6 +215,12 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
         memcpy(c->aSignature, p, nExt);
         c->nSignature = (int)nExt;
       }
+      if( tag>DOLTLITE_COMMIT_EXT_SIGNATURE && !c->aExtra ){
+        c->nExtra = (int)(data + nData - (p - 5));
+        c->aExtra = sqlite3_malloc(c->nExtra);
+        if( !c->aExtra ){ doltliteCommitClear(c); return SQLITE_NOMEM; }
+        memcpy(c->aExtra, p - 5, c->nExtra);
+      }
       p += nExt;
     }
   }
@@ -225,8 +233,11 @@ void doltliteCommitClear(DoltliteCommit *c){
   sqlite3_free(c->zEmail);
   sqlite3_free(c->zMessage);
   sqlite3_free(c->aSignature);
+  sqlite3_free(c->aExtra);
   c->aSignature = 0;
   c->nSignature = 0;
+  c->aExtra = 0;
+  c->nExtra = 0;
   c->zName = 0;
   c->zEmail = 0;
   c->zMessage = 0;
