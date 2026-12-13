@@ -16,7 +16,7 @@
 #   DEBUG_MEMDEBUG_SKIP_BUILD=1     Reuse an already-built build_dir
 #   DEBUG_MEMDEBUG_JOBS=<n>         Parallel build/test workers
 #   DEBUG_MEMDEBUG_TCL_BUCKETS=...  Space-separated regression buckets
-#   DEBUG_MEMDEBUG_TCL_TIMEOUT=<s>  Per-suite testfixture timeout (default: 300)
+#   DEBUG_MEMDEBUG_TCL_TIMEOUT=<s>  Per-suite testfixture timeout (default: 900)
 #   DEBUG_MEMDEBUG_SKIP_FUZZCHECK=1 Skip fuzzcheck stage
 #   DEBUG_MEMDEBUG_SKIP_C=1         Skip native C tests stage
 #   DEBUG_MEMDEBUG_SKIP_TCL=1       Skip TCL buckets stage
@@ -28,7 +28,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="${1:-$REPO_ROOT/build-debug-memdebug}"
 JOBS="${DEBUG_MEMDEBUG_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
 TCL_BUCKETS="${DEBUG_MEMDEBUG_TCL_BUCKETS:-core-sql ddl-schema ported storage}"
-TCL_TIMEOUT="${DEBUG_MEMDEBUG_TCL_TIMEOUT:-300}"
+TCL_TIMEOUT="${DEBUG_MEMDEBUG_TCL_TIMEOUT:-900}"
 
 # SQLITE_DEBUG=1 / SQLITE_MEMDEBUG=1 TCL suite exclusions:
 #   - sqllimits1: 1GB allocations exceed 300s under memsys2 poison-fill
