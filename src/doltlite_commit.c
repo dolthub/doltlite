@@ -147,9 +147,10 @@ int doltliteCommitDeserialize(const u8 *data, int nData, DoltliteCommit *c){
   {
     i64 ms = DLC_GET_I64(p);
     i64 sec = ms/1000;
-    if( ms%1000<0 ) sec--;
+    int rem = (int)(ms%1000);
+    if( rem<0 ){ sec--; rem += 1000; }
     c->timestamp = sec;
-    c->iMillis = (int)(ms - sec*1000);
+    c->iMillis = rem;
     p += 8;
   }
 
