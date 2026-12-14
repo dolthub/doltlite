@@ -11,12 +11,12 @@ static SQLITE_INLINE int cursorHasHintInline(const BtCursor *pCur, unsigned int 
 }
 
 static SQLITE_INLINE void cursorClearMergeStateInline(BtCursor *pCur){
-  if( pCur->mmIdx!=-1 || pCur->mmPhysIdx!=-1 || pCur->mmActive
-   || pCur->mmPhysActive || pCur->mmExactMiss || pCur->deferredTreeSeek
-   || pCur->deferredMergedSeek || pCur->mergeStepDir
-   || pCur->mergeSrc!=MERGE_SRC_TREE || (pCur->curFlags & BTCF_AtLast)!=0 ){
-    clearMergeCursorState(pCur);
-  }
+  pCur->mmIdx = -1; pCur->mmPhysIdx = -1;
+  pCur->mmActive = 0; pCur->mmPhysActive = 0;
+  pCur->mmExactMiss = 0; pCur->mmMissHashSlot = -1;
+  pCur->deferredTreeSeek = 0; pCur->deferredMergedSeek = 0;
+  pCur->mergeSrc = MERGE_SRC_TREE; pCur->mergeStepDir = 0;
+  pCur->curFlags &= ~BTCF_AtLast;
 }
 
 /* Cache the current tree payload after CLEAR_CACHED_PAYLOAD(pCur). */
@@ -1143,7 +1143,7 @@ static int indexMovetoTryExactTree(
 ){
   int rc;
   *pDone = 0;
-  if( exactOnly && (isDeleted
+  if( exactOnly && (isDeleted || prollyHashIsEmpty(&pCur->pCur.root)
       || (bCheckAboveRoot && keyAboveLoadedRoot(pCur, pSortKey, nSortKey))) ){
     if( !isDeleted ) prollyRecordTableProbeMissBlob(pCur, pTE, pSortKey, nSortKey);
     pCur->eState = CURSOR_INVALID; *pRes = -1; *pDone = 1;

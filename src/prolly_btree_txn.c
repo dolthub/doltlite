@@ -246,29 +246,25 @@ static int btreeBeginWriteTrans(Btree *p, BtShared *pBt){
 int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
   BtShared *pBt = p->pBt;
   int rc;
-  doltliteBtreeSyncPresence(p);
-  p->bBeginTransBranchMissing = 0;
-  p->bReadBranchMissing = 0;
-  if( pSchemaVersion ){
-    *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
+  if( p->inTrans==TRANS_WRITE && p->bPresenceSynced && !p->bDeferredOpen
+   && !pBt->pStore->notADatabase && !p->bCommandTxn ){
+    p->bBeginTransBranchMissing = 0; p->bReadBranchMissing = 0;
+    if( pSchemaVersion ) *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
+    return SQLITE_OK;
   }
-  /* A restored byte does not change the file size. Reload before the
-  ** not-a-database refusal so the repaired image is the one we judge. */
+  doltliteBtreeSyncPresence(p);
+  p->bBeginTransBranchMissing = 0; p->bReadBranchMissing = 0;
+  if( pSchemaVersion ) *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
   if( pBt->pStore->bDamageFinger && p->inTrans==TRANS_NONE ){
     rc = btreeRefreshFromDisk(p);
     if( rc!=SQLITE_OK ) return rc;
-    if( pSchemaVersion ){
-      *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
-    }
+    if( pSchemaVersion ) *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
   }
-  /* Open succeeds on garbage (stock timing); first use is SQLITE_NOTADB. */
   if( pBt->pStore->notADatabase ) return SQLITE_NOTADB;
   if( p->bDeferredOpen ){
     rc = doltliteBtreeHydrateDeferred(p);
     if( rc!=SQLITE_OK ) return rc;
-    if( pSchemaVersion ){
-      *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
-    }
+    if( pSchemaVersion ) *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
   }
   if( p->inTrans==TRANS_WRITE ){
     if( p->bCommandTxn && p->db && !p->db->autoCommit ){
@@ -333,20 +329,21 @@ int prollyBtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
   return SQLITE_OK;
 }
 int sqlite3BtreeBeginTrans(Btree *p, int wrFlag, int *pSchemaVersion){
-  if( wrFlag && p && p->db && p->db->nDb>0 && p->db->aDb[0].pBt
-   && p->db->aDb[0].pBt->isDetached ){
-    int i;
-    for(i=0; i<p->db->nDb; i++){
-      if( p->db->aDb[i].pBt==p ) return SQLITE_READONLY;
-    }
-  }
+  int rc;
   if( !p ) return SQLITE_OK;
-  {
-    int rc = doltliteBtreeCheckEmptyEngine(p);
-    if( rc!=SQLITE_OK ) return rc;
+  if( p->inTrans==TRANS_WRITE && p->pOps==&prollyBtreeOps && p->bPresenceSynced
+   && !p->bDeferredOpen && !p->bCommandTxn && !p->pBt->pStore->notADatabase
+   && (!wrFlag || !p->db || p->db->nDb<=0 || !p->db->aDb[0].pBt || !p->db->aDb[0].pBt->isDetached) ){
+    p->bBeginTransBranchMissing = 0; p->bReadBranchMissing = 0;
+    if( pSchemaVersion ) *pSchemaVersion = (int)p->aMeta[BTREE_SCHEMA_VERSION];
+    return SQLITE_OK;
   }
-  return btreeReadResult(p,
-      p->pOps->xBeginTrans(p, wrFlag, pSchemaVersion));
+  if( wrFlag && p->db && p->db->nDb>0 && p->db->aDb[0].pBt && p->db->aDb[0].pBt->isDetached ){
+    int i;
+    for(i=0; i<p->db->nDb; i++) if( p->db->aDb[i].pBt==p ) return SQLITE_READONLY;
+  }
+  if( (rc = doltliteBtreeCheckEmptyEngine(p))!=SQLITE_OK ) return rc;
+  return btreeReadResult(p, p->pOps->xBeginTrans(p, wrFlag, pSchemaVersion));
 }
 /* Conflicts are in-txn only. Veto here (phase two already writes). Nested
 ** VdbeExec>1 is inner SQL inside dolt_* and must not be refused. */
@@ -1167,8 +1164,8 @@ int doltliteBtreeIdxDeleteExact(
     if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
     pMap = pCur->pMutMap;
     if( pDelEntry && !pDelEntry->bNeedVerify ){
-      pDelEntry->bNeedVerify = 1; pMap->nNeedVerify++;
-      pCur->pBtree->bHasDeferredVerify = 1;
+      pDelEntry->bNeedVerify = 1; pMap->nNeedVerify++; pCur->pBtree->bHasDeferredVerify = 1;
+      if( pCur->pBtree->db ) pCur->pBtree->db->bHasDeferredIdxVerify = 1;
     }
     if( bWasEmpty && bAllAsc && pCur->syncParentRoot ) prollyBindSyncedIndexMap(pCur, pMap);
   }else{
@@ -1217,15 +1214,19 @@ int doltliteBtreeVerifyIdxDeletes(Btree *p){
   return SQLITE_OK;
 }
 int doltliteBtreeVerifyAllIdxDeletes(sqlite3 *db){
-  int i, rc;
+  int i, rc, bAnyLeft = 0;
   if( !db ) return SQLITE_OK;
   for(i=0; i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;
     if( pBt && btreeIsProlly(pBt) && pBt->bHasDeferredVerify ){
-      if( i==0 && btreeCanDeferVerifyToCommit(db, pBt) ) continue;
+      if( i==0 && btreeCanDeferVerifyToCommit(db, pBt) ){
+        bAnyLeft = 1;
+        continue;
+      }
       if( (rc = doltliteBtreeVerifyIdxDeletes(pBt))!=SQLITE_OK ) return rc;
     }
   }
+  db->bHasDeferredIdxVerify = (u8)bAnyLeft;
   return SQLITE_OK;
 }
 int doltliteBtreeVerifyCursorIdxDeletes(BtCursor *pCur){

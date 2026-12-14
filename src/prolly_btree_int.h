@@ -381,6 +381,7 @@ struct Btree {
   DoltliteNoRules nonlocalNoRules;
   u8 bJoinedPublish;
   u8 bJoinedStaged;
+  u8 bPresenceSynced;
   char *zPresenceBranch;
   sqlite3_file *pPresenceFile;  /* Borrowed graph-lock sidecar. */
   sqlite3_int64 iPresenceOffset;
@@ -1002,6 +1003,24 @@ int prollyVerifyMutMapDeletes(BtShared *pBt, const ProllyHash *pRoot,
                               u8 flags, ProllyMutMap *pMap);
 int btreeCanDeferVerifyToCommit(sqlite3 *db, Btree *p);
 
+static SQLITE_INLINE int recordMayEndInNull(const u8 *pIn, int nIn){
+  if( pIn && nIn>=2 && pIn[0]<0x80 && pIn[0]>=2 && pIn[0]<=nIn
+   && pIn[pIn[0]-1]!=0 ){
+    return 0;
+  }
+  return 1;
+}
+
+static SQLITE_INLINE int recordHasMoreFields(const u8 *pRec, int nRec, int nKeyField){
+  if( pRec && nRec>=2 && pRec[0]>=2 && pRec[0]<0x80 && pRec[0]<=nRec ){
+    int i, nHdr = pRec[0], nFld = 0;
+    for(i=1; i<nHdr; i++){
+      if( (pRec[i] & 0x80)==0 && ++nFld>nKeyField ) return 1;
+    }
+  }
+  return 0;
+}
+
 static SQLITE_INLINE int btreeCleanIdxSchemaOk(sqlite3 *db, Btree *p, Pgno iTable){
   Schema *pSchema;
   HashElem *pElem;
@@ -1279,12 +1298,19 @@ u8 prollyComputeKeyInfoFlags(const KeyInfo *pKeyInfo);
 
 static SQLITE_INLINE u8 cursorKeyInfoFlags(BtCursor *pCur){
   struct KeyInfo *pKeyInfo = pCur->pKeyInfo;
+  u8 f;
   if( pKeyInfo==0 ) return 0;
-  if( pCur->pCachedKeyInfo!=pKeyInfo ){
-    pCur->keyInfoFlags = prollyComputeKeyInfoFlags(pKeyInfo);
-    pCur->pCachedKeyInfo = pKeyInfo;
+  if( pCur->pCachedKeyInfo==pKeyInfo ) return pCur->keyInfoFlags;
+  f = pKeyInfo->dlKeyInfoFlags;
+  if( f & 0x80 ){
+    f &= 0x7f;
+  }else{
+    f = prollyComputeKeyInfoFlags(pKeyInfo);
+    pKeyInfo->dlKeyInfoFlags = (u8)(f | 0x80);
   }
-  return pCur->keyInfoFlags;
+  pCur->keyInfoFlags = f;
+  pCur->pCachedKeyInfo = pKeyInfo;
+  return f;
 }
 
 static SQLITE_INLINE int cursorUnpackedRecordCanUseIntSortKey(

@@ -518,17 +518,6 @@ static int rebuildTrimmedRecord(
   return SQLITE_OK;
 }
 
-/* Fast rejection for records whose final serial type cannot be 0 (NULL).
-** Any valid SQLite varint encoding 0 ends in byte 0x00, so a non-zero last
-** byte of a 1-byte-sized header guarantees no trailing NULL to trim. */
-static SQLITE_INLINE int recordMayEndInNull(const u8 *pIn, int nIn){
-  if( pIn && nIn>=2 && pIn[0]<0x80 && pIn[0]>=2 && pIn[0]<=nIn
-   && pIn[pIn[0]-1]!=0 ){
-    return 0;
-  }
-  return 1;
-}
-
 /* Drop trailing NULLs that an absent field would already read as NULL.
 ** *ppOut is a new buffer when the record shrinks, otherwise left alone.
 ** The caller frees it. A record that does not parse is returned unchanged. */
@@ -789,73 +778,61 @@ int btreeCanonicalizeIntKeyInsert(
 }
 
 int btreeCanonicalizeBlobKeyInsert(
-  BtCursor *pCur,
-  const u8 *pSortKey,
-  int nSortKey,
-  int sameKey,
-  int isIndex,
-  int nKeyField,
-  int flags,
-  int seekResult,
-  int *pStorePayload,
-  int *pbKeyOnly,
-  const u8 **ppStoredPayload,
-  int *pnStoredPayload,
-  u8 **ppKeep,
-  u8 **ppCanon
+  BtCursor *pCur, const u8 *pSortKey, int nSortKey,
+  int sameKey, int isIndex, int nKeyField, int flags, int seekResult,
+  int *pStorePayload, int *pbKeyOnly,
+  const u8 **ppStoredPayload, int *pnStoredPayload,
+  u8 **ppKeep, u8 **ppCanon
 ){
-  int rc = SQLITE_OK;
-  int nSchemaField = 0;
+  int rc = SQLITE_OK, nSchemaField = 0;
   Table *pTab = 0;
   ProllyAbsentNullCtx absentCtx = {0, 0};
 
-  if( *pStorePayload && !isIndex && cursorCanonicalRowWrite(pCur) ){
-    Index *pPk;
-    int nCanon = 0;
-    pTab = cursorRowTable(pCur);
-    absentCtx.pTab = pTab;
-    if( pTab && (pPk = sqlite3PrimaryKeyIndex(pTab))!=0 ){
-      nSchemaField = pPk->nColumn;
-      rc = trimTrailingAbsentNulls(pTab, 0, *ppStoredPayload, *pnStoredPayload,
-                                   ppCanon, &nCanon);
-      if( rc!=SQLITE_OK ) return rc;
-      if( *ppCanon ){
-        *ppStoredPayload = *ppCanon;
-        *pnStoredPayload = nCanon;
-      }
-      /* With every other column absent the row is its key, and is
-      ** stored as a key-covering row is: with no record. Otherwise a
-      ** row written before the table gained a column and one written
-      ** after it would differ in bytes while equal in value. */
-      if( *pbKeyOnly ){
-        const u8 *pRec = *ppStoredPayload;
-        int nRec = *pnStoredPayload;
-        if( pRec && nRec>=2 && pRec[0]>=2 && pRec[0]<0x80 && pRec[0]<=nRec ){
-          int i, nHdr = pRec[0], nFld = 0;
-          for(i=1; i<nHdr; i++){
-            if( (pRec[i] & 0x80)==0 && ++nFld>nKeyField ){
-              *pbKeyOnly = 0;
-              break;
-            }
-          }
+  if( !*pStorePayload || !cursorCanonicalRowWrite(pCur) ){ *pbKeyOnly = 0; return SQLITE_OK; }
+  if( !isIndex ){
+    int bMayEndNull = recordMayEndInNull(*ppStoredPayload, *pnStoredPayload);
+    if( !bMayEndNull && *pbKeyOnly
+     && recordHasMoreFields(*ppStoredPayload, *pnStoredPayload, nKeyField) ){
+      *pbKeyOnly = 0;
+    }
+    if( !bMayEndNull && !*pbKeyOnly ){
+      int bNeedPreserve = !(flags & BTREE_REWRITE)
+        && (sameKey
+            || ((seekResult==0 || (pCur->pMutMap && pCur->pMutMap->bHasDelete))
+                && pCur->pMutMap && !prollyHashIsEmpty(&pCur->pCur.root)));
+      if( !bNeedPreserve ) return SQLITE_OK;
+    }
+    {
+      Index *pPk;
+      int nCanon = 0;
+      pTab = cursorRowTable(pCur);
+      absentCtx.pTab = pTab;
+      if( pTab && (pPk = sqlite3PrimaryKeyIndex(pTab))!=0 ){
+        nSchemaField = pPk->nColumn;
+        if( bMayEndNull ){
+          rc = trimTrailingAbsentNulls(pTab, 0, *ppStoredPayload, *pnStoredPayload, ppCanon, &nCanon);
+          if( rc!=SQLITE_OK ) return rc;
+          if( *ppCanon ){ *ppStoredPayload = *ppCanon; *pnStoredPayload = nCanon; }
+        }
+        if( *pbKeyOnly && recordHasMoreFields(*ppStoredPayload, *pnStoredPayload, nKeyField) ){
+          *pbKeyOnly = 0;
         }
         if( *pbKeyOnly ){
           DoltliteRecordInfo ri;
           doltliteRecordInfoInit(&ri);
-          *pbKeyOnly = doltliteParseRecordStrict(pRec, nRec, &ri)==SQLITE_OK
+          *pbKeyOnly = doltliteParseRecordStrict(*ppStoredPayload, *pnStoredPayload, &ri)==SQLITE_OK
                     && ri.nField<=nKeyField;
           doltliteRecordInfoClear(&ri);
         }
+      }else{
+        *pbKeyOnly = 0;
       }
-    }else{
-      *pbKeyOnly = 0;
     }
   }else{
     *pbKeyOnly = 0;
   }
 
-  if( *pStorePayload && !(flags & BTREE_REWRITE)
-   && cursorCanonicalRowWrite(pCur) ){
+  if( !(flags & BTREE_REWRITE) ){
     int baseCheckMode = *pbKeyOnly ? 2 : (seekResult==0);
     if( sameKey
      || ((baseCheckMode || (pCur->pMutMap && pCur->pMutMap->bHasDelete))

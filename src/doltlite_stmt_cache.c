@@ -20,10 +20,11 @@
 #define DL_SC_INLINE_TPL      512
 #define DL_SC_INLINE_PARAMS   32
 
-#define DL_PARAM_INT64   0
-#define DL_PARAM_REAL    1
-#define DL_PARAM_TEXT    2
-#define DL_PARAM_BLOB    3
+#define DL_PARAM_INT64     0
+#define DL_PARAM_REAL      1
+#define DL_PARAM_TEXT      2
+#define DL_PARAM_BLOB      3
+#define DL_PARAM_TEXT_ORIG 4
 
 #define DL_STMT_SELECT   1
 #define DL_STMT_INSERT   2
@@ -148,11 +149,9 @@ static void *stmtCacheRealloc(void *pOld, int n){
   return p;
 }
 
-static int stmtCacheEnsureBuf(char **ppBuf, int *pCap, int nNeed){
-  int newCap;
+static SQLITE_NOINLINE int stmtCacheGrowBuf(char **ppBuf, int *pCap, int nNeed){
+  int newCap = *pCap ? (*pCap * 2) : 128;
   char *pNew;
-  if( nNeed<=*pCap ) return 1;
-  newCap = *pCap ? (*pCap * 2) : 128;
   while( newCap<nNeed ){
     if( newCap > (1<<28) ) return 0;
     newCap *= 2;
@@ -164,11 +163,14 @@ static int stmtCacheEnsureBuf(char **ppBuf, int *pCap, int nNeed){
   return 1;
 }
 
-static int stmtCacheEnsureParams(DoltliteStmtCache *pCache, int nNeed){
-  int newCap;
+static SQLITE_INLINE int stmtCacheEnsureBuf(char **ppBuf, int *pCap, int nNeed){
+  if( nNeed<=*pCap ) return 1;
+  return stmtCacheGrowBuf(ppBuf, pCap, nNeed);
+}
+
+static SQLITE_NOINLINE int stmtCacheGrowParams(DoltliteStmtCache *pCache, int nNeed){
+  int newCap = pCache->capTmpParams * 2;
   DoltliteStmtParam *pNew;
-  if( nNeed<=pCache->capTmpParams ) return 1;
-  newCap = pCache->capTmpParams * 2;
   while( newCap<nNeed ) newCap *= 2;
   if( newCap>DL_SC_MAX_PARAMS ) newCap = DL_SC_MAX_PARAMS;
   if( pCache->aTmpParams==pCache->aInlineParams ){
@@ -185,6 +187,11 @@ static int stmtCacheEnsureParams(DoltliteStmtCache *pCache, int nNeed){
   pCache->aTmpParams = pNew;
   pCache->capTmpParams = newCap;
   return 1;
+}
+
+static SQLITE_INLINE int stmtCacheEnsureParams(DoltliteStmtCache *pCache, int nNeed){
+  if( nNeed<=pCache->capTmpParams ) return 1;
+  return stmtCacheGrowParams(pCache, nNeed);
 }
 
 static u64 stmtCacheHashBytes(const char *z, int n){
@@ -1116,7 +1123,8 @@ static void stmtCacheBindParams(
   Vdbe *pVdbe,
   const DoltliteStmtParam *aParams,
   int nParams,
-  char *valBuf
+  char *valBuf,
+  char *zOrigSql
 ){
   int i;
   for(i=0; i<nParams; i++){
@@ -1127,6 +1135,12 @@ static void stmtCacheBindParams(
     if( pP->eType==DL_PARAM_INT64 ){
       pVar->u.i = pP->u.iVal;
       pVar->flags = MEM_Int;
+    }else if( pP->eType==DL_PARAM_TEXT_ORIG ){
+      pVar->z = zOrigSql + pP->iOff;
+      pVar->n = (int)pP->nLen;
+      pVar->enc = SQLITE_UTF8;
+      pVar->flags = MEM_Str | MEM_Static;
+      pVar->xDel = 0;
     }else if( pP->eType==DL_PARAM_REAL ){
       pVar->u.r = pP->u.rVal;
       pVar->flags = MEM_Real;
@@ -1240,15 +1254,198 @@ static SQLITE_INLINE int scMatchSeg(
   int nSeg
 ){
   if( nSeg==0 ) return 1;
-  if( zEnd ){
-    return (int)(zEnd - p)>=nSeg && p[0]==zSeg[0]
-        && memcmp(p, zSeg, (size_t)nSeg)==0;
+  if( !zEnd ){
+    int k;
+    for(k=0; k<nSeg; k++){
+      if( p[k]!=zSeg[k] ) return 0;
+    }
+    return 1;
   }
-  return p[0]==zSeg[0] && strncmp(p, zSeg, (size_t)nSeg)==0;
+  if( (int)(zEnd - p)<nSeg ) return 0;
+  if( nSeg==1 ) return p[0]==zSeg[0];
+  if( nSeg==2 ) return p[0]==zSeg[0] && p[1]==zSeg[1];
+  return p[0]==zSeg[0] && memcmp(p, zSeg, (size_t)nSeg)==0;
 }
 
-static int scFastParseParam(
+static SQLITE_NOINLINE int scFastParseStringSlow(
   const char **pp,
+  const char *zOrigSql,
+  const char *zEnd,
+  int maxLenLimit,
+  DoltliteStmtCacheSlot *pSlot,
+  int *pnValBytes,
+  DoltliteStmtParam *pParam
+){
+  const char *sStart = *pp + 1;
+  const char *q = sStart;
+  const char *p;
+  int hasEsc = 0;
+  int nUnesc = 0;
+  u32 iOff;
+
+  while( !scAtEnd(q, zEnd) ){
+    if( *q=='\'' ){
+      if( !scAtEnd(q + 1, zEnd) && q[1]=='\'' ){
+        hasEsc = 1;
+        nUnesc++;
+        q += 2;
+        continue;
+      }
+      break;
+    }
+    nUnesc++;
+    q++;
+  }
+  if( scAtEnd(q, zEnd) || *q!='\'' ) return 0;
+  p = q + 1;
+  if( nUnesc>maxLenLimit ) return 0;
+  if( !scAtEnd(p, zEnd) && scIsDigit((unsigned char)*p) ) return 0;
+  if( !hasEsc ){
+    pParam->eType = DL_PARAM_TEXT_ORIG;
+    pParam->iOff = (u32)(sStart - zOrigSql);
+    pParam->nLen = (u32)nUnesc;
+    *pp = p;
+    return 1;
+  }
+  iOff = (u32)*pnValBytes;
+  if( !stmtCacheEnsureBuf(&pSlot->valBuf, &pSlot->capValBuf,
+                          *pnValBytes + nUnesc + 1) ){
+    return 0;
+  }
+  {
+    const char *r = sStart;
+    char *w = pSlot->valBuf + *pnValBytes;
+    while( r<q ){
+      if( *r=='\'' ){ *w++ = '\''; r += 2; }
+      else { *w++ = *r++; }
+    }
+    *w = '\0';
+  }
+  *pnValBytes += nUnesc + 1;
+  pParam->eType = DL_PARAM_TEXT;
+  pParam->iOff = iOff;
+  pParam->nLen = (u32)nUnesc;
+  *pp = p;
+  return 1;
+}
+
+static SQLITE_INLINE int scFastParseString(
+  const char **pp,
+  const char *zOrigSql,
+  const char *zEnd,
+  int maxLenLimit,
+  DoltliteStmtCacheSlot *pSlot,
+  int *pnValBytes,
+  DoltliteStmtParam *pParam
+){
+  if( !zEnd ){
+    const char *sStart = *pp + 1;
+    const char *q = strchr(sStart, '\'');
+    if( !q ) return 0;
+    if( q[1]!='\'' ){
+      const char *p = q + 1;
+      int nUnesc = (int)(q - sStart);
+      if( nUnesc>maxLenLimit || scIsDigit((unsigned char)*p) ) return 0;
+      pParam->eType = DL_PARAM_TEXT_ORIG;
+      pParam->iOff = (u32)(sStart - zOrigSql);
+      pParam->nLen = (u32)nUnesc;
+      *pp = p;
+      return 1;
+    }
+  }
+  return scFastParseStringSlow(pp, zOrigSql, zEnd, maxLenLimit,
+                               pSlot, pnValBytes, pParam);
+}
+
+static SQLITE_NOINLINE int scFastParseHexBlobSlow(
+  const char **pp,
+  const char *zEnd,
+  int maxLenLimit,
+  DoltliteStmtCacheSlot *pSlot,
+  int *pnValBytes,
+  DoltliteStmtParam *pParam
+){
+  const char *p = *pp;
+  const char *q = p + 2;
+  u32 iOff = (u32)*pnValBytes;
+  int nDecoded = 0;
+  while( !scAtEnd(q, zEnd) && *q!='\'' ){
+    int hi = (int)aHexLut[(unsigned char)q[0]];
+    int lo;
+    if( hi<0 || scAtEnd(q + 1, zEnd) ) return 0;
+    lo = (int)aHexLut[(unsigned char)q[1]];
+    if( lo<0 || nDecoded>=maxLenLimit ) return 0;
+    if( *pnValBytes + nDecoded >= pSlot->capValBuf
+     && !stmtCacheEnsureBuf(&pSlot->valBuf, &pSlot->capValBuf,
+                            *pnValBytes + nDecoded + 64) ){
+      return 0;
+    }
+    pSlot->valBuf[*pnValBytes + nDecoded] = (char)((hi<<4) | lo);
+    nDecoded++;
+    q += 2;
+  }
+  if( scAtEnd(q, zEnd) || *q!='\'' ) return 0;
+  p = q + 1;
+  if( !scAtEnd(p, zEnd) && scIsDigit((unsigned char)*p) ) return 0;
+  *pnValBytes += nDecoded;
+  pParam->eType = DL_PARAM_BLOB;
+  pParam->iOff = iOff;
+  pParam->nLen = (u32)nDecoded;
+  *pp = p;
+  return 1;
+}
+
+static SQLITE_INLINE int scFastParseHexBlob(
+  const char **pp,
+  const char *zEnd,
+  int maxLenLimit,
+  DoltliteStmtCacheSlot *pSlot,
+  int *pnValBytes,
+  DoltliteStmtParam *pParam
+){
+  if( !zEnd ){
+    const char *p = *pp;
+    const char *q = strchr(p + 2, '\'');
+    u32 iOff = (u32)*pnValBytes;
+    int nHex, nDecoded, k, err = 0;
+    const unsigned char *s;
+    char *w;
+    if( !q ) return 0;
+    nHex = (int)(q - (p + 2));
+    if( (nHex & 1)!=0 ) return 0;
+    nDecoded = nHex >> 1;
+    if( nDecoded>maxLenLimit ) return 0;
+    if( nDecoded>0
+     && !stmtCacheEnsureBuf(&pSlot->valBuf, &pSlot->capValBuf,
+                            *pnValBytes + nDecoded) ){
+      return 0;
+    }
+    s = (const unsigned char*)(p + 2);
+    w = pSlot->valBuf + *pnValBytes;
+    for(k=0; k<nDecoded; k++){
+      int hi = (int)aHexLut[s[0]];
+      int lo = (int)aHexLut[s[1]];
+      err |= hi | lo;
+      w[k] = (char)((hi << 4) | lo);
+      s += 2;
+    }
+    if( err<0 ) return 0;
+    p = q + 1;
+    if( scIsDigit((unsigned char)*p) ) return 0;
+    *pnValBytes += nDecoded;
+    pParam->eType = DL_PARAM_BLOB;
+    pParam->iOff = iOff;
+    pParam->nLen = (u32)nDecoded;
+    *pp = p;
+    return 1;
+  }
+  return scFastParseHexBlobSlow(pp, zEnd, maxLenLimit,
+                                pSlot, pnValBytes, pParam);
+}
+
+static SQLITE_INLINE int scFastParseParam(
+  const char **pp,
+  const char *zOrigSql,
   const char *zEnd,
   int allowNonUnsigned,
   int maxLenLimit,
@@ -1269,15 +1466,27 @@ static int scFastParseParam(
     i64 val = 0;
     int nDig = 0;
     if( isNeg ) p++;
-    while( !scAtEnd(p, zEnd) && scIsDigit((unsigned char)*p) ){
-      if( ++nDig > 18 ) return 0;
-      val = val * 10 + (i64)(*p - '0');
-      p++;
-    }
-    if( !scAtEnd(p, zEnd) ){
-      unsigned char nx = (unsigned char)*p;
-      if( nx=='.' || nx=='e' || nx=='E' || nx=='_' || scIsIdentStart(nx) ){
+    if( !zEnd ){
+      unsigned char d;
+      while( (unsigned)((d = (unsigned char)*p) - '0') <= 9U ){
+        if( ++nDig > 18 ) return 0;
+        val = val * 10 + (i64)(d - '0');
+        p++;
+      }
+      if( d=='.' || d=='e' || d=='E' || d=='_' || scIsIdentStart(d) ){
         return 0;
+      }
+    }else{
+      while( !scAtEnd(p, zEnd) && scIsDigit((unsigned char)*p) ){
+        if( ++nDig > 18 ) return 0;
+        val = val * 10 + (i64)(*p - '0');
+        p++;
+      }
+      if( !scAtEnd(p, zEnd) ){
+        unsigned char nx = (unsigned char)*p;
+        if( nx=='.' || nx=='e' || nx=='E' || nx=='_' || scIsIdentStart(nx) ){
+          return 0;
+        }
       }
     }
     pParam->eType = DL_PARAM_INT64;
@@ -1289,89 +1498,13 @@ static int scFastParseParam(
   if( !allowNonUnsigned ) return 0;
 
   if( c=='\'' ){
-    const char *sStart = p + 1;
-    const char *q = sStart;
-    int hasEsc = 0;
-    int nUnesc = 0;
-    u32 iOff;
-    while( !scAtEnd(q, zEnd) ){
-      if( *q=='\'' ){
-        if( !scAtEnd(q + 1, zEnd) && q[1]=='\'' ){
-          hasEsc = 1;
-          nUnesc++;
-          q += 2;
-          continue;
-        }
-        break;
-      }
-      nUnesc++;
-      q++;
-    }
-    if( scAtEnd(q, zEnd) || *q!='\'' ) return 0;
-    p = q + 1;
-    if( nUnesc>maxLenLimit ) return 0;
-    if( !scAtEnd(p, zEnd) && scIsDigit((unsigned char)*p) ) return 0;
-    iOff = (u32)*pnValBytes;
-    if( !stmtCacheEnsureBuf(&pSlot->valBuf, &pSlot->capValBuf,
-                            *pnValBytes + nUnesc + 1) ){
-      return 0;
-    }
-    if( !hasEsc ){
-      if( nUnesc>0 ){
-        memcpy(pSlot->valBuf + *pnValBytes, sStart, (size_t)nUnesc);
-      }
-      pSlot->valBuf[*pnValBytes + nUnesc] = '\0';
-    }else{
-      const char *r = sStart;
-      char *w = pSlot->valBuf + *pnValBytes;
-      while( r<q ){
-        if( *r=='\'' ){
-          *w++ = '\'';
-          r += 2;
-        }else{
-          *w++ = *r++;
-        }
-      }
-      *w = '\0';
-    }
-    *pnValBytes += nUnesc + 1;
-    pParam->eType = DL_PARAM_TEXT;
-    pParam->iOff = iOff;
-    pParam->nLen = (u32)nUnesc;
-    *pp = p;
-    return 1;
+    return scFastParseString(pp, zOrigSql, zEnd, maxLenLimit,
+                             pSlot, pnValBytes, pParam);
   }
 
   if( (c=='X' || c=='x') && !scAtEnd(p + 1, zEnd) && p[1]=='\'' ){
-    const char *q = p + 2;
-    u32 iOff = (u32)*pnValBytes;
-    int nDecoded = 0;
-    while( !scAtEnd(q, zEnd) && *q!='\'' ){
-      int hi = (int)aHexLut[(unsigned char)q[0]];
-      int lo;
-      if( hi<0 || scAtEnd(q + 1, zEnd) ) return 0;
-      lo = (int)aHexLut[(unsigned char)q[1]];
-      if( lo<0 ) return 0;
-      if( nDecoded>=maxLenLimit ) return 0;
-      if( *pnValBytes + nDecoded >= pSlot->capValBuf ){
-        if( !stmtCacheEnsureBuf(&pSlot->valBuf, &pSlot->capValBuf,
-                                *pnValBytes + nDecoded + 64) ){
-          return 0;
-        }
-      }
-      pSlot->valBuf[*pnValBytes + nDecoded] = (char)((hi<<4) | lo);
-      nDecoded++;
-      q += 2;
-    }
-    if( scAtEnd(q, zEnd) || *q!='\'' ) return 0;
-    p = q + 1;
-    if( !scAtEnd(p, zEnd) && scIsDigit((unsigned char)*p) ) return 0;
-    *pnValBytes += nDecoded;
-    pParam->eType = DL_PARAM_BLOB;
-    pParam->iOff = iOff;
-    pParam->nLen = (u32)nDecoded;
-    *pp = p;
-    return 1;
+    return scFastParseHexBlob(pp, zEnd, maxLenLimit,
+                              pSlot, pnValBytes, pParam);
   }
 
   return 0;
@@ -1405,7 +1538,7 @@ static int stmtCacheFinishCheckout(
 
   if( pSlot->nParams>0 ){
     stmtCacheBindParams(db, pVdbe, pCache->aTmpParams,
-                        (int)pSlot->nParams, pSlot->valBuf);
+                        (int)pSlot->nParams, pSlot->valBuf, pSlot->zOrigSql);
   }
   pVdbe->zSql = pSlot->zOrigSql;
   pVdbe->bAutoParam = 1;
@@ -1488,7 +1621,7 @@ static int stmtCacheTryFastMru(
       nValBytes = 0;
       for(i=0; i<nParams; i++){
         int allowNonUnsigned = (pSlot->arithMask & (1U << i))==0;
-        if( !scFastParseParam(&p, zEnd, allowNonUnsigned, maxLen,
+        if( !scFastParseParam(&p, zSql, zEnd, allowNonUnsigned, maxLen,
                               pSlot, &nValBytes, &pCache->aTmpParams[i]) ){
           break;
         }
@@ -1736,7 +1869,7 @@ int doltliteStmtCacheStore(
 
   if( pCanon->nParams>0 ){
     stmtCacheBindParams(db, pVdbe, pCache->aTmpParams,
-                        (int)pCanon->nParams, pVictim->valBuf);
+                        (int)pCanon->nParams, pVictim->valBuf, pVictim->zOrigSql);
   }
 
   pVictim->pVdbe = pVdbe;

@@ -1143,6 +1143,7 @@ int prollyTrySyncedIndexDelete(
   if( rc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, rc);
   if( pDelEntry && !pDelEntry->bNeedVerify ){
     pDelEntry->bNeedVerify = 1; pMap->nNeedVerify++; pCur->pBtree->bHasDeferredVerify = 1;
+    if( pCur->pBtree->db ) pCur->pBtree->db->bHasDeferredIdxVerify = 1;
   }
   pMap->lastSyncDelToken = pTabMap->seekMissToken;
   *pbDone = 1; *pRes = 0;

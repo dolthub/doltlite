@@ -1167,6 +1167,9 @@ sqlite_int64 sqlite3_last_insert_rowid(sqlite3 *db){
   }
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  if( db->nLastRowidSortKey ) doltliteFlushLastRowid(db);
+#endif
   iRet = db->lastRowid;
   sqlite3_mutex_leave(db->mutex);
   return iRet;
@@ -1183,6 +1186,9 @@ void sqlite3_set_last_insert_rowid(sqlite3 *db, sqlite3_int64 iRowid){
   }
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  db->nLastRowidSortKey = 0;
+#endif
   db->lastRowid = iRowid;
   sqlite3_mutex_leave(db->mutex);
 }
