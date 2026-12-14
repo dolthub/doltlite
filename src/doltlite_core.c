@@ -1264,22 +1264,19 @@ int doltliteSeedStoreIfNeeded(
   return rc;
 }
 
-/* Advance the branch tip and persist. CAS leaves bSwitchBeforePersist
-** clear so SwitchCatalog cannot drop lockDepth between confirm and commit. */
 static int doltliteAdvanceBranchWithState(
   sqlite3 *db,
   const ProllyHash *pNewHead,
   const ProllyHash *pCatalogHash,
   const ProllyHash *pWorkingCatHash,
-  DoltliteTxnState *pSaved,
-  int bSwitchBeforePersist
+  DoltliteTxnState *pSaved
 ){
   ChunkStore *cs;
   const char *branch;
   int rc;
   assert( db!=0 && pNewHead!=0 && pCatalogHash!=0 );
   cs = doltliteGetChunkStore(db);
-  assert( cs!=0 );
+  PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs);
   branch = doltliteGetSessionBranch(db);
   assert( branch!=0 && branch[0]!=0 );
 
@@ -1300,17 +1297,6 @@ static int doltliteAdvanceBranchWithState(
   if( rc!=SQLITE_OK ){
     return doltliteRestoreTxnStateOnFailure(db, pSaved, rc);
   }
-  if( bSwitchBeforePersist ){
-    if( pWorkingCatHash && !prollyHashIsEmpty(pWorkingCatHash) ){
-      rc = doltliteSwitchCatalog(db, pWorkingCatHash);
-    }else{
-      rc = doltliteSwitchCatalog(db, pCatalogHash);
-    }
-    if( rc!=SQLITE_OK ){
-      return doltliteRestoreTxnStateOnFailure(db, pSaved, rc);
-    }
-  }
-
   /* A null working catalog used to flush the live session here, but the
   ** head confirm can have reloaded that session from a peer's freshly
   ** written working set: the persist then binds the peer's content to the
@@ -1338,7 +1324,7 @@ int doltliteAdvanceBranch(
   rc = doltliteSaveTxnState(db, &saved);
   if( rc!=SQLITE_OK ) return rc;
   return doltliteAdvanceBranchWithState(
-      db, pNewHead, pCatalogHash, pWorkingCatHash, &saved, 1);
+      db, pNewHead, pCatalogHash, pWorkingCatHash, &saved);
 }
 
 void doltliteGetSessionWorkingSetBasis(sqlite3 *db, ProllyHash *pHash){
@@ -1432,7 +1418,7 @@ static int doltliteCompareAndAdvanceBranchImpl(
   /* Persist the tip under the confirm lock without SwitchCatalog; lock-cycling
   ** SQL between confirm and commit can let a peer land and then be clobbered. */
   rc = doltliteAdvanceBranchWithState(
-      db, pNewHead, pCatalogHash, pWorkingCatHash, &saved, 0);
+      db, pNewHead, pCatalogHash, pWorkingCatHash, &saved);
   if( rc==SQLITE_OK ){
     /* The required commit sealed these refs while the graph lock stayed held. */
     rc = chunkStoreFindBranch(cs, doltliteGetSessionBranch(db), &branchTip);

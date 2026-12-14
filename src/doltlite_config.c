@@ -191,42 +191,46 @@ static void doltliteDefaultBranchFunc(
 int doltliteMaybeSeedRepo(sqlite3 *db){
   ChunkStore *cs = doltliteGetChunkStore(db);
   const char *zBranch;
-  ProllyHash emptyCatalog;
   ProllyHash seedHash;
   ProllyHash tip;
   int seeded = 0;
   int rc;
 
-  if( !cs ) return SQLITE_OK;
-  if( sqlite3_db_readonly(db, "main")==1 ) return SQLITE_OK;
-  if( refsTableBranchCount(&cs->refs)>0 ){
-    zBranch = chunkStoreGetDefaultBranch(cs);
-    if( !zBranch
-     || chunkStoreFindBranch(cs, zBranch, &tip)!=SQLITE_OK
-     || !prollyHashIsEmpty(&tip) ){
-      return SQLITE_OK;
-    }
-    rc = doltliteSeedStoreIfNeeded(db, cs, zBranch, &seedHash, &seeded);
-    if( rc==SQLITE_OK && seeded
-     && strcmp(doltliteGetSessionBranch(db), zBranch)==0 ){
-      doltliteSetSessionHead(db, &seedHash);
-    }
-    return rc;
-  }
-
-  memset(&emptyCatalog, 0, sizeof(emptyCatalog));
-
-  rc = doltliteCreateSeedCommit(db,cs,&seedHash);
-  if( rc!=SQLITE_OK ) return rc;
-
-  /* Tables created before the seed live only in the session; the working
-  ** set must carry them, not the seed's empty catalog. */
-  {
-    ProllyHash liveCatalog;
-    rc = doltliteFlushCatalogToHash(db, &liveCatalog);
+  if( !cs || sqlite3_db_readonly(db, "main")==1 ) return SQLITE_OK;
+  if( refsTableBranchCount(&cs->refs)==0 ){
+    int bNeedsSeed;
+    if( cs->notADatabase ) return SQLITE_NOTADB;
+    rc = doltliteLockAndRefreshBusy(db, cs);
     if( rc!=SQLITE_OK ) return rc;
-    return doltliteAdvanceBranch(db, &seedHash, &emptyCatalog, &liveCatalog);
+    rc = chunkStoreEnsureRefsFresh(cs);
+    bNeedsSeed = refsTableBranchCount(&cs->refs)==0;
+    if( rc==SQLITE_OK && bNeedsSeed ){
+      ProllyHash emptyCatalog = {{0}};
+      ProllyHash liveCatalog;
+      rc = doltliteCreateSeedCommit(db, cs, &seedHash);
+      if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &liveCatalog);
+      if( rc==SQLITE_OK ){
+        rc = doltliteAdvanceBranch(db, &seedHash, &emptyCatalog, &liveCatalog);
+      }
+    }else if( rc==SQLITE_OK ){
+      rc = doltliteRefreshAutocommitWorkingState(db);
+    }
+    chunkStoreUnlock(cs);
+    if( rc!=SQLITE_OK || bNeedsSeed ) return rc;
   }
+
+  zBranch = chunkStoreGetDefaultBranch(cs);
+  if( !zBranch
+   || chunkStoreFindBranch(cs, zBranch, &tip)!=SQLITE_OK
+   || !prollyHashIsEmpty(&tip) ){
+    return SQLITE_OK;
+  }
+  rc = doltliteSeedStoreIfNeeded(db, cs, zBranch, &seedHash, &seeded);
+  if( rc==SQLITE_OK && seeded
+   && strcmp(doltliteGetSessionBranch(db), zBranch)==0 ){
+    doltliteSetSessionHead(db, &seedHash);
+  }
+  return rc;
 }
 
 void doltliteConfigRegisterBuiltins(void){

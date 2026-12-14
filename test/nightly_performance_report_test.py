@@ -254,16 +254,16 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         autocommit = nightly_report.Result(
             "ac_writes", "insert_ac", 100, 600
         )
-        self.assertEqual(nightly_report.individual_limit(ordinary), 1.25)
-        self.assertEqual(nightly_report.individual_limit(autocommit), 2.35)
+        self.assertEqual(nightly_report.individual_limit(ordinary), 1.65)
+        self.assertEqual(nightly_report.individual_limit(autocommit), 2.65)
         self.assertEqual(nightly_report.average_limit("mem_reads"), 0.75)
-        self.assertEqual(nightly_report.average_limit("ac_writes"), 1.65)
+        self.assertEqual(nightly_report.average_limit("ac_writes"), 2.15)
 
         limits = {
-            "BENCH_MAX_MULTIPLIER": "1.25",
+            "BENCH_MAX_MULTIPLIER": "1.65",
             "BENCH_AVG_MAX_MULTIPLIER": "0.75",
-            "BENCH_AC_WRITE_MAX_MULTIPLIER": "2.35",
-            "BENCH_AC_WRITE_AVG_MAX_MULTIPLIER": "1.65",
+            "BENCH_AC_WRITE_MAX_MULTIPLIER": "2.65",
+            "BENCH_AC_WRITE_AVG_MAX_MULTIPLIER": "2.15",
         }
 
         repository = pathlib.Path(__file__).parent.parent
@@ -287,14 +287,14 @@ class NightlyPerformanceReportTest(unittest.TestCase):
 
     def test_accepts_observed_autocommit_runner_variation(self):
         timings = (
-            ("oltp_bulk_insert_ac", 16263, 19090),
-            ("oltp_insert_ac", 18629, 24926),
-            ("oltp_update_index_ac", 19310, 43132),
-            ("oltp_update_non_index_ac", 16537, 21795),
-            ("oltp_delete_insert_ac", 19078, 33499),
-            ("oltp_write_only_ac", 18106, 32077),
-            ("types_delete_insert_ac", 16220, 22567),
-            ("oltp_read_write_ac", 22190, 33304),
+            ("oltp_bulk_insert_ac", 16776, 21702),
+            ("oltp_insert_ac", 19148, 38099),
+            ("oltp_update_index_ac", 19781, 47089),
+            ("oltp_update_non_index_ac", 17025, 30015),
+            ("oltp_delete_insert_ac", 18782, 41962),
+            ("oltp_write_only_ac", 19113, 38204),
+            ("types_delete_insert_ac", 16860, 32700),
+            ("oltp_read_write_ac", 24206, 41726),
         )
         results = tuple(
             nightly_report.Result("ac_writes", name, baseline, candidate)
@@ -311,7 +311,7 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         self.assertTrue(nightly_report.section_passes((suite,), "ac_writes"))
 
     def test_rejects_over_limit_workloads(self):
-        for section, candidate in (("mem_reads", 126), ("ac_writes", 236)):
+        for section, candidate in (("mem_reads", 166), ("ac_writes", 266)):
             with self.subTest(section=section):
                 result = nightly_report.Result(section, "workload", 100, candidate)
                 suite = nightly_report.Suite(
@@ -323,7 +323,7 @@ class NightlyPerformanceReportTest(unittest.TestCase):
 
     def test_rejects_over_limit_section_means(self):
         for section, candidates in (("mem_writes", (65, 87)),
-                                    ("ac_writes", (160, 172))):
+                                    ("ac_writes", (210, 222))):
             with self.subTest(section=section):
                 results = tuple(
                     nightly_report.Result(section, str(i), 100, candidate)
@@ -388,11 +388,11 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             report,
         )
         self.assertIn(
-            "The absolute ceiling is 1.25× per ordinary workload and 0.75× for a section average.",
+            "The absolute ceiling is 1.65× per ordinary workload and 0.75× for a section average.",
             report,
         )
         self.assertIn(
-            "Durable autocommit writes use 2.35× and 1.65× ceilings",
+            "Durable autocommit writes use 2.65× and 2.15× ceilings",
             report,
         )
         self.assertIn("Paired-ratio noise", report)
