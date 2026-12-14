@@ -34,9 +34,9 @@ static u8 *spliceDuplicateBranch(const u8 *pBlob, int nBlob, const char *zName,
   u8 *out;
 
   *pnOut = 0;
-  if( nBlob < 5 || pBlob[0]!=CS_REFS_FORMAT ) return 0;
-  defLen = (int)CS_READ_U32(pBlob + 1);
-  off = 1 + 4 + defLen;
+  if( nBlob < 6 || pBlob[0]!=CS_REFS_FORMAT ) return 0;
+  defLen = (int)CS_READ_U32(pBlob + 2);
+  off = 2 + 4 + defLen;
   if( off + 4 > nBlob ) return 0;
   nBranch = (int)CS_READ_U32(pBlob + off);
   off += 4;
@@ -51,7 +51,7 @@ static u8 *spliceDuplicateBranch(const u8 *pBlob, int nBlob, const char *zName,
   out = sqlite3_malloc(nBlob + nExtra);
   if( !out ) return 0;
   memcpy(out, pBlob, off);
-  CS_WRITE_U32(out + 1 + 4 + defLen, (u32)(nBranch + 1));
+  CS_WRITE_U32(out + 2 + 4 + defLen, (u32)(nBranch + 1));
   CS_WRITE_U32(out + off, (u32)nName);
   memcpy(out + off + 4, zName, nName);
   memcpy(out + off + 4 + nName, pCommit, PROLLY_HASH_SIZE);

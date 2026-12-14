@@ -8,13 +8,13 @@
 
 /* Refs are stored as an address map with one entry per ref:
 **
-**   'b' name           branch: commit, working set | position, pad
-**   'd'                default branch: | 0, explicit, name
-**   'k' remote 0 name  remote-tracking branch: commit | position
-**   'r' name           remote: | position, url
-**   's' table          sequence: | position, value
-**   't' name           tag: commit | position, tagger, email, time, message
-**   'u' name           upstream: | position, remote, branch
+**   'b' name           branch: commit, working set |
+**   'd'                default branch: | explicit, name
+**   'k' remote 0 name  remote-tracking branch: commit |
+**   'r' name           remote: | url
+**   's' table          sequence: | value
+**   't' name           tag: commit | tagger, email, time, message
+**   'u' name           upstream: | remote, branch
 **
 ** A change to one ref stores the nodes on its path. The rest of the engine
 ** reads and writes refs as one record, which is also what remotes exchange;
@@ -107,13 +107,13 @@ static int rmParse(const u8 *p, int n, RecMapEnt **paEnt, int *pnEnt){
   };
   RecMapEnt *a = 0;
   int nEnt = 0, nAlloc = 0;
-  int off = 1;
+  int off = 2;
   const u8 *z;
   int nz, k, rc;
 
   *paEnt = 0;
   *pnEnt = 0;
-  if( !p || n<1 || p[0]!=CS_REFS_FORMAT ) return SQLITE_CORRUPT;
+  if( !p || n<2 || p[0]!=CS_REFS_FORMAT || p[1]>1 ) return SQLITE_CORRUPT;
   rc = rmStr(p, n, &off, &z, &nz);
   if( rc!=SQLITE_OK ) return rc;
   nAlloc = 16;
@@ -181,8 +181,8 @@ static int rmKeyValue(
   int off = pEnt->off;
   int n = pEnt->end;
   u8 kind = aRmOrder[pEnt->group];
-  u8 aHead[5];
-  int nHead = 4;
+  u8 aHead[1];
+  int nHead = 0;
   const u8 *pRest = 0;
   int nRest = 0;
   u8 *pKey, *pPayload;
@@ -190,26 +190,21 @@ static int rmKeyValue(
 
   *ppKey = 0;
   if( ppVal ) *ppVal = 0;
+  if( kind==RM_DEFAULT ){
+    if( n-off<1 || p[off]>1 ) return SQLITE_CORRUPT;
+    aHead[0] = p[off++];
+    nHead = 1;
+  }
   rc = rmStr(p, n, &off, &z, &nz);
   if( rc!=SQLITE_OK ) return rc;
-  aHead[0] = (u8)pEnt->idx;
-  aHead[1] = (u8)(pEnt->idx>>8);
-  aHead[2] = (u8)(pEnt->idx>>16);
-  aHead[3] = (u8)(pEnt->idx>>24);
   switch( kind ){
     case RM_DEFAULT:
-      aHead[4] = (nz>0 && z[nz-1]==0);
-      nHead = 5;
-      if( aHead[4] ) nz--;
       if( rmHasNul(z, nz) ) return SQLITE_CORRUPT;
       pRest = z;
       nRest = nz;
       nz = 0;
       break;
     case RM_BRANCH:
-      aHead[4] = (nz>0 && z[nz-1]==0);
-      nHead = 5;
-      if( aHead[4] ) nz--;
       memcpy(aAddr[0].data, p+off, PROLLY_HASH_SIZE);
       memcpy(aAddr[1].data, p+off+PROLLY_HASH_SIZE, PROLLY_HASH_SIZE);
       nAddr = 2;
@@ -272,11 +267,10 @@ static void rmPutU32(u8 **pp, u32 v){
   *pp += 4;
 }
 
-static void rmPutStr(u8 **pp, const u8 *z, int n, int bPad){
-  rmPutU32(pp, (u32)(n + bPad));
+static void rmPutStr(u8 **pp, const u8 *z, int n){
+  rmPutU32(pp, (u32)n);
   if( n>0 ) memcpy(*pp, z, (size_t)n);
   *pp += n;
-  if( bPad ) *(*pp)++ = 0;
 }
 
 /* Writes the record the loaded entries came from. With pOut NULL it only
@@ -303,51 +297,114 @@ static int rmEmit(const RecMapLoad *p, u8 *pOut, i64 *pnOut){
                                    &pPay, &nPay);
       if( rc!=SQLITE_OK ) return rc;
       if( kind==RM_DEFAULT ){
-        int bPad;
-        if( nKey!=0 || nAddr!=0 || nPay<5 ) return SQLITE_CORRUPT;
-        bPad = pPay[4]!=0;
-        n += 4 + (nPay-5) + bPad;
-        if( pOut ) rmPutStr(&q, pPay+5, nPay-5, bPad);
-      }else if( kind==RM_BRANCH ){
-        int bPad;
-        if( nAddr!=2 || nPay!=5 ) return SQLITE_CORRUPT;
-        bPad = pPay[4]!=0;
-        n += 4 + nKey + bPad + 2*PROLLY_HASH_SIZE;
+        if( nKey!=0 || nAddr!=0 || nPay<1 || pPay[0]>1 ) return SQLITE_CORRUPT;
+        n += 5 + (nPay-1);
         if( pOut ){
-          rmPutStr(&q, pKey, nKey, bPad);
+          *q++ = pPay[0];
+          rmPutStr(&q, pPay+1, nPay-1);
+        }
+      }else if( kind==RM_BRANCH ){
+        if( nAddr!=2 || nPay!=0 ) return SQLITE_CORRUPT;
+        n += 4 + nKey + 2*PROLLY_HASH_SIZE;
+        if( pOut ){
+          rmPutStr(&q, pKey, nKey);
           memcpy(q, pAddr, 2*PROLLY_HASH_SIZE);
           q += 2*PROLLY_HASH_SIZE;
         }
       }else if( kind==RM_TRACKING ){
         const u8 *pSep = nKey>0 ? memchr(pKey, 0, (size_t)nKey) : 0;
         int nRemote;
-        if( !pSep || nAddr!=1 || nPay!=4 ) return SQLITE_CORRUPT;
+        if( !pSep || nAddr!=1 || nPay!=0 ) return SQLITE_CORRUPT;
         nRemote = (int)(pSep - pKey);
         n += 8 + (nKey-1) + PROLLY_HASH_SIZE;
         if( pOut ){
-          rmPutStr(&q, pKey, nRemote, 0);
-          rmPutStr(&q, pSep+1, nKey-nRemote-1, 0);
+          rmPutStr(&q, pKey, nRemote);
+          rmPutStr(&q, pSep+1, nKey-nRemote-1);
           memcpy(q, pAddr, PROLLY_HASH_SIZE);
           q += PROLLY_HASH_SIZE;
         }
       }else{
         int nHash = kind==RM_TAG ? PROLLY_HASH_SIZE : 0;
-        if( nAddr!=(kind==RM_TAG) || nPay<4 ) return SQLITE_CORRUPT;
-        n += 4 + nKey + nHash + (nPay-4);
+        if( nAddr!=(kind==RM_TAG) ) return SQLITE_CORRUPT;
+        n += 4 + nKey + nHash + nPay;
         if( pOut ){
-          rmPutStr(&q, pKey, nKey, 0);
+          rmPutStr(&q, pKey, nKey);
           if( nHash ){
             memcpy(q, pAddr, PROLLY_HASH_SIZE);
             q += PROLLY_HASH_SIZE;
           }
-          memcpy(q, pPay+4, (size_t)(nPay-4));
-          q += nPay-4;
+          if( nPay>0 ) memcpy(q, pPay, (size_t)nPay);
+          q += nPay;
         }
       }
     }
   }
   if( pOut && q!=pOut+n ) return SQLITE_CORRUPT;
   *pnOut = n;
+  return SQLITE_OK;
+}
+
+/* Orders two entries of one kind as the map orders their keys. */
+static int rmEntCmp(
+  const u8 *p, u8 kind, const RecMapEnt *pA, const RecMapEnt *pB
+){
+  int offA = pA->off, offB = pB->off, k;
+  for(k=0; k<(kind==RM_TRACKING ? 2 : 1); k++){
+    int nA = (int)CS_READ_U32(p+offA), nB = (int)CS_READ_U32(p+offB);
+    int c = memcmp(p+offA+4, p+offB+4, (size_t)(nA<nB ? nA : nB));
+    if( c ) return c;
+    if( nA!=nB ) return nA<nB ? -1 : 1;
+    offA += 4+nA;
+    offB += 4+nB;
+  }
+  return 0;
+}
+
+/* Puts each kind's entries in key order, in place: the order a record read
+** back from the map has, so every record of the same refs is the same
+** bytes. */
+int chunkStoreRefsRecordSort(u8 *p, int n){
+  RecMapEnt *a = 0;
+  int nEnt = 0, i, j, bSorted = 1;
+  u8 *pNew, *q;
+  int rc = rmParse(p, n, &a, &nEnt);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=2; i<nEnt && bSorted; i++){
+    bSorted = a[i].group!=a[i-1].group
+           || rmEntCmp(p, aRmOrder[a[i].group], &a[i-1], &a[i])<=0;
+  }
+  if( bSorted ){
+    sqlite3_free(a);
+    return SQLITE_OK;
+  }
+  pNew = sqlite3_malloc64((sqlite3_uint64)n);
+  if( !pNew ){
+    sqlite3_free(a);
+    return SQLITE_NOMEM;
+  }
+  /* Entries arrive nearly in order: one new name among sorted ones. */
+  for(i=2; i<nEnt; i++){
+    RecMapEnt e = a[i];
+    for(j=i; j>1 && a[j-1].group==e.group
+          && rmEntCmp(p, aRmOrder[e.group], &a[j-1], &e)>0; j--){
+      a[j] = a[j-1];
+    }
+    a[j] = e;
+  }
+  memcpy(pNew, p, (size_t)a[0].end);
+  q = pNew + a[0].end;
+  for(i=1, j=1; i<RM_NGROUP; i++){
+    int nGroup = 0;
+    while( j+nGroup<nEnt && a[j+nGroup].group==i ) nGroup++;
+    rmPutU32(&q, (u32)nGroup);
+    for(; nGroup>0; nGroup--, j++){
+      memcpy(q, p+a[j].off, (size_t)(a[j].end-a[j].off));
+      q += a[j].end-a[j].off;
+    }
+  }
+  memcpy(p, pNew, (size_t)n);
+  sqlite3_free(pNew);
+  sqlite3_free(a);
   return SQLITE_OK;
 }
 

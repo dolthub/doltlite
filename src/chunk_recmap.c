@@ -240,11 +240,6 @@ static int recMapLoadAppend(RecMapLoad *p, const u8 *z, int n, int *piOff){
   return SQLITE_OK;
 }
 
-static int recMapItemCmp(const void *a, const void *b){
-  u32 x = ((const RecMapItem*)a)->idx, y = ((const RecMapItem*)b)->idx;
-  return x<y ? -1 : x>y;
-}
-
 /* The record a map holds, read from the map. */
 static int recMapRead(
   ChunkStore *cs, ProllyCache *pNodes, const RecMapCodec *pCodec,
@@ -254,7 +249,7 @@ static int recMapRead(
   RecMapLoad load;
   u8 *pOut = 0;
   i64 nOut = 0;
-  int res = 0, g, i, rc;
+  int res = 0, g, rc;
 
   *ppBlob = 0;
   *pnBlob = 0;
@@ -272,7 +267,7 @@ static int recMapRead(
     }
     if( rc!=SQLITE_OK ) break;
     g = pCodec->xGroup(pKey, nKey);
-    if( g<0 || g>=pCodec->nGroup || nPay<4 ){
+    if( g<0 || g>=pCodec->nGroup ){
       rc = SQLITE_CORRUPT;
       break;
     }
@@ -288,7 +283,6 @@ static int recMapRead(
       load.nItemAlloc[g] = nNew;
     }
     it = &load.aItem[g][load.nItem[g]];
-    it->idx = CS_READ_U32(pPay);
     it->nKey = nKey;
     it->nVal = nVal;
     rc = recMapLoadAppend(&load, pKey, nKey, &it->iKey);
@@ -298,15 +292,6 @@ static int recMapRead(
     rc = prollyCursorNext(&cur);
   }
   prollyCursorClose(&cur);
-  for(g=0; g<pCodec->nGroup && rc==SQLITE_OK; g++){
-    if( load.nItem[g]>1 ){
-      qsort(load.aItem[g], (size_t)load.nItem[g], sizeof(RecMapItem),
-            recMapItemCmp);
-    }
-    for(i=0; i<load.nItem[g]; i++){
-      if( load.aItem[g][i].idx!=(u32)i ) rc = SQLITE_CORRUPT;
-    }
-  }
   if( rc==SQLITE_OK ) rc = pCodec->xEmit(&load, 0, &nOut);
   if( rc==SQLITE_OK && nOut>INT_MAX ) rc = SQLITE_TOOBIG;
   if( rc==SQLITE_OK ){

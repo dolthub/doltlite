@@ -48,15 +48,14 @@ def chunk(data, digest):
 def first_working_set(data, refs):
     """The working set of the first branch in the refs map's root leaf.
 
-    A branch's value is 3 (two addresses follow), its commit, its working
-    set, its position and a pad flag. The first such value whose working set
-    is a chunk in the file is the one.
+    A branch's value is 3 (two addresses follow), its commit and its working
+    set. The first such value whose working set is a chunk in the file is
+    the one.
     """
     at = refs.find(b"\x03")
     while at >= 0:
-        tail = refs[at + 1 + 2 * HASH:at + 1 + 2 * HASH + 5]
-        if tail[:4] == b"\x00\x00\x00\x00" and tail[4:5] in (b"\x00", b"\x01"):
-            digest = bytes(refs[at + 1 + HASH:at + 1 + 2 * HASH])
+        digest = bytes(refs[at + 1 + HASH:at + 1 + 2 * HASH])
+        if len(digest) == HASH and any(digest):
             try:
                 chunk(data, digest)
                 return digest

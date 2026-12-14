@@ -14,7 +14,7 @@
 
 #define CHUNK_STORE_MAGIC 0x444C5443
 #define CHUNK_STORE_VERSION 13
-#define CS_REFS_FORMAT 8
+#define CS_REFS_FORMAT 9
 #define CHUNK_MANIFEST_SIZE 192
 #define CHUNK_INDEX_ENTRY_SIZE 32
 
@@ -635,6 +635,7 @@ int chunkStorePutRefsBlob(ChunkStore *cs, const u8 *pBlob, int nBlob,
 int chunkStoreGetRefsBlob(ChunkStore *cs, const ProllyHash *pHash,
                           u8 **ppBlob, int *pnBlob);
 int chunkStoreRefsAddress(const u8 *pBlob, int nBlob, ProllyHash *pOut);
+int chunkStoreRefsRecordSort(u8 *p, int n);
 int chunkStoreEditRefsMap(ChunkStore *cs, const ProllyHash *pBase,
                           const u8 *const *apItem, const int *anItem,
                           const u8 *aGroup, const u32 *aIdx,

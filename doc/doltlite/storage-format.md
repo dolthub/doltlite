@@ -19,7 +19,7 @@ written into the store, including:
 | Chunk-store header | `CHUNK_STORE_VERSION` | **13** |
 | Working set | `WS_FORMAT_VERSION` | **v6** (`DWS` magic) |
 | Catalog entries | `CATALOG_FORMAT_V6` | **0x47** |
-| Refs record | `CS_REFS_FORMAT` | **v8** |
+| Refs record | `CS_REFS_FORMAT` | **v9** |
 | Commit record | `DOLTLITE_COMMIT_V3` | **v3** |
 
 What version 13 changes from version 12:

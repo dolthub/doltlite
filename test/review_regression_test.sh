@@ -914,6 +914,7 @@ perl -e '
   print {$fh} chr(2), $manifest or die $!;
   close $fh or die $!;
 ' "$DB" "$GUARD22_VERSION"
+python3 "$GUARD22_SCRIPT_DIR/lib/manifest_seal.py" "$DB"
 
 LARGE_SIZE=$(stat -c%s "$DB" 2>/dev/null || stat -f%z "$DB")
 dltest_assert_int_ge "large_db_sparse_size" "$LARGE_SIZE" 2147483649

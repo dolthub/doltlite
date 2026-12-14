@@ -35,8 +35,8 @@ def main():
             conn.close()
 
     def positions(blob):
-        assert blob[0] == 8
-        offset = 1
+        assert blob[0] == 9
+        offset = 2
 
         def number():
             nonlocal offset

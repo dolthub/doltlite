@@ -6,12 +6,12 @@
 /* A record the engine reads and writes whole, stored as an address map with
 ** an entry per item. A codec says what the record's items are and how each
 ** becomes a key and a value; this layer keeps the map, edits the entries a
-** new record changed, and puts the record back together byte for byte.
+** new record changed, and puts a record back together from the map.
 **
 ** Items come in groups, in the record's order: every item of group 0, then
-** group 1, and so on. Each value's payload starts with the item's position
-** in its group as a 32-bit little-endian integer, which is what keeps the
-** record's order. */
+** group 1, and so on. Nothing in the map says where in its group an item
+** was, so two records that hold the same items have the same map, and the
+** record a map gives back lists each group in key order. */
 #define RECMAP_MAX_GROUP 8
 
 typedef struct RecMapEnt RecMapEnt;
@@ -26,15 +26,14 @@ struct RecMapEnt {
 
 typedef struct RecMapItem RecMapItem;
 struct RecMapItem {
-  u32 idx;
   int iKey;
   int nKey;
   int iVal;
   int nVal;
 };
 
-/* What a map held, grouped and sorted by position. Keys and values are
-** offsets into pBuf. */
+/* What a map held, grouped and in key order. Keys and values are offsets
+** into pBuf. */
 typedef struct RecMapLoad RecMapLoad;
 struct RecMapLoad {
   u8 *pBuf;

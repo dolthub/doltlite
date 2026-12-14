@@ -944,37 +944,26 @@ int chunkStoreUpdateTracking(ChunkStore *cs, const char *zRemote,
   return SQLITE_OK;
 }
 
-/* dolt_default_branch records itself as a trailing 0 on the default name
-** and on that branch's name. A v7 reader still matches the two strings and
-** stops at the first 0. */
-static int refsExplicitNamePad(const ChunkStore *cs, const char *zName){
-  const char *zDef = cs->refs.zDefaultBranch ? cs->refs.zDefaultBranch : "main";
-  if( !cs->refs.bDefaultExplicit || !zName ) return 0;
-  return strcmp(zName, zDef)==0;
-}
-
 static int refsAddSize(int *pSz, int inc){
   if( *pSz > INT_MAX - inc ) return SQLITE_TOOBIG;
   *pSz += inc;
   return SQLITE_OK;
 }
 
-static u8 *refsWriteLenStr(u8 *p, const char *z, int nPad){
+static u8 *refsWriteLenStr(u8 *p, const char *z){
   int n = z ? (int)strlen(z) : 0;
-  CS_WRITE_U32(p, n + nPad); p += 4;
+  CS_WRITE_U32(p, n); p += 4;
   if( n ){
     memcpy(p, z, n);
     p += n;
   }
-  if( nPad ) *p++ = 0;
   return p;
 }
 
 static int csSerializeRefsBlob(ChunkStore *cs, u8 **ppOut, int *pnOut){
   const char *def = cs->refs.zDefaultBranch ? cs->refs.zDefaultBranch : "main";
   int defLen = (int)strlen(def);
-  int defPad = cs->refs.bDefaultExplicit ? 1 : 0;
-  int sz = 1 + 4 + defLen + defPad + 4*5;
+  int sz = 2 + 4 + defLen + 4*5;
   int i;
   u8 *buf, *bufCur;
 
@@ -983,7 +972,6 @@ static int csSerializeRefsBlob(ChunkStore *cs, u8 **ppOut, int *pnOut){
 
   for(i=0; i<cs->refs.nBranches; i++){
     int inc = 4 + (int)strlen(cs->refs.aBranches[i].zName)
-            + refsExplicitNamePad(cs, cs->refs.aBranches[i].zName)
             + PROLLY_HASH_SIZE*2;
     if( refsAddSize(&sz, inc) ) return SQLITE_TOOBIG;
   }
@@ -1023,39 +1011,40 @@ static int csSerializeRefsBlob(ChunkStore *cs, u8 **ppOut, int *pnOut){
   if( !buf ) return SQLITE_NOMEM;
   bufCur = buf;
   *bufCur++ = CS_REFS_FORMAT;
-  bufCur = refsWriteLenStr(bufCur, def, defPad);
+  *bufCur++ = cs->refs.bDefaultExplicit ? 1 : 0;
+  bufCur = refsWriteLenStr(bufCur, def);
   CS_WRITE_U32(bufCur, cs->refs.nBranches); bufCur += 4;
   for(i=0; i<cs->refs.nBranches; i++){
     const BranchRef *b = &cs->refs.aBranches[i];
-    bufCur = refsWriteLenStr(bufCur, b->zName, refsExplicitNamePad(cs, b->zName));
+    bufCur = refsWriteLenStr(bufCur, b->zName);
     memcpy(bufCur, b->commitHash.data, PROLLY_HASH_SIZE); bufCur += PROLLY_HASH_SIZE;
     memcpy(bufCur, b->workingSetHash.data, PROLLY_HASH_SIZE); bufCur += PROLLY_HASH_SIZE;
   }
   CS_WRITE_U32(bufCur, cs->refs.nTags); bufCur += 4;
   for(i=0; i<cs->refs.nTags; i++){
     const TagRef *t = &cs->refs.aTags[i];
-    bufCur = refsWriteLenStr(bufCur, t->zName, 0);
+    bufCur = refsWriteLenStr(bufCur, t->zName);
     memcpy(bufCur, t->commitHash.data, PROLLY_HASH_SIZE); bufCur += PROLLY_HASH_SIZE;
-    bufCur = refsWriteLenStr(bufCur, t->zTagger, 0);
-    bufCur = refsWriteLenStr(bufCur, t->zEmail, 0);
+    bufCur = refsWriteLenStr(bufCur, t->zTagger);
+    bufCur = refsWriteLenStr(bufCur, t->zEmail);
     CS_WRITE_I64(bufCur, t->timestamp); bufCur += 8;
-    bufCur = refsWriteLenStr(bufCur, t->zMessage, 0);
+    bufCur = refsWriteLenStr(bufCur, t->zMessage);
   }
   CS_WRITE_U32(bufCur, cs->refs.nRemotes); bufCur += 4;
   for(i=0; i<cs->refs.nRemotes; i++){
-    bufCur = refsWriteLenStr(bufCur, cs->refs.aRemotes[i].zName, 0);
-    bufCur = refsWriteLenStr(bufCur, cs->refs.aRemotes[i].zUrl, 0);
+    bufCur = refsWriteLenStr(bufCur, cs->refs.aRemotes[i].zName);
+    bufCur = refsWriteLenStr(bufCur, cs->refs.aRemotes[i].zUrl);
   }
   CS_WRITE_U32(bufCur, cs->refs.nTracking); bufCur += 4;
   for(i=0; i<cs->refs.nTracking; i++){
     const TrackingBranch *tk = &cs->refs.aTracking[i];
-    bufCur = refsWriteLenStr(bufCur, tk->zRemote, 0);
-    bufCur = refsWriteLenStr(bufCur, tk->zBranch, 0);
+    bufCur = refsWriteLenStr(bufCur, tk->zRemote);
+    bufCur = refsWriteLenStr(bufCur, tk->zBranch);
     memcpy(bufCur, tk->commitHash.data, PROLLY_HASH_SIZE); bufCur += PROLLY_HASH_SIZE;
   }
   CS_WRITE_U32(bufCur, cs->refs.nSequences); bufCur += 4;
   for(i=0; i<cs->refs.nSequences; i++){
-    bufCur = refsWriteLenStr(bufCur, cs->refs.aSequences[i].zTableName, 0);
+    bufCur = refsWriteLenStr(bufCur, cs->refs.aSequences[i].zTableName);
     CS_WRITE_I64(bufCur, cs->refs.aSequences[i].iSeq); bufCur += 8;
   }
   CS_WRITE_U32(bufCur,cs->refs.nUpstreams); bufCur+=4;
@@ -1072,6 +1061,10 @@ static int csSerializeRefsBlob(ChunkStore *cs, u8 **ppOut, int *pnOut){
     }
   }
   assert( bufCur==buf+sz );
+  if( chunkStoreRefsRecordSort(buf, sz) ){
+    sqlite3_free(buf);
+    return SQLITE_NOMEM;
+  }
   *ppOut = buf;
   *pnOut = sz;
   return SQLITE_OK;
@@ -1088,7 +1081,7 @@ static int refsItemBytes(
   ProllyHash zero;
   i64 iNum = 0;
   int nStr = 1, nHash = 0, bNum = 0, iHashAt = 1, iNumAt = 99;
-  int nPad = 0;
+  int bLead = 0;
   i64 sz = 0;
   int k;
   u8 *buf, *p;
@@ -1097,12 +1090,11 @@ static int refsItemBytes(
   switch( g ){
     case CS_REFS_DEFAULT:
       az[0] = cs->refs.zDefaultBranch ? cs->refs.zDefaultBranch : "main";
-      nPad = cs->refs.bDefaultExplicit ? 1 : 0;
+      bLead = 1;
       break;
     case CS_REFS_BRANCH: {
       const BranchRef *b = idx>=0 ? &cs->refs.aBranches[idx] : 0;
       az[0] = b ? b->zName : pKey->z;
-      nPad = b ? refsExplicitNamePad(cs, b->zName) : 0;
       aHash[0] = b ? &b->commitHash : &zero;
       aHash[1] = b ? &b->workingSetHash : &zero;
       nHash = 2;
@@ -1149,11 +1141,12 @@ static int refsItemBytes(
       break;
   }
   for(k=0; k<nStr; k++) sz += 4 + (az[k] ? (i64)strlen(az[k]) : 0);
-  sz += nPad + (i64)nHash*PROLLY_HASH_SIZE + (bNum ? 8 : 0);
+  sz += bLead + (i64)nHash*PROLLY_HASH_SIZE + (bNum ? 8 : 0);
   if( sz>INT_MAX ) return SQLITE_TOOBIG;
   buf = sqlite3_malloc64((sqlite3_uint64)sz);
   if( !buf ) return SQLITE_NOMEM;
   p = buf;
+  if( bLead ) *p++ = cs->refs.bDefaultExplicit ? 1 : 0;
   for(k=0; k<=nStr; k++){
     if( k==iHashAt ){
       int h;
@@ -1166,7 +1159,7 @@ static int refsItemBytes(
       CS_WRITE_I64(p, iNum);
       p += 8;
     }
-    if( k<nStr ) p = refsWriteLenStr(p, az[k], k==0 ? nPad : 0);
+    if( k<nStr ) p = refsWriteLenStr(p, az[k]);
   }
   assert( p==buf+sz );
   *ppOut = buf;
@@ -1283,9 +1276,10 @@ static int refsSerializeWhole(ChunkStore *cs){
    && !cs->refs.bDefaultExplicit
    && (!cs->refs.zDefaultBranch || strcmp(cs->refs.zDefaultBranch, "main")==0)
    && strcmp(cs->refs.aBranches[0].zName, "main")==0 ){
-    u8 aBuf[81];
+    u8 aBuf[82];
     u8 *p = aBuf;
     *p++ = CS_REFS_FORMAT;
+    *p++ = 0;
     CS_WRITE_U32(p,4); p+=4;
     memcpy(p, "main", 4); p+=4;
     CS_WRITE_U32(p,1); p+=4;

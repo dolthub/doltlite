@@ -5679,6 +5679,7 @@ static void run_chunk_walk_corruption(void){
     };
     static const u8 currentRefsV8[] = {
       CS_REFS_FORMAT,
+      0,
       0, 0, 0, 0,
       0, 0, 0, 0,
       0, 0, 0, 0,
@@ -13466,12 +13467,12 @@ static void run_failed_refs_restore_keeps_refs(void){
       queryScalarText(db, "SELECT count(*) FROM dolt_branches");
       sqlite3_snprintf(sizeof(zLive), zLive, "%s", queryScalarText(db, zRefs));
       check("failed_refs_restore_live_refs",
-            strcmp(zLive, "main,feat|v1")==0);
+            strcmp(zLive, "feat,main|v1")==0);
       sqlite3_close(db);
       check("failed_refs_restore_reopen", open_db(dbpath, &fresh)==SQLITE_OK);
       if( fresh ){
         check("failed_refs_restore_durable_refs",
-              strcmp(queryScalarText(fresh, zRefs), "main,feat|v1")==0);
+              strcmp(queryScalarText(fresh, zRefs), "feat,main|v1")==0);
         sqlite3_close(fresh);
       }
       if( hits==0 ) break;
@@ -20342,6 +20343,7 @@ static void run_refs_deserialize_overflow_guard(void){
     ChunkStore cs;
     int n, rc;
     *p++ = CS_REFS_FORMAT;                    /* version */
+    *p++ = 0;                                 /* default not explicit */
     CS_WRITE_U32(p, 4); p += 4;               /* default branch name length */
     memcpy(p, "main", 4); p += 4;
     CS_WRITE_U32(p, 1); p += 4;               /* nBranches */
@@ -20672,7 +20674,7 @@ static void run_storage_format_v13(void){
   nData = 0;
 
   rc = chunkStoreSerializeRefsToBlob(cs, &pData, &nData);
-  check("storage_v13_refs_are_v8",
+  check("storage_v13_refs_are_v9",
         rc==SQLITE_OK && nData>0 && pData[0]==CS_REFS_FORMAT);
   sqlite3_free(pData);
   doltliteCommitClear(&commit);

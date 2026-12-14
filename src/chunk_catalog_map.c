@@ -7,8 +7,8 @@
 
 /* A catalog is stored as an address map with one entry per table or index:
 **
-**   'e' name 0 number [nth]  table root | position, number, flags, the rest
-**   'h'                      | 0, the catalog's header
+**   'e' name 0 number [nth]  table root | number, flags, the rest
+**   'h'                      | the catalog's header
 **
 ** so a write to one table stores the nodes on the path to its entry, and gc
 ** and push find every table root in the entries' addresses. The rest of the
@@ -86,7 +86,7 @@ static int cmKeyValue(
     if( !pKey ) return SQLITE_NOMEM;
     pKey[0] = CM_HEADER;
     nKey = 1;
-    nPayload = 4 + nItem;
+    nPayload = nItem;
   }else{
     CatalogRawEntry e;
     const u8 *q = pItem;
@@ -110,7 +110,7 @@ static int cmKeyValue(
     }
     memcpy(root.data, e.pRoot, PROLLY_HASH_SIZE);
     nAddr = 1;
-    nPayload = 4 + nItem - PROLLY_HASH_SIZE;
+    nPayload = nItem - PROLLY_HASH_SIZE;
   }
   *ppKey = pKey;
   *pnKey = nKey;
@@ -121,16 +121,12 @@ static int cmKeyValue(
     *ppKey = 0;
     return SQLITE_NOMEM;
   }
-  pPayload[0] = (u8)pEnt->idx;
-  pPayload[1] = (u8)(pEnt->idx>>8);
-  pPayload[2] = (u8)(pEnt->idx>>16);
-  pPayload[3] = (u8)(pEnt->idx>>24);
   if( nAddr ){
-    memcpy(pPayload+4, pItem, CM_ENTRY_HEAD);
-    memcpy(pPayload+4+CM_ENTRY_HEAD, pItem+CM_ENTRY_HEAD+PROLLY_HASH_SIZE,
+    memcpy(pPayload, pItem, CM_ENTRY_HEAD);
+    memcpy(pPayload+CM_ENTRY_HEAD, pItem+CM_ENTRY_HEAD+PROLLY_HASH_SIZE,
            (size_t)(nItem-CM_ENTRY_HEAD-PROLLY_HASH_SIZE));
   }else{
-    memcpy(pPayload+4, pItem, (size_t)nItem);
+    memcpy(pPayload, pItem, (size_t)nItem);
   }
   rc = prollyAddrMapEncode(&root, nAddr, pPayload, nPayload, ppVal, pnVal);
   sqlite3_free(pPayload);
@@ -147,47 +143,100 @@ static int cmGroup(const u8 *pKey, int nKey){
   return -1;
 }
 
+typedef struct CmSorted CmSorted;
+struct CmSorted {
+  const u8 *pAddr;
+  const u8 *pPay;
+  int nPay;
+  int iKeyOrder;
+};
+
+/* The offset of an entry's strings in its payload: type, name and table
+** name, each with a 16-bit length ahead of all three. */
+#define CM_STR_LEN_OFF (CM_ENTRY_HEAD + PROLLY_HASH_SIZE + CAT_ENTRY_IDENT_SIZE)
+#define CM_STR_OFF (CM_STR_LEN_OFF + 6)
+
+static int cmStrCmp(const u8 *pA, int nA, const u8 *pB, int nB){
+  int c = memcmp(pA, pB, (size_t)(nA<nB ? nA : nB));
+  return c ? c : nA-nB;
+}
+
+/* The order the catalog's writer gives its entries: type, table name, name,
+** number. The map keeps them by name, so this is what makes the record that
+** comes back the record that went in. */
+static int cmSortedCmp(const void *a, const void *b){
+  const CmSorted *pA = (const CmSorted*)a, *pB = (const CmSorted*)b;
+  const u8 *zA = pA->pPay + CM_STR_OFF, *zB = pB->pPay + CM_STR_OFF;
+  int nTypeA = pA->pPay[CM_STR_LEN_OFF] | (pA->pPay[CM_STR_LEN_OFF+1]<<8);
+  int nNameA = pA->pPay[CM_STR_LEN_OFF+2] | (pA->pPay[CM_STR_LEN_OFF+3]<<8);
+  int nTblA = pA->pPay[CM_STR_LEN_OFF+4] | (pA->pPay[CM_STR_LEN_OFF+5]<<8);
+  int nTypeB = pB->pPay[CM_STR_LEN_OFF] | (pB->pPay[CM_STR_LEN_OFF+1]<<8);
+  int nNameB = pB->pPay[CM_STR_LEN_OFF+2] | (pB->pPay[CM_STR_LEN_OFF+3]<<8);
+  int nTblB = pB->pPay[CM_STR_LEN_OFF+4] | (pB->pPay[CM_STR_LEN_OFF+5]<<8);
+  u32 iA = CS_READ_U32(pA->pPay), iB = CS_READ_U32(pB->pPay);
+  int c = cmStrCmp(zA, nTypeA, zB, nTypeB);
+  if( c==0 ){
+    c = cmStrCmp(zA+nTypeA+nNameA, nTblA, zB+nTypeB+nNameB, nTblB);
+  }
+  if( c==0 ) c = cmStrCmp(zA+nTypeA, nNameA, zB+nTypeB, nNameB);
+  if( c ) return c;
+  if( iA!=iB ) return iA<iB ? -1 : 1;
+  return pA->iKeyOrder - pB->iKeyOrder;
+}
+
 static int cmEmit(const RecMapLoad *p, u8 *pOut, i64 *pnOut){
+  const RecMapItem *pHdr = p->aItem[0];
+  const u8 *pAddr, *pPay;
+  int nAddr, nPay, nTables = 0, i, rc;
+  const u8 *pEntries;
+  CmSorted *a;
   u8 *q = pOut;
-  i64 n = 0;
-  int g, i;
+  i64 n;
+
   if( p->nItem[0]!=1 ) return SQLITE_CORRUPT;
-  for(g=0; g<2; g++){
-    for(i=0; i<p->nItem[g]; i++){
-      const RecMapItem *it = &p->aItem[g][i];
-      const u8 *pAddr, *pPay;
-      int nAddr, nPay;
-      int rc = prollyAddrMapDecode(p->pBuf+it->iVal, it->nVal, &pAddr, &nAddr,
-                                   &pPay, &nPay);
-      if( rc!=SQLITE_OK ) return rc;
-      if( g==0 ){
-        if( nAddr!=0 || nPay!=4+CAT_HEADER_SIZE_V5 ) return SQLITE_CORRUPT;
-        n += nPay-4;
-        if( pOut ){
-          int nTables = 0;
-          const u8 *pEntries;
-          memcpy(q, pPay+4, (size_t)(nPay-4));
-          if( !catalogParseHeader(q, nPay-4, &nTables, &pEntries)
-           || nTables!=p->nItem[1] ){
-            return SQLITE_CORRUPT;
-          }
-          q += nPay-4;
-        }
-      }else{
-        if( nAddr!=1 || nPay<4+CM_ENTRY_HEAD ) return SQLITE_CORRUPT;
-        n += (nPay-4) + PROLLY_HASH_SIZE;
-        if( pOut ){
-          memcpy(q, pPay+4, CM_ENTRY_HEAD);
-          q += CM_ENTRY_HEAD;
-          memcpy(q, pAddr, PROLLY_HASH_SIZE);
-          q += PROLLY_HASH_SIZE;
-          memcpy(q, pPay+4+CM_ENTRY_HEAD, (size_t)(nPay-4-CM_ENTRY_HEAD));
-          q += nPay-4-CM_ENTRY_HEAD;
-        }
+  rc = prollyAddrMapDecode(p->pBuf+pHdr->iVal, pHdr->nVal, &pAddr, &nAddr,
+                           &pPay, &nPay);
+  if( rc!=SQLITE_OK ) return rc;
+  if( nAddr!=0 || nPay!=CAT_HEADER_SIZE_V5
+   || !catalogParseHeader(pPay, nPay, &nTables, &pEntries)
+   || nTables!=p->nItem[1] ){
+    return SQLITE_CORRUPT;
+  }
+  n = nPay;
+  if( pOut ){
+    memcpy(q, pPay, (size_t)nPay);
+    q += nPay;
+  }
+  a = sqlite3_malloc64(((sqlite3_uint64)nTables+1)*sizeof(CmSorted));
+  if( !a ) return SQLITE_NOMEM;
+  for(i=0; i<nTables && rc==SQLITE_OK; i++){
+    const RecMapItem *it = &p->aItem[1][i];
+    rc = prollyAddrMapDecode(p->pBuf+it->iVal, it->nVal, &a[i].pAddr, &nAddr,
+                             &a[i].pPay, &a[i].nPay);
+    if( rc==SQLITE_OK ){
+      const u8 *z = a[i].pPay + CM_STR_LEN_OFF;
+      if( nAddr!=1 || a[i].nPay<CM_STR_OFF
+       || a[i].nPay!=CM_STR_OFF + (z[0]|(z[1]<<8)) + (z[2]|(z[3]<<8))
+                                + (z[4]|(z[5]<<8)) ){
+        rc = SQLITE_CORRUPT;
       }
     }
+    a[i].iKeyOrder = i;
+    n += a[i].nPay + PROLLY_HASH_SIZE;
   }
-  if( pOut && q!=pOut+n ) return SQLITE_CORRUPT;
+  if( rc==SQLITE_OK && pOut ){
+    qsort(a, (size_t)nTables, sizeof(CmSorted), cmSortedCmp);
+    for(i=0; i<nTables; i++){
+      memcpy(q, a[i].pPay, CM_ENTRY_HEAD);
+      q += CM_ENTRY_HEAD;
+      memcpy(q, a[i].pAddr, PROLLY_HASH_SIZE);
+      q += PROLLY_HASH_SIZE;
+      memcpy(q, a[i].pPay+CM_ENTRY_HEAD, (size_t)(a[i].nPay-CM_ENTRY_HEAD));
+      q += a[i].nPay-CM_ENTRY_HEAD;
+    }
+  }
+  sqlite3_free(a);
+  if( rc!=SQLITE_OK ) return rc;
   *pnOut = n;
   return SQLITE_OK;
 }

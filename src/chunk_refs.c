@@ -495,6 +495,7 @@ static int csDecodeRefsV8(
 ){
   CsRefsReader reader;
   const u8 *pVersion;
+  const u8 *pExplicit;
   const u8 *pDefaultBranch;
   int nDefaultBranch;
   int nBranches;
@@ -513,16 +514,13 @@ static int csDecodeRefsV8(
   reader.zArena = 0;
   rc = refsTake(&reader, 1, &pVersion);
   if( rc!=SQLITE_OK || pVersion[0]!=CS_REFS_FORMAT ) return SQLITE_CORRUPT;
+  rc = refsTake(&reader, 1, &pExplicit);
+  if( rc!=SQLITE_OK || pExplicit[0]>1 ) return SQLITE_CORRUPT;
   rc = refsReadStringView(&reader,
       pRefs ? &pRefs->zDefaultBranch : 0,
       &pDefaultBranch, &nDefaultBranch);
   if( rc!=SQLITE_OK ) return rc;
-  /* A trailing 0 marks an explicit dolt_default_branch. The branch entry
-  ** carries the same byte, so the name match below still holds. */
-  if( pRefs ){
-    pRefs->bDefaultExplicit = nDefaultBranch>0
-        && pDefaultBranch[nDefaultBranch-1]==0;
-  }
+  if( pRefs ) pRefs->bDefaultExplicit = pExplicit[0];
 
   rc = refsReadCount(&reader, 4 + 2*PROLLY_HASH_SIZE, &nBranches);
   if( rc!=SQLITE_OK ) return rc;
