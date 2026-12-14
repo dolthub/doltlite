@@ -3239,6 +3239,10 @@ doltlite-remotesrv$(T.exe):	$(TOP)/src/remotesrv_main.c \
 		$(LDFLAGS.libsqlite3)
 all: doltlite-remotesrv$(T.exe)
 
+doltlite-migrate$(T.exe):	$(TOP)/tool/doltlite_migrate.c
+	$(T.link) -o $@ $(TOP)/tool/doltlite_migrate.c $(LDFLAGS.dlopen)
+all: doltlite-migrate$(T.exe)
+
 # The Linux shared library carries SONAME libdoltlite.so.0, so that is the name
 # a consumer resolves at runtime, not libdoltlite.so. Install it under the
 # SONAME with the unversioned developer link beside it -- the same split the deb
@@ -3267,8 +3271,8 @@ install-doltlite-headers: doltlite.h $(install-dir.include)
 		"$(install-dir.include)"
 install: install-doltlite-headers
 
-install-shell-0: doltlite$(T.exe) doltlite-remotesrv$(T.exe) $(install-dir.bin)
-	$(INSTALL) doltlite$(T.exe) doltlite-remotesrv$(T.exe) "$(install-dir.bin)"
+install-shell-0: doltlite$(T.exe) doltlite-remotesrv$(T.exe) doltlite-migrate$(T.exe) $(install-dir.bin)
+	$(INSTALL) doltlite$(T.exe) doltlite-remotesrv$(T.exe) doltlite-migrate$(T.exe) "$(install-dir.bin)"
 install-shell-1:
 install: install-shell-$(HAVE_WASI_SDK) install-doltlite-lib
 

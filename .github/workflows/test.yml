@@ -748,8 +748,12 @@ jobs:
       if: ${{ !cancelled() }}
       run: |
         old=$(find .compat-cache -mindepth 2 -maxdepth 2 -name doltlite -path '*/v*' | sort -V | tail -n 1)
+        old_lib="$(dirname "$old")/libdoltlite.so"
         test -x "$old"
-        bash test/doltlite_migrate_test.sh build/doltlite "$old"
+        test -f "$old_lib"
+        test -x build/doltlite-migrate
+        test -f build/libdoltlite.so
+        bash test/doltlite_migrate_test.sh build/doltlite "$old" build/doltlite-migrate build/libdoltlite.so "$old_lib"
 
     - name: Contract tests
       if: ${{ !cancelled() }}

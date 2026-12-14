@@ -24,8 +24,8 @@ class Doltlite < Formula
   def install
     mkdir "build" do
       system "../configure"
-      system "make", "doltlite", "doltlite-remotesrv", "doltlite-lib"
-      bin.install "doltlite", "doltlite-remotesrv"
+      system "make", "doltlite", "doltlite-remotesrv", "doltlite-migrate", "doltlite-lib"
+      bin.install "doltlite", "doltlite-remotesrv", "doltlite-migrate"
       # Install the embedding header as doltlite.h only. We do NOT
       # ship sqlite3.h: spoofing the canonical SQLite header path
       # collides with the system's sqlite3 packages on the same

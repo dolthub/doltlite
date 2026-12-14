@@ -1,18 +1,27 @@
 #!/bin/bash
 
-# Migrates the frozen version 12 corpus with tool/doltlite-migrate.py.
+# Migrates the frozen version 12 corpus with doltlite-migrate.
 #
-#   doltlite_migrate_test.sh <current doltlite> <doltlite that reads version 12>
+#   doltlite_migrate_test.sh <current doltlite> <v12 doltlite> \
+#       [doltlite-migrate] [current libdoltlite] [v12 libdoltlite]
 #
-# The second binary is a version 12 release build; this engine cannot read the
-# corpus itself, which is the point of the tool.
+# The v12 library is from a version 12 build; the current engine cannot read
+# the corpus itself, which is the point of doltlite-migrate.
 
 set -u
 
-NEW="${1:?usage: doltlite_migrate_test.sh <current doltlite> <version 12 doltlite>}"
-OLD="${2:?usage: doltlite_migrate_test.sh <current doltlite> <version 12 doltlite>}"
+NEW="${1:?usage: doltlite_migrate_test.sh <current doltlite> <v12 doltlite> [doltlite-migrate] [new lib] [old lib]}"
+OLD="${2:?usage: doltlite_migrate_test.sh <current doltlite> <v12 doltlite> [doltlite-migrate] [new lib] [old lib]}"
+MIG="${3:-$(dirname "$NEW")/doltlite-migrate}"
+if [ "$(uname -s)" = "Darwin" ]; then
+  LIBEXT="dylib"
+else
+  LIBEXT="so"
+fi
+NEW_LIB="${4:-$(dirname "$NEW")/libdoltlite.$LIBEXT}"
+OLD_LIB="${5:-$(dirname "$OLD")/libdoltlite.$LIBEXT}"
+
 DIR="$(cd "$(dirname "$0")" && pwd)"
-TOOL="$DIR/../tool/doltlite-migrate.py"
 CORPUS="$DIR/format-corpus/v12/seed.db"
 TMPROOT=$(mktemp -d)
 trap "rm -rf $TMPROOT" EXIT
@@ -46,7 +55,7 @@ before=$(sha "$CORPUS")
 for run in a b; do
   mkdir "$TMPROOT/$run"
   cp "$CORPUS" "$TMPROOT/$run/old.db"
-  python3 "$TOOL" --old-binary "$OLD" --new-binary "$NEW" --verify all --quiet \
+  "$MIG" --old-lib "$OLD_LIB" --new-lib "$NEW_LIB" --verify all --quiet \
     "$TMPROOT/$run/old.db" "$TMPROOT/$run/new.db" 2>"$TMPROOT/$run/err"
   check "migrate_${run}_exit" "0" "$?"
 done
@@ -81,6 +90,18 @@ check "commit_map_lists_every_commit" "8" "$(wc -l < "$A.commit-map.tsv" | tr -d
 "$NEW" "$A" "CREATE TABLE after_migrate(id INTEGER PRIMARY KEY); SELECT dolt_commit('-Am', 'after'); SELECT dolt_gc();" >/dev/null 2>&1
 check "migrated_file_commits_and_collects" "ok" "$("$NEW" "$A" "PRAGMA integrity_check;")"
 
+# Auto-discovery: place libdoltlite-v12 and libdoltlite beside doltlite-migrate
+# and run with zero --old-lib / --new-lib flags.
+AUTO="$TMPROOT/auto"
+mkdir -p "$AUTO/bin"
+cp "$MIG" "$AUTO/bin/doltlite-migrate"
+cp "$OLD_LIB" "$AUTO/bin/libdoltlite-v12.$LIBEXT"
+cp "$NEW_LIB" "$AUTO/bin/libdoltlite.$LIBEXT"
+cp "$CORPUS" "$AUTO/old.db"
+"$AUTO/bin/doltlite-migrate" --verify tips --quiet "$AUTO/old.db" "$AUTO/out.db" 2>"$AUTO/err"
+check "autodiscovery_exit" "0" "$?"
+check "autodiscovery_matches_explicit" "$("$NEW" "$TMPROOT/b/new.db" "$tips;")" "$("$NEW" "$AUTO/out.db" "$tips;")"
+
 # Bytes a text pipe would change, and triggers a replay must not fire.
 B="$TMPROOT/bytes"
 mkdir "$B"
@@ -95,7 +116,7 @@ INSERT INTO guard VALUES(1);
 CREATE TRIGGER g_bi BEFORE INSERT ON guard BEGIN SELECT RAISE(ABORT,'guard full'); END;
 SELECT dolt_commit('-Am','crlf'||char(13)||char(10)||'message');
 SELECT dolt_tag('v1','-m','tag'||char(13)||char(10)||'message');" >/dev/null 2>&1
-python3 "$TOOL" --old-binary "$OLD" --new-binary "$NEW" --verify all --quiet \
+"$MIG" --old-lib "$OLD_LIB" --new-lib "$NEW_LIB" --verify all --quiet \
   "$B/old.db" "$B/new.db" 2>"$B/err"
 check "migrate_bytes_exit" "0" "$?"
 check "text_bytes_and_messages_survive" "6C696E65310D0A6C696E6532
@@ -106,6 +127,44 @@ C3285AFF
 SELECT count(*) FROM audit;
 SELECT hex(message) FROM dolt_log LIMIT 1;
 SELECT hex(message) FROM dolt_tags;" 2>&1)"
+
+# Remote-to-remote workflow: --from-remote clones a multi-branch v12 file://
+# remote, materializes ALL remote branches & tags (no silent branch loss),
+# migrates to v13, and --push pushes every branch & tag to a fresh v13 remote.
+R="$TMPROOT/remote"
+mkdir -p "$R"
+"$OLD" "$R/v12-origin.db" "CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);
+INSERT INTO items VALUES(1, 'main-row');
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_tag('v1.0', '-m', 'first release');
+SELECT dolt_checkout('-b', 'feat');
+INSERT INTO items VALUES(2, 'feat-row');
+SELECT dolt_commit('-Am', 'feat commit');
+SELECT dolt_checkout('main');" >/dev/null 2>&1
+"$NEW" "$R/v13-origin.db" "SELECT dolt_version();" >/dev/null 2>&1
+
+"$MIG" --old-lib "$OLD_LIB" --new-lib "$NEW_LIB" --verify tips --quiet \
+  --from-remote "file://$R/v12-origin.db" \
+  --push "file://$R/v13-origin.db" \
+  "$R/migrated.db" 2>"$R/err"
+check "from_remote_and_push_exit" "0" "$?"
+check "from_remote_kept_all_branches" "feat main" \
+  "$("$NEW" "$R/migrated.db" "SELECT group_concat(name, ' ') FROM (SELECT name FROM dolt_branches ORDER BY name);")"
+check "from_remote_repointed_origin" "file://$R/v13-origin.db" \
+  "$("$NEW" "$R/migrated.db" "SELECT url FROM dolt_remotes WHERE name='origin';")"
+check "push_landed_all_branches" "feat main" \
+  "$("$NEW" "$R/v13-origin.db" "SELECT group_concat(name, ' ') FROM (SELECT name FROM dolt_branches ORDER BY name);")"
+check "push_landed_tags" "v1.0" \
+  "$("$NEW" "$R/v13-origin.db" "SELECT tag_name FROM dolt_tags;")"
+check "push_feat_data_intact" "1|main-row
+2|feat-row" \
+  "$("$NEW" "$R/v13-origin.db/feat" "SELECT id, val FROM items ORDER BY id;")"
+
+# Refuses migrating when source and target formats match unless --force-same-format.
+"$MIG" --old-lib "$NEW_LIB" --new-lib "$NEW_LIB" --quiet "$A" "$TMPROOT/same.db" >/dev/null 2>&1
+check "refuses_same_format_by_default" "1" "$?"
+"$MIG" --old-lib "$NEW_LIB" --new-lib "$NEW_LIB" --force-same-format --quiet "$A" "$TMPROOT/same.db" >/dev/null 2>&1
+check "force_same_format_succeeds" "0" "$?"
 
 echo
 echo "doltlite_migrate_test: $pass passed, $fail failed"

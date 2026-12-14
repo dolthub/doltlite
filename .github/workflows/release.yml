@@ -174,7 +174,7 @@ jobs:
         cd build
         ../configure
         make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" DOLTLITE_SINGLE_FILE=1 \
-          doltlite-remotesrv doltlite-lib
+          doltlite-remotesrv doltlite-migrate doltlite-lib
 
     - name: Configure and build libraries (Windows)
       if: runner.os == 'Windows'
@@ -183,6 +183,28 @@ jobs:
         cd build
         ../configure
         make -j$(nproc) doltlite-lib
+        make -j$(nproc) 'T.link=$(T.cc.sqlite) -static' doltlite-migrate.exe
+
+    - name: Stage frozen v12 reader library for doltlite-migrate
+      shell: bash
+      env:
+        V12_VER: 0.51.20
+        TARGET: ${{ matrix.target }}
+        LIB_EXT: ${{ matrix.lib_ext }}
+      run: |
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        asset="doltlite-lib-${TARGET}-${V12_VER}.zip"
+        url="https://github.com/dolthub/doltlite/releases/download/v${V12_VER}/${asset}"
+        curl -fsSL -o "$tmp/$asset" "$url"
+        if command -v unzip >/dev/null 2>&1; then
+          unzip -q "$tmp/$asset" -d "$tmp"
+        else
+          7z x -y -o"$tmp" "$tmp/$asset" >/dev/null
+        fi
+        src_lib="$tmp/doltlite-lib-${TARGET}-${V12_VER}/libdoltlite${LIB_EXT}"
+        test -f "$src_lib"
+        cp "$src_lib" "build/libdoltlite-v12${LIB_EXT}"
 
     - name: Stage checked CLI
       shell: bash
@@ -194,7 +216,7 @@ jobs:
       if: runner.os == 'Windows'
       shell: msys2 {0}
       run: |
-        bash test/windows_runtime_dependencies.sh build/doltlite.exe build/libdoltlite.dll
+        bash test/windows_runtime_dependencies.sh build/doltlite.exe build/doltlite-migrate.exe build/libdoltlite.dll
         bash test/release_column_metadata_exports.sh build/libdoltlite.dll
 
     - name: Verify column metadata exports (Unix)
@@ -225,6 +247,7 @@ jobs:
       run: |
         strip --strip-debug \
           build/doltlite-remotesrv \
+          build/doltlite-migrate \
           build/libdoltlite.a build/libdoltlite.so
 
     - name: Package CLI tools (Unix)
@@ -236,7 +259,11 @@ jobs:
         mkdir -p "${DIR}"
         cp build/doltlite${{ matrix.ext }} "${DIR}/"
         cp build/doltlite-remotesrv${{ matrix.ext }} "${DIR}/" 2>/dev/null || true
+        cp build/doltlite-migrate${{ matrix.ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite-v12${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
         strip "${DIR}/doltlite-remotesrv${{ matrix.ext }}" 2>/dev/null || true
+        strip "${DIR}/doltlite-migrate${{ matrix.ext }}" 2>/dev/null || true
         zip -r "${DIR}.zip" "${DIR}"
 
     - name: Package CLI tools (Windows)
@@ -247,6 +274,9 @@ jobs:
         DIR="doltlite-tools-${{ matrix.target }}-${VERSION}"
         mkdir -p "${DIR}"
         cp build/doltlite${{ matrix.ext }} "${DIR}/"
+        cp build/doltlite-migrate${{ matrix.ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite-v12${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
         7z a "${DIR}.zip" "${DIR}"
 
     - name: Ad-hoc codesign (macOS)
@@ -255,6 +285,7 @@ jobs:
         VERSION=${GITHUB_REF_NAME#v}
         DIR="doltlite-tools-${{ matrix.target }}-${VERSION}"
         codesign -s - --force "${DIR}/doltlite-remotesrv"
+        codesign -s - --force "${DIR}/doltlite-migrate"
         # Re-zip with signed binaries
         rm -f "${DIR}.zip"
         zip -r "${DIR}.zip" "${DIR}"
@@ -269,6 +300,7 @@ jobs:
         cp src/doltlite_remotesrv.h "${DIR}/doltlite_remotesrv.h" 2>/dev/null || true
         cp build/libdoltlite${{ matrix.static_ext }} "${DIR}/" 2>/dev/null || true
         cp build/libdoltlite${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite-v12${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
         if [ "$RUNNER_OS" = Linux ]; then
           cp -P build/libdoltlite.so.0 "${DIR}/"
           zip -yr "${DIR}.zip" "${DIR}"
@@ -382,6 +414,8 @@ jobs:
         # paths drifting from the nfpm yaml without anyone noticing.
         test -x /usr/bin/doltlite
         test -x /usr/bin/doltlite-remotesrv
+        test -x /usr/bin/doltlite-migrate
+        /usr/bin/doltlite-migrate --help >/dev/null
         test -f /usr/include/doltlite.h
         # We intentionally do NOT install /usr/include/sqlite3.h —
         # that path is owned by libsqlite3-dev (pre-installed on

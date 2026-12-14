@@ -49,9 +49,11 @@ Rules:
   returns `SQLITE_NOTADB`; there is no silent reinterpretation or automatic
   rewrite on open.
 - **Version 12 files are refused.** Rebuild one in version 13 with
-  [`tool/doltlite-migrate.py`](../../tool/doltlite-migrate.py), which replays
-  its history through a build that reads version 12 and keeps commits, branches,
-  tags and remotes.
+  `doltlite-migrate` ([`tool/doltlite_migrate.c`](../../tool/doltlite_migrate.c)),
+  which dynamically loads the frozen version-12 reader library alongside the
+  current library and replays commits, branches, tags, remotes, and working
+  sets (or clones and migrates directly from a version-12 remote with
+  `--from-remote`).
 - HTTP remotes state their format in an `X-Doltlite-Format-Version` header, and
   a client and server that state different formats refuse each other.
 - An incompatible change to any nested format requires a `CHUNK_STORE_VERSION`

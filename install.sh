@@ -117,7 +117,7 @@ LIB_SRC_DIR="${TMP_DIR}/doltlite-lib-${TARGET}-${VERSION_NUM}"
 
 mkdir -p "${INSTALL_DIR}" "${INCLUDE_DIR}" "${LIB_DIR}"
 
-for bin in doltlite doltlite-remotesrv; do
+for bin in doltlite doltlite-remotesrv doltlite-migrate; do
   src="${TOOLS_DIR}/${bin}"
   [ -f "$src" ] || continue
   install -m 0755 "$src" "${INSTALL_DIR}/${bin}"
@@ -139,6 +139,10 @@ fi
 if [ -f "${LIB_SRC_DIR}/libdoltlite${SHARED_EXT}" ]; then
   install -m 0755 "${LIB_SRC_DIR}/libdoltlite${SHARED_EXT}" "${LIB_DIR}/libdoltlite${SHARED_EXT}"
   echo "Installed ${LIB_DIR}/libdoltlite${SHARED_EXT}"
+fi
+if [ -f "${LIB_SRC_DIR}/libdoltlite-v12${SHARED_EXT}" ]; then
+  install -m 0755 "${LIB_SRC_DIR}/libdoltlite-v12${SHARED_EXT}" "${LIB_DIR}/libdoltlite-v12${SHARED_EXT}"
+  echo "Installed ${LIB_DIR}/libdoltlite-v12${SHARED_EXT}"
 fi
 
 cat <<EOF
