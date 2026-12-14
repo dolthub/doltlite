@@ -335,7 +335,19 @@ static int mutateBranchDelete(sqlite3 *db, ChunkStore *cs, void *pArg){
         p->inUse = 1;
         return SQLITE_CONSTRAINT;
       }
-      rc = doltliteFindAncestor(db, &currentHead, &branchHead, &ancestor);
+      {
+        /* A branch with an upstream is merged when its upstream has it. */
+        const char *zRemote = 0, *zUp = 0;
+        ProllyHash target = currentHead;
+        if( chunkStoreFindUpstream(cs, p->azName[i], &zRemote, &zUp)
+              ==SQLITE_OK ){
+          ProllyHash up;
+          if( chunkStoreFindTracking(cs, zRemote, zUp, &up)==SQLITE_OK ){
+            target = up;
+          }
+        }
+        rc = doltliteFindAncestor(db, &target, &branchHead, &ancestor);
+      }
       if( rc!=SQLITE_OK && rc!=SQLITE_NOTFOUND ) return rc;
       if( rc==SQLITE_NOTFOUND
        || prollyHashCompare(&ancestor, &branchHead)!=0 ){

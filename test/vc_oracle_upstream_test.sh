@@ -140,4 +140,19 @@ remote_flow "argless_pull_on_branch_tracking_another_name" "$SEED" "$FEATURE_ADV
   "SELECT dolt_checkout('-b','mine','--track','origin/feature');
 SELECT dolt_pull();" "$ROWS_DL" "$ROWS_DT"
 
+echo "--- delete checks the upstream ---"
+BR_DL="SELECT 'R|' || name FROM dolt_branches;"
+BR_DT="SELECT concat('R|', name) FROM dolt_branches;"
+remote_flow "delete_branch_level_with_upstream" "$SEED" "" \
+  "SELECT dolt_checkout('feature');
+SELECT dolt_checkout('main');
+SELECT dolt_branch('-d','feature');" "$BR_DL" "$BR_DT"
+VC_ORACLE_EXPECTATION=allow-error remote_flow "delete_branch_ahead_of_upstream_refused" "$SEED" "" \
+  "SELECT dolt_checkout('feature');
+INSERT INTO t VALUES (20,'twenty');
+SELECT dolt_commit('-A','-m','ahead');
+SELECT dolt_checkout('main');
+SELECT dolt_merge('feature');
+SELECT dolt_branch('-d','feature');" "$BR_DL" "$BR_DT"
+
 vc_oracle_finish
