@@ -81,7 +81,8 @@ static void testPayloadCopies(void){
   rc = cacheCursorPayloadCopy(pCur, pCur->pCachedPayload+1, 64);
   check("small copy from large payload", rc==SQLITE_OK
       && pCur->nCachedPayload==64 && memcmp(pCur->pCachedPayload, data+1, 64)==0);
-  check("copy buffer stays bounded", pCur->nReconPayloadAlloc<=128);
+  check("copy buffer stays bounded",
+        pCur->nReconPayloadAlloc<=PROLLY_NODE_VALUE_PREFIX + PROLLY_NODE_BUFFER_SLOP);
   data[0] = 3;
   data[1] = 0x84;
   data[2] = 0x64;
