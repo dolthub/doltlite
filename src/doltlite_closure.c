@@ -353,12 +353,13 @@ static int closureHasSecondBest(
   if( rc!=SQLITE_OK ) return rc;
   while( (rc = prollyDiffIterStep(&iter, &pChange))==SQLITE_ROW && pChange ){
     int has = 0;
+    if( pChange->nKey==CLOSURE_KEY_SIZE
+     && memcmp(pChange->pKey, aBest, CLOSURE_KEY_SIZE)>=0 ) break;
     if( pChange->type!=PROLLY_DIFF_ADD ) continue;
     if( pChange->nKey!=CLOSURE_KEY_SIZE ){
       rc = SQLITE_CORRUPT;
       break;
     }
-    if( memcmp(pChange->pKey, aBest, CLOSURE_KEY_SIZE)>=0 ) break;
     rc = closureHas(cs, pCache, pOther, pChange->pKey, &has);
     if( rc!=SQLITE_OK ) break;
     if( has ){

@@ -7,7 +7,7 @@
 #define PROLLY_HASH_SIZE 20
 #define PROLLY_HASH_MAX_CVS 64
 #define PROLLY_WEIBULL_MAX 16384
-#define PROLLY_WEIBULL_PAST (~(u64)0)
+#define PROLLY_WEIBULL_PAST ((u64)1<<62)
 
 typedef struct ProllyHash ProllyHash;
 struct ProllyHash {
