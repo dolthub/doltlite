@@ -663,7 +663,8 @@ static int cfrCacheLoadMatching(
     pBlob = aInt;
     nBlob = 8;
   }
-  rc = dlFramedLoadMatching(doltliteGetChunkStore(db), pHash,
+  rc = dlFramedLoadMatching(doltliteGetChunkStore(db),
+                            doltliteGetCache(db), pHash,
                             doltliteConflictCodec(), zTableName,
                             eSeek==CFR_SEEK_ROWID ? 0 : pBlob, nBlob, iKey,
                             &aRows, &p->table.nConflicts);

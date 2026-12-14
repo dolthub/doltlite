@@ -701,6 +701,7 @@ static int framedAppendRow(
 ** whose rowid is iRowid. Only the matching entries are read. */
 int dlFramedLoadMatching(
   ChunkStore *cs,
+  ProllyCache *pCache,
   const ProllyHash *pHash,
   const DlFramedCodec *pCodec,
   const char *zTableName,
@@ -717,12 +718,15 @@ int dlFramedLoadMatching(
   *ppRows = 0;
   *pnRows = 0;
   if( !pHash || prollyHashIsEmpty(pHash) ) return SQLITE_OK;
-  rc = prollyCacheInit(&cache, FRAMED_CACHE_BYTES);
-  if( rc!=SQLITE_OK ) return rc;
+  if( !pCache ){
+    rc = prollyCacheInit(&cache, FRAMED_CACHE_BYTES);
+    if( rc!=SQLITE_OK ) return rc;
+    pCache = &cache;
+  }
   rc = framedKeyAlloc(pCodec, kind, zTableName, pOrder ? nOrder : 8,
                       &pSeek, &nName);
   if( rc!=SQLITE_OK ){
-    prollyCacheFree(&cache);
+    if( pCache==&cache ) prollyCacheFree(&cache);
     return rc;
   }
   if( pOrder ){
@@ -733,8 +737,8 @@ int dlFramedLoadMatching(
     for(i=0; i<8; i++) pSeek[nName+i] = (u8)((u64)iRowid >> (56 - 8*i));
     nSeek = nName + 8;
   }
-  prollyCursorInit(&cur, cs, &cache, pHash, PROLLY_ADDRMAP_FLAGS);
-  prollyCursorInit(&row, cs, &cache, pHash, PROLLY_ADDRMAP_FLAGS);
+  prollyCursorInit(&cur, cs, pCache, pHash, PROLLY_ADDRMAP_FLAGS);
+  prollyCursorInit(&row, cs, pCache, pHash, PROLLY_ADDRMAP_FLAGS);
   rc = framedSeekGe(&cur, pSeek, nSeek, &bValid);
   while( rc==SQLITE_OK && bValid ){
     const u8 *pKey;
@@ -774,7 +778,7 @@ int dlFramedLoadMatching(
   }
   prollyCursorClose(&row);
   prollyCursorClose(&cur);
-  prollyCacheFree(&cache);
+  if( pCache==&cache ) prollyCacheFree(&cache);
   sqlite3_free(pRowKey);
   sqlite3_free(pSeek);
   if( rc!=SQLITE_OK ){

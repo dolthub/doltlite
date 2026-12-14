@@ -698,7 +698,8 @@ static int cvrFilter(
     ProllyHash hash;
     void *aRows = 0;
     doltliteGetSessionConstraintViolationsCatalog(v->db, &hash);
-    rc = dlFramedLoadMatching(cs, &hash, violationCodec(), v->zTableName,
+    rc = dlFramedLoadMatching(cs, doltliteGetCache(v->db), &hash,
+        violationCodec(), v->zTableName,
         idxNum==CVR_IDX_ROWID ? 0 : (pOrder ? pOrder : aInt), nOrder, iKey,
         &aRows, &c->table.nRows);
     c->table.aRows = (ConstraintViolationRow*)aRows;

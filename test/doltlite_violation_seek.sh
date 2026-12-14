@@ -54,6 +54,15 @@ SELECT $READS - n < 24 FROM r;" "1
 1
 1"
 
+seek_test "repeated_lookups_share_the_node_cache" "CREATE TEMP TABLE r(n);
+SELECT count(*) FROM dolt_constraint_violations_t WHERE id=1;
+INSERT INTO r VALUES($READS);
+WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200)
+SELECT sum((SELECT count(*) FROM dolt_constraint_violations_t WHERE id=i)) FROM c;
+SELECT $READS - n < 100 FROM r;" "1
+200
+1"
+
 seek_test "lookup_matches_the_scan" "SELECT count(*) FROM (
   SELECT * FROM dolt_constraint_violations_t WHERE id=2468
   EXCEPT SELECT * FROM dolt_constraint_violations_t WHERE id+0=2468);

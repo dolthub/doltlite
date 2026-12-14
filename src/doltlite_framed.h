@@ -217,6 +217,7 @@ int dlFramedLoadNamedHash(
 );
 int dlFramedLoadMatching(
   ChunkStore *cs,
+  ProllyCache *pCache,
   const ProllyHash *pHash,
   const DlFramedCodec *pCodec,
   const char *zTableName,
