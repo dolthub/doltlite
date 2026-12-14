@@ -546,15 +546,13 @@ struct BtCursor {
   u8 cachedPayloadOwned;
   ProllyCacheEntry *pCachedFrom;
   u8 *pReconPayload;
-  /* The last column default this cursor encoded, kept while the table's
-  ** schema cookie stands. */
+  /* The column defaults this cursor encoded, by column, kept while the
+  ** table's schema cookie stands. eState is 0 until the column is read. */
   struct ProllyAbsentCache {
     Table *pTab;
-    u8 *pEnc;
-    int nEnc;
-    int iCol;
+    struct ProllyAbsentCol { u8 *pEnc; int nEnc; int eState; } *a;
+    int nCol;
     int cookie;
-    int eAbsent;
   } absent;
   u8 *pSeekRecord;
   int nSeekRecordAlloc;
@@ -635,6 +633,7 @@ struct BtCursor {
   u8 syncParentPkCol;
   u8 aSyncPkColIdx[4];
 };
+void prollyAbsentCacheClear(struct ProllyAbsentCache*);
 
 struct TableEntry *catFind(Catalog *cat, Pgno iTable);
 struct TableEntry *catAdd(Catalog *cat, Pgno iTable, u8 flags);

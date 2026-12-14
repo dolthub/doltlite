@@ -585,6 +585,13 @@ static int recordFieldInt(u32 st, const u8 *p, i64 *pValue){
   return 1;
 }
 
+void prollyAbsentCacheClear(struct ProllyAbsentCache *p){
+  int i;
+  for(i=0; p->a && i<p->nCol; i++) sqlite3_free(p->a[i].pEnc);
+  sqlite3_free(p->a);
+  memset(p, 0, sizeof(*p));
+}
+
 /* Whether field iField, of serial type stHave with its bytes at pHave,
 ** holds exactly what a record ending before it would read as. */
 static int fieldIsAbsentValue(
@@ -611,22 +618,25 @@ static int fieldIsAbsentValue(
     return SQLITE_OK;
   }
   iCol = (int)(pCol - pTab->aCol);
-  if( pCache && pCache->pTab==pTab && pCache->iCol==iCol
-   && pCache->cookie==pTab->pSchema->schema_cookie ){
-    eAbsent = pCache->eAbsent;
-    pEnc = pCache->pEnc;
-    nEnc = pCache->nEnc;
-    rc = SQLITE_OK;
+  if( pCache && (pCache->pTab!=pTab || pCache->nCol!=pTab->nCol
+              || pCache->cookie!=pTab->pSchema->schema_cookie) ){
+    prollyAbsentCacheClear(pCache);
+    pCache->a = sqlite3MallocZero(pTab->nCol*sizeof(pCache->a[0]));
+    if( !pCache->a ) return SQLITE_NOMEM;
+    pCache->pTab = pTab;
+    pCache->nCol = pTab->nCol;
+    pCache->cookie = pTab->pSchema->schema_cookie;
+  }
+  if( pCache && pCache->a[iCol].eState ){
+    eAbsent = pCache->a[iCol].eState-1;
+    pEnc = pCache->a[iCol].pEnc;
+    nEnc = pCache->a[iCol].nEnc, rc = SQLITE_OK;
   }else{
     rc = columnAbsentValue(db, pTab, pCol, &eAbsent, &pEnc, &nEnc);
     if( rc==SQLITE_OK && pCache ){
-      sqlite3_free(pCache->pEnc);
-      pCache->pTab = pTab;
-      pCache->iCol = iCol;
-      pCache->cookie = pTab->pSchema->schema_cookie;
-      pCache->eAbsent = eAbsent;
-      pCache->pEnc = pEnc;
-      pCache->nEnc = nEnc;
+      pCache->a[iCol].eState = eAbsent+1;
+      pCache->a[iCol].pEnc = pEnc;
+      pCache->a[iCol].nEnc = nEnc;
     }
   }
   if( rc==SQLITE_OK && eAbsent==ABSENT_NULL ){
@@ -896,10 +906,12 @@ int btreeCanonicalizeIntKeyInsert(
   int nCanon = 0;
   int nZero = *pnZero;
   Table *pTab = cursorRowTable(pCur);
-  /* A column default is dropped from the end of a row as a NULL is, so only
-  ** a table with no defaults can rule the trim out by the last type. */
+  /* A column default is dropped from the end of a row as a NULL is, so the
+  ** last type rules the trim out only when the last column has none. */
+  Column *pLast = 0;
   int bMayTrim = nZero>0 || recordMayEndInNull(*ppData, *pnData)
-              || (pTab && pTab->u.tab.pDfltList!=0);
+              || (pTab && recordFieldColumn(pTab, 1, pTab->nNVCol-1, &pLast)
+                  && pLast->iDflt!=0);
   int bNeedPreserve = (nZero==0 && !(flags & BTREE_REWRITE)
       && (sameKey
           || (bMayTrim && pCur->pMutMap && pCur->pMutMap->bHasDelete

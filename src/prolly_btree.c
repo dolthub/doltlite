@@ -1022,8 +1022,7 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
     pCur->pReconPayload = 0;
     pCur->nReconPayloadAlloc = 0;
   }
-  sqlite3_free(pCur->absent.pEnc);
-  memset(&pCur->absent, 0, sizeof(pCur->absent));
+  prollyAbsentCacheClear(&pCur->absent);
   if( pCur->pSeekRecord ){
     sqlite3_free(pCur->pSeekRecord);
     pCur->pSeekRecord = 0;
