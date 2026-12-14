@@ -46,9 +46,10 @@ static SQLITE_NOINLINE u8 *arenaAllocSlow(ProllyMutMap *mm, int n){
   ProllyMutMapBlock *b = mm->pArena;
   int nSize;
   if( n > MUTMAP_ARENA_MAX/4 ){
-    ProllyMutMapBlock *pBig = sqlite3_malloc64(sizeof(*pBig) + (u64)n);
+    ProllyMutMapBlock *pBig = sqlite3_malloc64(sizeof(*pBig) + (u64)n + PROLLY_NODE_BUFFER_SLOP);
     if( !pBig ) return 0;
     pBig->nSize = pBig->nUsed = n; pBig->pNext = mm->pBigArena; mm->pBigArena = pBig;
+    memset((u8*)&pBig[1] + n, 0, PROLLY_NODE_BUFFER_SLOP);
     return (u8*)&pBig[1];
   }
   if( !b ) nSize = MUTMAP_ARENA_MIN;
@@ -57,18 +58,19 @@ static SQLITE_NOINLINE u8 *arenaAllocSlow(ProllyMutMap *mm, int n){
   while( n > nSize/4 && nSize < MUTMAP_ARENA_MAX ){
     nSize = nSize >= MUTMAP_ARENA_MAX/2 ? MUTMAP_ARENA_MAX : nSize * 2;
   }
-  b = sqlite3_malloc64(sizeof(*b) + (u64)nSize);
+  b = sqlite3_malloc64(sizeof(*b) + (u64)nSize + PROLLY_NODE_BUFFER_SLOP);
   if( !b ) return 0;
   b->pNext = mm->pArena; b->nSize = nSize; b->nUsed = n; mm->pArena = b;
+  memset((u8*)&b[1] + n, 0, PROLLY_NODE_BUFFER_SLOP);
   return (u8*)&b[1];
 }
 
 static SQLITE_INLINE u8 *arenaAlloc(ProllyMutMap *mm, int n){
   ProllyMutMapBlock *b = mm->pArena;
   if( b ){
-    if( b->nSize - b->nUsed >= n ){ u8 *p = (u8*)&b[1] + b->nUsed; b->nUsed += n; return p; }
+    if( b->nSize - b->nUsed >= n ){ u8 *p = (u8*)&b[1] + b->nUsed; b->nUsed += n; memset(p + n, 0, PROLLY_NODE_BUFFER_SLOP); return p; }
   }else if( MUTMAP_INLINE_ARENA - mm->nInlineArenaUsed >= n ){
-    u8 *p = mm->aInlineArena + mm->nInlineArenaUsed; mm->nInlineArenaUsed += n; return p;
+    u8 *p = mm->aInlineArena + mm->nInlineArenaUsed; mm->nInlineArenaUsed += n; memset(p + n, 0, PROLLY_NODE_BUFFER_SLOP); return p;
   }
   return arenaAllocSlow(mm, n);
 }
@@ -521,8 +523,9 @@ static int copyEntryData(
   }
   if( valLen > 0 ){
     if( valLen > MUTMAP_ARENA_MAX/4 ){
-      if( !(e->pVal = (u8*)sqlite3_malloc64((u64)valLen)) ){ e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM; }
+      if( !(e->pVal = (u8*)sqlite3_malloc64((u64)valLen + PROLLY_NODE_BUFFER_SLOP)) ){ e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM; }
       e->bValHeap = 1; mm->bHasValHeap = 1;
+      memset(e->pVal + valLen, 0, PROLLY_NODE_BUFFER_SLOP);
     }else if( !(e->pVal = arenaAlloc(mm, valLen)) ){
       e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM;
     }
@@ -540,13 +543,12 @@ static int replaceEntryValue(ProllyMutMap *mm, ProllyMutMapEntry *e, const u8 *p
     mutMapSubBytes(mm, oldVal); return SQLITE_OK;
   }
   if( e->nValAlloc < nVal ){
-    u8 *pNew = (u8*)sqlite3_realloc64(e->bValHeap ? e->pVal : 0, (u64)nVal);
+    u8 *pNew = (u8*)sqlite3_realloc64(e->bValHeap ? e->pVal : 0, (u64)nVal + PROLLY_NODE_BUFFER_SLOP);
     if( !pNew ) return SQLITE_NOMEM;
     e->pVal = pNew; e->nValAlloc = nVal; e->bValHeap = 1; mm->bHasValHeap = 1;
   }
-  if( e->pVal != pVal ){
-    memmove(e->pVal, pVal, (size_t)nVal);
-  }
+  if( e->pVal != pVal ) memmove(e->pVal, pVal, (size_t)nVal);
+  if( e->bValHeap ) memset(e->pVal + nVal, 0, PROLLY_NODE_BUFFER_SLOP);
   e->nVal = nVal; e->nZeroTail = 0;
   if( nVal >= oldVal ) mm->nBytes += (i64)(nVal - oldVal); else mutMapSubBytes(mm, oldVal - nVal);
   return SQLITE_OK;
@@ -1062,10 +1064,11 @@ static int appendUndoRec(ProllyMutMap *mm, int idx, int *pbTransferred){
       e->pVal = 0; e->nVal = 0; e->nValAlloc = 0; e->bValHeap = 0;
       if( pbTransferred ) *pbTransferred = 1;
     }else{
-      rec->prevVal = (u8*)sqlite3_malloc64((u64)e->nVal);
+      rec->prevVal = (u8*)sqlite3_malloc64((u64)e->nVal + PROLLY_NODE_BUFFER_SLOP);
       if( !rec->prevVal ) return SQLITE_NOMEM;
       mm->nBytes += e->nVal;
       memcpy(rec->prevVal, e->pVal, (size_t)e->nVal);
+      memset(rec->prevVal + e->nVal, 0, PROLLY_NODE_BUFFER_SLOP);
     }
   }else{
     rec->prevVal = 0; rec->nPrevVal = 0;

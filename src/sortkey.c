@@ -48,6 +48,15 @@ static SQLITE_INLINE int skEnsureBuf(
   return SQLITE_OK;
 }
 
+#define SORTKEY_RECORD_SLOP 8
+static SQLITE_INLINE int skEnsureRecordBuf(
+  u8 **ppBuf, int *pnAlloc, int nTotal
+){
+  int rc = skEnsureBuf(ppBuf, pnAlloc, nTotal + SORTKEY_RECORD_SLOP, 0);
+  if( rc==SQLITE_OK ) memset(*ppBuf + nTotal, 0, SORTKEY_RECORD_SLOP);
+  return rc;
+}
+
 static SQLITE_INLINE i64 skReadIntSerial(u32 st, const u8 *p){
   switch( st ){
     case 1: return (i64)(signed char)p[0];
@@ -1165,7 +1174,7 @@ static int recordFromAllNumericSortKeyBuffer(
   }
 
   nTotal = nHdr + nData;
-  if( skEnsureBuf(ppBuf, pnAlloc, nTotal, 0)!=SQLITE_OK ) return SQLITE_NOMEM;
+  if( skEnsureRecordBuf(ppBuf, pnAlloc, nTotal)!=SQLITE_OK ) return SQLITE_NOMEM;
   pOut = *ppBuf;
 
   pOut[0] = (u8)nHdr;
@@ -1262,13 +1271,13 @@ static int recordFromNumericVarlenSortKeyBuffer(
     sqlite3_int64 nHdr64 = skRecordHeaderSize(
         sqlite3VarintLen(aType0) + sqlite3VarintLen(aType1));
     sqlite3_int64 nTotal64 = nHdr64 + (sqlite3_int64)aLen0 + (sqlite3_int64)aLen1;
-    if( nHdr64 > INT_MAX || nTotal64 > INT_MAX ){
+    if( nHdr64 > INT_MAX || nTotal64 > INT_MAX - SORTKEY_RECORD_SLOP ){
       return SQLITE_TOOBIG;
     }
     nHdr = (int)nHdr64;
     nTotal = (int)nTotal64;
   }
-  if( skEnsureBuf(ppBuf, pnAlloc, nTotal, 0)!=SQLITE_OK ) return SQLITE_NOMEM;
+  if( skEnsureRecordBuf(ppBuf, pnAlloc, nTotal)!=SQLITE_OK ) return SQLITE_NOMEM;
   pOut = *ppBuf;
 
   off = putVarint32(pOut, (u32)nHdr);
@@ -1359,7 +1368,7 @@ static int recordFromNumericSmallBlobSortKeyBuffer(
         sqlite3VarintLen(aType0) + sqlite3VarintLen(aType1));
   }
   nTotal = nHdr + (int)aLen0 + nBlob;
-  if( skEnsureBuf(ppBuf, pnAlloc, nTotal, 0)!=SQLITE_OK ) return SQLITE_NOMEM;
+  if( skEnsureRecordBuf(ppBuf, pnAlloc, nTotal)!=SQLITE_OK ) return SQLITE_NOMEM;
   pOut = *ppBuf;
 
   if( aType1<128 ){
@@ -1455,12 +1464,12 @@ static int skEmitRecordFromFields(
   }
   nHdr64 = skRecordHeaderSize(nHdrBody);
   nTotal64 = nHdr64 + nData64;
-  if( nHdr64 > INT_MAX || nTotal64 > INT_MAX ){
+  if( nHdr64 > INT_MAX || nTotal64 > INT_MAX - SORTKEY_RECORD_SLOP ){
     return SQLITE_TOOBIG;
   }
   nHdr = (int)nHdr64;
   nTotal = (int)nTotal64;
-  rc = skEnsureBuf(ppBuf, pnAlloc, nTotal, 0);
+  rc = skEnsureRecordBuf(ppBuf, pnAlloc, nTotal);
   if( rc!=SQLITE_OK ) return rc;
   pOut = *ppBuf;
 
@@ -1521,7 +1530,7 @@ int recordFromSortKeyBuffer(
   *pnOut = 0;
 
   if( nSortKey <= 0 ){
-    rc = skEnsureBuf(ppBuf, pnAlloc, 1, 0);
+    rc = skEnsureRecordBuf(ppBuf, pnAlloc, 1);
     if( rc!=SQLITE_OK ) return rc;
     (*ppBuf)[0] = 1;
     *pnOut = 1;

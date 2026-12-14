@@ -2769,6 +2769,153 @@ static void test_explicit_txn_deferred_verify(void){
   dlTestRemoveDb(path);
 }
 
+static void test_corrupt_empty_index_key_no_overread(void){
+  const char *path = "/tmp/test_corrupt_6595_empty_idx.db";
+  sqlite3 *db = 0;
+  Btree *pBt;
+  Pgno rIdx;
+  struct TableEntry *pTE;
+  int rc;
+
+  dlTestRemoveDb(path);
+  check("c6595_open", sqlite3_open(path, &db)==SQLITE_OK);
+  check("c6595_ddl", dlExecSql(db,
+      "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT);"
+      "CREATE INDEX idx_a ON t(a);"
+      "INSERT INTO t VALUES (1, 10, 'ok');")==SQLITE_OK);
+
+  /* 1. Inject a 0-byte index sortkey into idx_a (the exact #6595 corrupt
+  **    shape: recordFromSortKeyBuffer(nSortKey==0) produces a 1-byte {0x01}
+  **    record and OP_Column's do-while varint parser reads past byte 0). */
+  pBt = db->aDb[0].pBt;
+  rIdx = dvFindIndexRoot(db, "idx_a");
+  check("c6595_idx_root", rIdx>0);
+  check("c6595_btx", sqlite3BtreeBeginTrans(pBt, 1, 0)==SQLITE_OK);
+  pTE = findTable(pBt, rIdx);
+  check("c6595_te", pTE!=0);
+  if( pTE ){
+    ProllyMutMap mm;
+    prollyMutMapInitMode(&mm, 0, 0);
+    rc = prollyMutMapInsert(&mm, (const u8*)"", 0, 0, 0, 0);
+    check("c6595_ins_empty_key", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      rc = applyMutMapToTableRoot(pBt->pBt, pTE, &mm);
+      check("c6595_apply_empty_key", rc==SQLITE_OK);
+    }
+    prollyMutMapFree(&mm);
+    pBt->bTxnWrote = 1;
+    check("c6595_commit", sqlite3BtreeCommit(pBt)==SQLITE_OK);
+  }
+
+  /* Scanning idx_a via OP_Column must cleanly report SQLITE_CORRUPT (no ASan
+  ** heap-buffer-overflow in sqlite3GetVarint32). */
+  rc = sqlite3_exec(db, "SELECT a FROM t INDEXED BY idx_a;", 0, 0, 0);
+  check("c6595_scan_corrupt", (rc & 0xff)==SQLITE_CORRUPT);
+  rc = sqlite3_exec(db, "PRAGMA integrity_check;", 0, 0, 0);
+  check("c6595_ic_no_crash", rc==SQLITE_OK || (rc & 0xff)==SQLITE_CORRUPT);
+
+  /* 2. Exercise ProllyMutMap trailing-slop paths: inline arena, heap (>64KB),
+  **    replaceEntryValue, savepoint rollback undo, and empty nVal==0 entry. */
+  check("c6595_drop_idx", dlExecSql(db, "DROP INDEX idx_a;")==SQLITE_OK);
+  check("c6595_begin", dlExecSql(db, "BEGIN;")==SQLITE_OK);
+  {
+    Pgno rTab = dvFindIndexRoot(db, "t");
+    struct TableEntry *pTab = rTab ? findTable(pBt, rTab) : 0;
+    ProllyMutMap *pMap = 0;
+    u8 aBad1[1] = { 0x01 };
+    u8 aBad2[1] = { 0x80 };
+    int nBig = 70000;
+    u8 *pBig = (u8*)sqlite3_malloc(nBig);
+    check("c6595_big_alloc", pBig!=0);
+    if( pBig ){
+      memset(pBig, 0x80, (size_t)nBig);
+      pBig[0] = 0x01;
+    }
+    check("c6595_tbl_write", dlExecSql(db, "INSERT INTO t VALUES (2, 20, 'v');")==SQLITE_OK);
+    if( !pTab ){
+      /* Find table root via sqlite_schema */
+      sqlite3_stmt *pSt = 0;
+      if( sqlite3_prepare_v2(db, "SELECT rootpage FROM sqlite_schema WHERE name='t';", -1, &pSt, 0)==SQLITE_OK
+       && sqlite3_step(pSt)==SQLITE_ROW ){
+        rTab = (Pgno)sqlite3_column_int(pSt, 0);
+        pTab = findTable(pBt, rTab);
+      }
+      sqlite3_finalize(pSt);
+    }
+    pMap = pTab ? (ProllyMutMap*)pTab->pPending : 0;
+    check("c6595_has_mutmap", pMap!=0);
+    if( pMap && pBig ){
+      u8 aBadGrow[32];
+      memset(aBadGrow, 0x81, sizeof(aBadGrow));
+      /* Empty nVal==0 intkey entry -> aEmptySlop path */
+      check("c6595_mm_empty", prollyMutMapInsert(pMap, 0, 0, 100, 0, 0)==SQLITE_OK);
+      /* 1-byte corrupt record {0x01} in inline arena */
+      check("c6595_mm_inline", prollyMutMapInsert(pMap, 0, 0, 101, aBad1, 1)==SQLITE_OK);
+      /* 1-byte {0x80} record in inline arena (decodes varint 0 via zero slop) */
+      check("c6595_mm_varint80", prollyMutMapInsert(pMap, 0, 0, 103, aBad2, 1)==SQLITE_OK);
+      /* Large heap value (> MUTMAP_ARENA_MAX/4) */
+      check("c6595_mm_big", prollyMutMapInsert(pMap, 0, 0, 102, pBig, nBig)==SQLITE_OK);
+      /* Force real btree savepoint, grow 101 onto heap via replaceEntryValue
+      ** (triggering appendUndoRec), then rollback to restore undo prevVal. */
+      check("c6595_sp", dlExecSql(db, "SAVEPOINT sp1; INSERT INTO t VALUES (3, 30, 'sp');")==SQLITE_OK);
+      check("c6595_mm_rep", prollyMutMapInsert(pMap, 0, 0, 101, aBadGrow, (int)sizeof(aBadGrow))==SQLITE_OK);
+      rc = sqlite3_exec(db, "SELECT a, b FROM t WHERE id=101;", 0, 0, 0);
+      check("c6595_sel_heap_rep", (rc & 0xff)==SQLITE_CORRUPT);
+      check("c6595_rb_sp", dlExecSql(db, "ROLLBACK TO sp1; RELEASE sp1;")==SQLITE_OK);
+
+      /* Read all injected corrupt rows via OP_Column: no ASan OOB. */
+      rc = sqlite3_exec(db, "SELECT a, b FROM t WHERE id=100;", 0, 0, 0);
+      check("c6595_sel_empty", rc==SQLITE_OK || (rc & 0xff)==SQLITE_CORRUPT);
+      rc = sqlite3_exec(db, "SELECT a, b FROM t WHERE id=101;", 0, 0, 0);
+      check("c6595_sel_inline", (rc & 0xff)==SQLITE_CORRUPT);
+      rc = sqlite3_exec(db, "SELECT a, b FROM t WHERE id=102;", 0, 0, 0);
+      check("c6595_sel_big", (rc & 0xff)==SQLITE_CORRUPT);
+      rc = sqlite3_exec(db, "SELECT a, b FROM t WHERE id=103;", 0, 0, 0);
+      check("c6595_sel_varint80", rc==SQLITE_OK || (rc & 0xff)==SQLITE_CORRUPT);
+    }
+    /* 3. Exercise arenaAllocSlow big-arena (>64KB key) and cacheCursorPayloadCopy
+    **    (small <=128B and large >128B) + cacheCursorPayloadZeroTail slop. */
+    if( pBig ){
+      ProllyMutMap bigMm;
+      BtCursor tmpCur;
+      u8 aBigRec[256];
+      int j, okSlop;
+      prollyMutMapInitMode(&bigMm, 0, 0);
+      check("c6595_big_key_ins", prollyMutMapInsert(&bigMm, pBig, nBig, 0, aBad1, 1)==SQLITE_OK);
+      prollyMutMapFree(&bigMm);
+
+      memset(&tmpCur, 0, sizeof(tmpCur));
+      memset(aBigRec, 0x80, sizeof(aBigRec));
+      check("c6595_copy_small", cacheCursorPayloadCopy(&tmpCur, aBad1, 1)==SQLITE_OK);
+      okSlop = (tmpCur.pCachedPayload!=0 && tmpCur.nCachedPayload==1);
+      for(j=0; okSlop && j<PROLLY_NODE_BUFFER_SLOP; j++){
+        if( tmpCur.pCachedPayload[1 + j]!=0 ) okSlop = 0;
+      }
+      check("c6595_copy_small_slop", okSlop);
+
+      check("c6595_copy_large", cacheCursorPayloadCopy(&tmpCur, aBigRec, (int)sizeof(aBigRec))==SQLITE_OK);
+      okSlop = (tmpCur.pCachedPayload!=0 && tmpCur.nCachedPayload==(int)sizeof(aBigRec));
+      for(j=0; okSlop && j<PROLLY_NODE_BUFFER_SLOP; j++){
+        if( tmpCur.pCachedPayload[sizeof(aBigRec) + j]!=0 ) okSlop = 0;
+      }
+      check("c6595_copy_large_slop", okSlop);
+
+      check("c6595_copy_zerotail", cacheCursorPayloadZeroTail(&tmpCur, aBad1, 1, 16)==SQLITE_OK);
+      okSlop = (tmpCur.pCachedPayload!=0 && tmpCur.nCachedPayload==17);
+      for(j=0; okSlop && j<PROLLY_NODE_BUFFER_SLOP; j++){
+        if( tmpCur.pCachedPayload[17 + j]!=0 ) okSlop = 0;
+      }
+      check("c6595_copy_zerotail_slop", okSlop);
+      CLEAR_CACHED_PAYLOAD(&tmpCur);
+      sqlite3_free(tmpCur.pReconPayload);
+    }
+    sqlite3_free(pBig);
+  }
+  (void)dlExecSqlQuiet(db, "ROLLBACK;");
+  sqlite3_close(db);
+  dlTestRemoveDb(path);
+}
+
 int main(void){
   printf("=== DoltLite Corruption Detection Tests ===\n\n");
 
@@ -2812,6 +2959,7 @@ int main(void){
   test_zeroed_first_batch_with_later_commits();
   test_wal_checkpoint_verified_root_replay();
   test_explicit_txn_deferred_verify();
+  test_corrupt_empty_index_key_no_overread();
 
   return dlTestSummary();
 }
