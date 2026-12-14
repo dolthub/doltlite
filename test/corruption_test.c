@@ -2770,7 +2770,7 @@ static void test_explicit_txn_deferred_verify(void){
 }
 
 static void test_corrupt_empty_index_key_no_overread(void){
-  const char *path = "/tmp/test_corrupt_6595_empty_idx.db";
+  const char *path = DOLTLITE_TEST_TMPDIR "/test_corrupt_6595_empty_idx.db";
   sqlite3 *db = 0;
   Btree *pBt;
   Pgno rIdx;
