@@ -4,9 +4,12 @@
     drop_chunk.py DB working-set     the current branch's working set
     drop_chunk.py DB staged-catalog  the catalog that working set stages
 
-The chunk's bytes stay in the file; the hash that names it, in its WAL record
-or index entry, is changed by one bit, so a lookup of the original hash finds
-nothing. The references to it are left alone.
+A chunk in the WAL is named by its record: that hash is changed by one bit.
+A chunk in a compacted file is named by a hashed index page, which cannot be
+edited, so one bit of the chunk itself is changed and the directory of the
+index is damaged: the store then indexes its chunks by reading them, and files
+this one under the hash of what it now holds. Either way a lookup of the
+original hash finds nothing, and the references to it are left alone.
 """
 
 import struct
@@ -26,8 +29,8 @@ def occurrences(data, needle):
 
 
 def chunk(data, digest):
-    """(positions that name the chunk, its bytes)."""
-    names, body = [], None
+    """(WAL records that name the chunk, where an index places it, its bytes)."""
+    names, indexed, body = [], None, None
     for at in occurrences(data, digest):
         if at > 0 and data[at - 1] == 0x01:
             size = struct.unpack_from("<I", data, at + HASH)[0]
@@ -38,11 +41,11 @@ def chunk(data, digest):
         offset, size = struct.unpack_from("<QI", data, at + HASH)
         if 0 < offset and offset + 4 + size <= len(data) \
                 and struct.unpack_from("<I", data, offset)[0] == size:
-            names.append(at)
+            indexed = offset + 4
             body = data[offset + 4:offset + 4 + size]
     if body is None:
         raise SystemExit(f"chunk {digest.hex()} not found")
-    return names, body
+    return names, indexed, body
 
 
 def first_working_set(data, refs):
@@ -70,16 +73,21 @@ def main():
     data = bytearray(open(path, "rb").read())
     root = data.rfind(b"\x02" + data[:8])
     manifest = data[root + 1:root + 1 + MANIFEST] if root >= 0 else data[:MANIFEST]
-    _, refs = chunk(data, bytes(manifest[REFS_HASH_OFF:REFS_HASH_OFF + HASH]))
+    _, _, refs = chunk(data, bytes(manifest[REFS_HASH_OFF:REFS_HASH_OFF + HASH]))
     working_set = first_working_set(data, refs)
-    names, body = chunk(data, working_set)
+    names, indexed, body = chunk(data, working_set)
     if which == "staged-catalog":
-        names, _ = chunk(data, bytes(body[WS_STAGED_OFF:WS_STAGED_OFF + HASH]))
+        names, indexed, _ = chunk(
+            data, bytes(body[WS_STAGED_OFF:WS_STAGED_OFF + HASH]))
     elif which != "working-set":
         raise SystemExit(__doc__)
-    # The last byte, so a sorted index keeps its order.
     for at in names:
         data[at + HASH - 1] ^= 0x01
+    if indexed is not None and not names:
+        if root < 0:
+            raise SystemExit("indexed chunk but no root record")
+        data[indexed] ^= 0x01
+        data[root - 10] ^= 0xFF
     open(path, "wb").write(data)
 
 

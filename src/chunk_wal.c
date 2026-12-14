@@ -37,7 +37,6 @@ void walStateSetOffset(WalState *w, i64 iOffset){
 }
 
 void walStateSetDataSize(WalState *w, i64 nData){ assert( w!=0 && nData>=0 ); w->nWalData = nData; }
-i64 walStateGetDataSize(const WalState *w){ assert( w!=0 ); return w->nWalData; }
 
 static int csReadCheckpointStamp(
   const u8 *aManifest, i64 iRootOffset, WalState *pWal
@@ -113,6 +112,13 @@ int csWalCheckpointDue(const ChunkStore *cs){
   /* Ref-less raw stores still verify every WAL chunk. */
   if( prollyHashIsEmpty(&cs->refs.refsHash) ) return 0;
   if( iBase<=0 || cs->file.iFileSize<iBase ) return 0;
+  /* Chunks before the WAL with no checkpoint to index them: the one a
+  ** compaction wrote could not be loaded. Until a new one replaces it, every
+  ** open reads them all, and replays through whatever is damaged. */
+  if( !cs->isMemory && cs->index.iIndexOffset>CHUNK_MANIFEST_SIZE
+   && cs->wal.checkpointMagic!=CS_WAL_CHECKPOINT_MAGIC ){
+    return 1;
+  }
   if( cs->file.iFileSize-iBase>=csWalCheckpointThreshold() ) return 1;
   /* Open replays every record written since the checkpoint, so bounding the
   ** byte span alone bounds nothing a stream of small commits cares about:
@@ -139,7 +145,7 @@ typedef struct CsCheckpointPageRef {
 #define CS_CP_LEAF_BATCH 16
 
 typedef struct CsCheckpointWriter {
-  ChunkStore *cs;
+  sqlite3_file *pFile;
   i64 iBufOff, iWrite;
   int nBuf;
   u8 aBuf[CS_CP_WRITE_BUF_SIZE];
@@ -148,7 +154,7 @@ typedef struct CsCheckpointWriter {
 static int csCheckpointWriterFlush(CsCheckpointWriter *w){
   int rc = SQLITE_OK;
   if( w->nBuf>0 ){
-    rc = sqlite3OsWrite(w->cs->file.pFile, w->aBuf, w->nBuf, w->iBufOff);
+    rc = sqlite3OsWrite(w->pFile, w->aBuf, w->nBuf, w->iBufOff);
     if( rc==SQLITE_OK ){ w->iBufOff += w->nBuf; w->nBuf = 0; }
   }
   return rc;
@@ -252,31 +258,26 @@ static int csCheckpointFlushLeaves(CsCheckpointBuilder *p){
   return SQLITE_OK;
 }
 
-static int csWriteCheckpointTree(
-  CsCheckpointWriter *pWriter, ChunkIndexSpool *pIndex, CsCheckpointPageRef *pRoot
-){
+static int csCheckpointBuilderAdd(CsCheckpointBuilder *p, const ChunkIndexEntry *e){
   const int maxLeaf = (CS_INDEX_PAGE_SIZE-CS_INDEX_PAGE_HEADER_SIZE)/CHUNK_INDEX_ENTRY_SIZE;
-  CsCheckpointBuilder *p = sqlite3_malloc64(sizeof(*p));
-  int i, rc = SQLITE_OK;
-  if( !p ) return SQLITE_NOMEM;
-  memset(p, 0, sizeof(*p));
-  p->pWriter = pWriter;
-  for(i=0; rc==SQLITE_OK && i<csIndexSpoolCount(pIndex); i++){
-    ChunkIndexEntry e;
-    int cur = p->nLeaf;
-    rc = csIndexSpoolGet(pIndex, i, &e);
-    if( rc!=SQLITE_OK ) break;
-    csSerializeCheckpointEntry(
-        p->aLeaf[cur].aBody + CS_INDEX_PAGE_HEADER_SIZE
-        + p->aLeaf[cur].n*CHUNK_INDEX_ENTRY_SIZE, &e);
-    p->aLeaf[cur].maxHash = e.hash;
-    if( ++p->aLeaf[cur].n==maxLeaf ){
-      if( ++p->nLeaf==CS_CP_LEAF_BATCH ) rc = csCheckpointFlushLeaves(p);
-      else p->aLeaf[p->nLeaf].n = 0;
-    }
+  int cur = p->nLeaf;
+  csSerializeCheckpointEntry(
+      p->aLeaf[cur].aBody + CS_INDEX_PAGE_HEADER_SIZE
+      + p->aLeaf[cur].n*CHUNK_INDEX_ENTRY_SIZE, e);
+  p->aLeaf[cur].maxHash = e->hash;
+  if( ++p->aLeaf[cur].n==maxLeaf ){
+    if( ++p->nLeaf==CS_CP_LEAF_BATCH ) return csCheckpointFlushLeaves(p);
+    p->aLeaf[p->nLeaf].n = 0;
   }
-  if( rc==SQLITE_OK && p->aLeaf[p->nLeaf].n>0 ) p->nLeaf++;
-  if( rc==SQLITE_OK && p->nLeaf>0 ) rc = csCheckpointFlushLeaves(p);
+  return SQLITE_OK;
+}
+
+static int csCheckpointBuilderFinish(
+  CsCheckpointBuilder *p, CsCheckpointPageRef *pRoot
+){
+  int i, rc = SQLITE_OK;
+  if( p->aLeaf[p->nLeaf].n>0 ) p->nLeaf++;
+  if( p->nLeaf>0 ) rc = csCheckpointFlushLeaves(p);
   for(i=1; rc==SQLITE_OK && i<32; i++){
     int j, above = 0;
     const u8 *a;
@@ -294,8 +295,124 @@ static int csWriteCheckpointTree(
     break;
   }
   if( rc==SQLITE_OK && i==32 ) rc = SQLITE_CORRUPT;
+  return rc;
+}
+
+static int csWriteCheckpointTree(
+  CsCheckpointWriter *pWriter, ChunkIndexSpool *pIndex, CsCheckpointPageRef *pRoot
+){
+  CsCheckpointBuilder *p = sqlite3_malloc64(sizeof(*p));
+  int i, rc = SQLITE_OK;
+  if( !p ) return SQLITE_NOMEM;
+  memset(p, 0, sizeof(*p));
+  p->pWriter = pWriter;
+  for(i=0; rc==SQLITE_OK && i<csIndexSpoolCount(pIndex); i++){
+    ChunkIndexEntry e;
+    rc = csIndexSpoolGet(pIndex, i, &e);
+    if( rc==SQLITE_OK ) rc = csCheckpointBuilderAdd(p, &e);
+  }
+  if( rc==SQLITE_OK ) rc = csCheckpointBuilderFinish(p, pRoot);
   sqlite3_free(p);
   return rc;
+}
+
+/* Appends the directory of aRun and the root record that names it, and
+** leaves that checkpoint stamped in cs->wal. The tree pages are flushed, and
+** synced when bSync, before the root that makes them reachable. */
+static int csCheckpointSeal(
+  ChunkStore *cs, CsCheckpointWriter *pWriter,
+  const ChunkIndexRun *aRun, int nRun, i64 nTotal, i64 iDataEnd,
+  const ProllyHash *pMaxHash, int sectorSize, int bSync,
+  i64 *piRootEnd, i64 *piNext
+){
+  u8 aDir[8+CS_INDEX_MAX_RUNS*CS_INDEX_DIR_RUN_SIZE];
+  u8 aRoot[1 + CHUNK_MANIFEST_SIZE];
+  CsCheckpointPageRef dir;
+  int nDir = 8+nRun*CS_INDEX_DIR_RUN_SIZE, i, rc;
+  i64 iRoot;
+  CS_WRITE_U32(aDir, CS_INDEX_DIR_MAGIC);
+  CS_WRITE_U32(aDir+4, (u32)nRun);
+  for(i=0; i<nRun; i++){
+    u8 *p = aDir+8+i*CS_INDEX_DIR_RUN_SIZE;
+    CS_WRITE_I64(p, aRun[i].iRootOffset);
+    CS_WRITE_U32(p+8, (u32)aRun[i].nRootSize);
+    memcpy(p+12, aRun[i].rootHash.data, PROLLY_HASH_SIZE);
+    CS_WRITE_U32(p+12+PROLLY_HASH_SIZE, (u32)aRun[i].nEntries);
+    CS_WRITE_I64(p+16+PROLLY_HASH_SIZE, aRun[i].iDataEnd);
+  }
+  rc = csCheckpointWriterAppend(pWriter, aDir, nDir, 0, pMaxHash, &dir);
+  if( rc==SQLITE_OK ) rc = csCheckpointWriterFlush(pWriter);
+  if( rc==SQLITE_OK && bSync ) rc = csSyncFile(cs);
+  if( rc!=SQLITE_OK ) return rc;
+  iRoot = pWriter->iWrite;
+  *piRootEnd = iRoot + (i64)sizeof(aRoot);
+  *piNext = csAlignUpSector(*piRootEnd, sectorSize);
+  cs->wal.iCheckpointOffset = dir.offset;
+  cs->wal.nCheckpointIndex = dir.size;
+  cs->wal.iCheckpointReplay = *piNext;
+  cs->wal.iCheckpointDataEnd = iDataEnd;
+  cs->wal.nCheckpointEntries = (int)nTotal;
+  cs->wal.checkpointHash = dir.bodyHash;
+  cs->wal.checkpointMagic = CS_WAL_CHECKPOINT_MAGIC;
+  cs->wal.nCheckpointRun = nRun;
+  memcpy(cs->wal.aCheckpointRun, aRun, nRun*sizeof(aRun[0]));
+  csWalFormatRootRecord(cs, aRoot, iRoot, iDataEnd, iDataEnd, *piNext);
+  rc = sqlite3OsWrite(pWriter->pFile, aRoot, sizeof(aRoot), iRoot);
+  if( rc==SQLITE_OK && bSync ) rc = csSyncFile(cs);
+  return rc;
+}
+
+struct CsIndexTreeWriter {
+  CsCheckpointWriter w;
+  CsCheckpointBuilder b;
+  int nEntries;
+};
+
+int csIndexTreeWriterOpen(
+  sqlite3_file *pFile, i64 iOffset, CsIndexTreeWriter **pp
+){
+  CsIndexTreeWriter *p = sqlite3_malloc64(sizeof(*p));
+  *pp = p;
+  if( !p ) return SQLITE_NOMEM;
+  memset(&p->b, 0, sizeof(p->b));
+  p->b.pWriter = &p->w;
+  p->w.pFile = pFile;
+  p->w.iBufOff = p->w.iWrite = iOffset;
+  p->w.nBuf = 0;
+  p->nEntries = 0;
+  return SQLITE_OK;
+}
+
+int csIndexTreeWriterAdd(CsIndexTreeWriter *p, const ChunkIndexEntry *e){
+  p->nEntries++;
+  return csCheckpointBuilderAdd(&p->b, e);
+}
+
+/* cs describes the file being written: its WAL starts where the tree does.
+** On return cs carries the checkpoint and the lazy index a reader of the
+** file would load, and *piEnd is the end of the file. */
+int csIndexTreeWriterFinish(CsIndexTreeWriter *p, ChunkStore *cs, i64 *piEnd){
+  CsCheckpointPageRef root;
+  ChunkIndexRun run;
+  i64 iDataEnd = cs->wal.iWalOffset, iRootEnd = 0;
+  int rc = csCheckpointBuilderFinish(&p->b, &root);
+  if( rc!=SQLITE_OK ) return rc;
+  run.iRootOffset = root.offset;
+  run.nRootSize = root.size;
+  run.rootHash = root.bodyHash;
+  run.nEntries = p->nEntries;
+  run.iDataEnd = iDataEnd;
+  rc = csCheckpointSeal(cs, &p->w, &run, 1, p->nEntries, iDataEnd,
+                        &root.maxHash, 0, 0, &iRootEnd, piEnd);
+  if( rc!=SQLITE_OK ) return rc;
+  cs->wal.nWalData = iRootEnd - iDataEnd;
+  cs->wal.cleanCloseMarker = 1;
+  memset(&cs->index.lazy, 0, sizeof(cs->index.lazy));
+  cs->index.lazy.aRun[0] = run;
+  cs->index.lazy.nRun = 1;
+  cs->index.lazy.nEntries = p->nEntries;
+  cs->index.lazy.active = 1;
+  return SQLITE_OK;
 }
 
 typedef struct CsCheckpointNew {
@@ -321,14 +438,12 @@ static int csCheckpointSpoolFrom(ChunkStore *cs, i64 iFrom,
 int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
   ChunkIndexSpool *pIndex = 0;
   CsCheckpointWriter *pWriter = 0;
-  CsCheckpointPageRef root, dir;
+  CsCheckpointPageRef root;
   CsCheckpointNew count;
   ChunkIndexRun aRun[CS_INDEX_MAX_RUNS];
-  u8 aDir[8+CS_INDEX_MAX_RUNS*CS_INDEX_DIR_RUN_SIZE];
-  u8 aRoot[1 + CHUNK_MANIFEST_SIZE];
-  int nDir, nRun, nKeep, nIndex = 0, i, rc;
-  i64 nMerged, nTotal = 0, iFrom, iCheckpoint, iDataEnd, iWrite;
-  i64 iRoot, iRootEnd, iNext;
+  int nRun, nKeep, nIndex = 0, i, rc;
+  i64 nMerged, nTotal = 0, iFrom, iDataEnd;
+  i64 iRootEnd = 0, iNext = 0;
 
   *pWritten = 0;
   nRun = cs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC
@@ -367,7 +482,7 @@ int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
     goto checkpoint_done;
   }
   iDataEnd = cs->file.iFileSize;
-  pWriter->cs = cs;
+  pWriter->pFile = cs->file.pFile;
   pWriter->iBufOff = iDataEnd;
   pWriter->iWrite = iDataEnd;
   pWriter->nBuf = 0;
@@ -379,42 +494,10 @@ int csWriteWalCheckpoint(ChunkStore *cs, int sectorSize, int *pWritten){
   aRun[nKeep].nEntries = nIndex;
   aRun[nKeep].iDataEnd = iDataEnd;
   nRun = nKeep+1;
-  CS_WRITE_U32(aDir, CS_INDEX_DIR_MAGIC);
-  CS_WRITE_U32(aDir+4, (u32)nRun);
-  for(i=0; i<nRun; i++){
-    u8 *p = aDir+8+i*CS_INDEX_DIR_RUN_SIZE;
-    CS_WRITE_I64(p, aRun[i].iRootOffset);
-    CS_WRITE_U32(p+8, (u32)aRun[i].nRootSize);
-    memcpy(p+12, aRun[i].rootHash.data, PROLLY_HASH_SIZE);
-    CS_WRITE_U32(p+12+PROLLY_HASH_SIZE, (u32)aRun[i].nEntries);
-    CS_WRITE_I64(p+16+PROLLY_HASH_SIZE, aRun[i].iDataEnd);
-  }
-  nDir = 8+nRun*CS_INDEX_DIR_RUN_SIZE;
-  rc = csCheckpointWriterAppend(pWriter, aDir, nDir, 0, &root.maxHash, &dir);
-  if( rc==SQLITE_OK ) rc = csCheckpointWriterFlush(pWriter);
-  if( rc!=SQLITE_OK ) goto checkpoint_rollback;
-  iWrite = pWriter->iWrite;
-  rc = csSyncFile(cs);
-  if( rc!=SQLITE_OK ) goto checkpoint_rollback;
-
-  iCheckpoint = dir.offset;
-  iRoot = iWrite;
-  iRootEnd = iRoot + (i64)sizeof(aRoot);
-  iNext = csAlignUpSector(iRootEnd, sectorSize);
   {
     WalState savedWal = cs->wal;
-    cs->wal.iCheckpointOffset = iCheckpoint;
-    cs->wal.nCheckpointIndex = dir.size;
-    cs->wal.iCheckpointReplay = iNext;
-    cs->wal.iCheckpointDataEnd = iDataEnd;
-    cs->wal.nCheckpointEntries = (int)nTotal;
-    cs->wal.checkpointHash = dir.bodyHash;
-    cs->wal.checkpointMagic = CS_WAL_CHECKPOINT_MAGIC;
-    cs->wal.nCheckpointRun = nRun;
-    memcpy(cs->wal.aCheckpointRun, aRun, nRun*sizeof(aRun[0]));
-    csWalFormatRootRecord(cs, aRoot, iRoot, iDataEnd, iDataEnd, iNext);
-    rc = sqlite3OsWrite(cs->file.pFile, aRoot, sizeof(aRoot), iRoot);
-    if( rc==SQLITE_OK ) rc = csSyncFile(cs);
+    rc = csCheckpointSeal(cs, pWriter, aRun, nRun, nTotal, iDataEnd,
+                          &root.maxHash, sectorSize, 1, &iRootEnd, &iNext);
     if( rc!=SQLITE_OK ){
       cs->wal = savedWal;
       goto checkpoint_rollback;
@@ -1324,8 +1407,11 @@ root_scan_done:
 static void csCheckpointSkipRange(
   const WalState *pStamp, i64 *pSkipStart, i64 *pSkipEnd
 ){
+  /* Up to the root record, which replay still reads: in a compacted file it
+  ** is the only root there is. */
   *pSkipStart = pStamp->iCheckpointDataEnd;
-  *pSkipEnd = pStamp->iCheckpointReplay;
+  *pSkipEnd = pStamp->iCheckpointOffset + CS_WAL_CHUNK_HDR_SIZE
+            + pStamp->nCheckpointIndex;
 }
 
 /* Each run's pages were written right after its own data end and before the

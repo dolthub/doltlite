@@ -46,6 +46,20 @@ proc csDetect {off {src rch2.db}} {
   return "SILENT count=$cnt ic=$ic"
 }
 
+# The index of a compacted file is rebuilt from its chunks when it cannot be
+# loaded, so damage there costs nothing but the rebuild.
+proc csRecovers {off {src rch2.db}} {
+  forcedelete rcor.db
+  file copy -force $src rcor.db
+  xorByte rcor.db $off
+  sqlite3 dbc rcor.db
+  set res [list [dbc eval {SELECT count(*) FROM t1}] \
+                [dbc eval {SELECT count(*) FROM dolt_log}] \
+                [dbc eval {PRAGMA integrity_check}]]
+  dbc close
+  set res
+}
+
 forcedelete rch1.db rch2.db rcor.db
 
 do_test doltlite_recover_corruption-1.1 {
@@ -165,8 +179,8 @@ do_test doltlite_recover_corruption-2.2 {
   set ::csIs [rdI64 rch2.db 92]
   list [expr {$::csCc > 0}] \
        [expr {$::csIo > 192}] \
-       [expr {$::csIs == $::csCc * 32}] \
-       [expr {$::csIo + $::csIs <= $::csSz}]
+       [expr {$::csIs == 0 && [rdI64 rch2.db 84] == $::csIo}] \
+       [expr {$::csIo + 193 < $::csSz}]
 } {1 1 1 1}
 
 do_test doltlite_recover_corruption-2.3 {
@@ -186,28 +200,33 @@ do_test doltlite_recover_corruption-2.6 {
 } {detected}
 
 do_test doltlite_recover_corruption-2.7 {
-  csDetect [expr {$::csIo + 3}]
-} {detected}
+  csRecovers [expr {$::csIo + 3}]
+} {24 2 ok}
 
 do_test doltlite_recover_corruption-2.8 {
-  csDetect [expr {$::csIo + $::csIs/2}]
-} {detected}
+  csRecovers [expr {$::csIo + ($::csSz - $::csIo)/2}]
+} {24 2 ok}
 
 do_test doltlite_recover_corruption-2.9 {
-  csDetect [expr {$::csIo + $::csIs - 1}]
+  csDetect [expr {$::csIo - 1}]
 } {detected}
 
 do_test doltlite_recover_corruption-2.10 {
-  csDetect [expr {$::csSz - 1}]
-} {detected}
+  csRecovers [expr {$::csSz - 1}]
+} {24 2 ok}
 
 do_test doltlite_recover_corruption-2.11 {
   file copy -force rch2.db rcor.db
   set f [open rcor.db r+]
   chan truncate $f [expr {$::csSz - 40}]
   close $f
-  openCorrupt rcor.db
-} {database disk image is malformed}
+  sqlite3 dbc rcor.db
+  set res [list [dbc eval {SELECT count(*) FROM t1}] \
+                [dbc eval {SELECT count(*) FROM dolt_log}] \
+                [dbc eval {PRAGMA integrity_check}]]
+  dbc close
+  set res
+} {24 2 ok}
 
 do_test doltlite_recover_corruption-2.12 {
   file copy -force rch2.db rcor.db
@@ -464,7 +483,8 @@ foreach maintenance {gc vacuum} {
   }
   dbt close
   do_test doltlite_recover_corruption-7.$maintenance.setup {
-    list [expr {[rdI64 compact-base.db 84] == [file size compact-base.db]}] \
+    list [expr {[rdI64 compact-base.db 84] == [rdI64 compact-base.db 32]
+                && [rdI64 compact-base.db 92] == 0}] \
          [expr {[rdU32 compact-base.db 28] > 0}]
   } {1 1}
   foreach tag {0 1 2 55 255} {

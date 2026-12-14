@@ -104,8 +104,6 @@ int csIndexSpoolGet(ChunkIndexSpool*, int, ChunkIndexEntry*);
 int csIndexSpoolFind(ChunkIndexSpool*, const ProllyHash*, int*);
 int csIndexSpoolFromSortedAndRecent(struct ChunkStore*, i64, ChunkIndexSpool**);
 int csIndexSnapshot(struct ChunkStore*, int, ChunkIndexSpool**);
-void csIndexInstallFlat(ChunkIndex*);
-int csReadIndex(struct ChunkStore *cs);
 int csIndexLookup(struct ChunkStore *cs, const ProllyHash *pHash,
                   ChunkIndexEntry *pEntry, int *pFound);
 int csIndexLookupDirect(struct ChunkStore *cs, const ProllyHash *pHash,
@@ -113,6 +111,7 @@ int csIndexLookupDirect(struct ChunkStore *cs, const ProllyHash *pHash,
 void csIndexCacheFree(struct ChunkStore *cs);
 i64 csIndexCacheSetBudget(struct ChunkStore *cs, i64 nByte);
 i64 csIndexCacheBudgetFor(struct ChunkStore *cs, i64 nByte);
+int csReadIndex(struct ChunkStore *cs);
 int csMaterializeIndex(struct ChunkStore *cs);
 int csSearchIndex(const ChunkIndexEntry *aIdx, int nIdx, const ProllyHash *pHash);
 int csIndexEntryCmp(const void *a, const void *b);

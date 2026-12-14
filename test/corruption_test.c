@@ -77,12 +77,12 @@ static unsigned int read_u32_le_at(const char *path, off_t offset){
     | ((unsigned int)b[3] << 24));
 }
 
-static off_t first_wal_chunk_body_offset(const char *path){
-  long long walOffset = read_i64_le_at(path, 84);
+/* The first chunk record at or after iFrom, which is past the index a
+** compaction leaves at the start of the WAL. */
+static off_t first_wal_chunk_body_offset(const char *path, off_t iFrom){
   off_t sz = file_size(path);
-  off_t pos;
-  if( walOffset < MANIFEST_SIZE || sz <= (off_t)walOffset ) return -1;
-  pos = (off_t)walOffset;
+  off_t pos = iFrom;
+  if( iFrom < MANIFEST_SIZE || sz <= iFrom ) return -1;
   while( pos < sz ){
     unsigned char tag = 0;
     if( read_bytes(path, pos, &tag, 1)!=0 ) return -1;
@@ -660,12 +660,13 @@ static void test_corrupt_wal_chunk_body_stops_replay(void){
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_corr_wal_chunk_body.db";
   sqlite3 *db = 0;
   int rc;
-  off_t bodyOff;
+  off_t bodyOff, compactEnd;
   unsigned char bad = 0xA5;
 
   printf("--- Test 11: Corrupt WAL chunk body stops replay ---\n");
 
   check("create_compacted_11", create_compacted_db(dbpath)==0);
+  compactEnd = file_size(dbpath);
 
   rc = sqlite3_open(dbpath, &db);
   check("open_append_11", rc==SQLITE_OK);
@@ -675,7 +676,7 @@ static void test_corrupt_wal_chunk_body_stops_replay(void){
   }
   if( db ) sqlite3_close(db);
 
-  bodyOff = first_wal_chunk_body_offset(dbpath);
+  bodyOff = first_wal_chunk_body_offset(dbpath, compactEnd);
   check("find_wal_chunk_body_11", bodyOff > 0);
   if( bodyOff > 0 ){
     check("corrupt_wal_chunk_body_11",
@@ -705,7 +706,8 @@ static void test_corrupt_initial_wal_chunk_body_detected(void){
 
   check("create_wal_only_12", create_good_db(dbpath)==0);
 
-  bodyOff = first_wal_chunk_body_offset(dbpath);
+  bodyOff = first_wal_chunk_body_offset(dbpath,
+                                       (off_t)read_i64_le_at(dbpath, 84));
   check("find_initial_wal_chunk_body_12", bodyOff > 0);
   if( bodyOff > 0 ){
     check("corrupt_initial_wal_chunk_body_12",
@@ -900,6 +902,22 @@ static void test_corrupt_index_offset(void){
   dlTestRemoveDb(dbpath);
 }
 
+/* The index of a compacted file is a page tree at the start of its WAL: a
+** 25-byte record header, an 8-byte page header, then 32-byte entries. A page
+** that fails its hash is not used, and the chunks are indexed by reading
+** them instead. */
+#define INDEX_PAGE_ENTRIES (25 + 8)
+static int index_damage_recovered(const char *path){
+  sqlite3 *db = 0;
+  int ok = 0;
+  if( sqlite3_open(path, &db)==SQLITE_OK ){
+    ok = strcmp(dlQueryScalarText(db, "SELECT count(*) FROM t1"), "5")==0
+      && strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0;
+  }
+  if( db ) sqlite3_close(db);
+  return ok;
+}
+
 static void test_corrupt_index_entry_offset(void){
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_corr_idxentryoff.db";
   long long indexOffset;
@@ -908,13 +926,14 @@ static void test_corrupt_index_entry_offset(void){
   printf("--- Test 20: Corrupt index entry offset ---\n");
 
   check("create_compacted_18", create_compacted_db(dbpath)==0);
-  indexOffset = read_i64_le_at(dbpath, 32);
+  indexOffset = read_i64_le_at(dbpath, 84);
   check("read_index_offset_18", indexOffset > MANIFEST_SIZE);
   check("corrupt_18",
-    corrupt_bytes(dbpath, (off_t)indexOffset + 20,
+    corrupt_bytes(dbpath, (off_t)indexOffset + INDEX_PAGE_ENTRIES + 20,
                   bad_off, sizeof(bad_off))==0);
 
-  check("bad_index_entry_offset_detected", open_and_probe(dbpath)==1);
+  check("bad_index_entry_offset_not_used", open_and_probe(dbpath)==0);
+  check("bad_index_entry_offset_recovered", index_damage_recovered(dbpath));
 
   dlTestRemoveDb(dbpath);
 }
@@ -928,13 +947,14 @@ static void test_corrupt_index_order(void){
 
   memset(zero_hash, 0, sizeof(zero_hash));
   check("create_compacted_19", create_compacted_db(dbpath)==0);
-  indexOffset = read_i64_le_at(dbpath, 32);
+  indexOffset = read_i64_le_at(dbpath, 84);
   check("read_index_offset_19", indexOffset > MANIFEST_SIZE);
   check("corrupt_19",
-    corrupt_bytes(dbpath, (off_t)indexOffset + 32,
+    corrupt_bytes(dbpath, (off_t)indexOffset + INDEX_PAGE_ENTRIES + 32,
                   zero_hash, sizeof(zero_hash))==0);
 
-  check("bad_index_order_detected", open_and_probe(dbpath)==1);
+  check("bad_index_order_not_used", open_and_probe(dbpath)==0);
+  check("bad_index_order_recovered", index_damage_recovered(dbpath));
 
   dlTestRemoveDb(dbpath);
 }
@@ -2009,7 +2029,9 @@ static void test_compacted_torn_tail(void){
     check("compact_tail_maintenance", dlExecSqlQuiet(db, aMaintenance[mode])==SQLITE_OK);
     sqlite3_close(db);
     compactSize = file_size(base);
-    check("compact_tail_empty_wal", read_i64_le_at(base, 84)==compactSize);
+    check("compact_tail_wal_is_index",
+          read_i64_le_at(base, 84)==read_i64_le_at(base, 32)
+          && read_i64_le_at(base, 92)==0 && read_i64_le_at(base, 84)<compactSize);
     check("compact_tail_indexed", read_u32_le_at(base, 28)>0);
 
     for(tag=0; tag<256; tag++){

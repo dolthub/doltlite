@@ -2016,9 +2016,11 @@ static void testPublishedWorkingSetAfterGcAndMovedInode(void){
   check("c6112_pub_ws_matches_peer",
         rc==SQLITE_OK && foundPub==1 && prollyHashCompare(&wsPub, &wsA)==0);
 
-  /* Also verify on an unmoved compacted handle (nWalData == 0) whose
-  ** committedRefsHash is stale relative to a compacted replacement. */
-  check("c6112_a_compacted_nwal0", csA->wal.nWalData==0);
+  /* Also verify on an unmoved compacted handle, whose WAL holds only its
+  ** index and whose committedRefsHash is stale relative to a compacted
+  ** replacement. */
+  check("c6112_a_compacted", csA->index.lazy.active && csA->wal.nCheckpointRun==1
+        && csA->wal.iCheckpointDataEnd==csA->wal.iWalOffset);
   rc = chunkStoreReadPublishedBranchWorkingSet(csA, "main", &wsPub, &foundPub);
   check("c6112_compacted_pub_ws_ok",
         rc==SQLITE_OK && foundPub==1 && prollyHashCompare(&wsPub, &wsA)==0);

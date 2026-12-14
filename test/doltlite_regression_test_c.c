@@ -11044,18 +11044,12 @@ static void run_integrity_check_walks_prolly_nodes(void){
   check("open_store_for_integrity_walk", chunkStoreOpen(&cs, sqlite3_vfs_find(0), dbpath,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
   if( pTable ){
-    int i;
-    for(i=0; i<cs.index.nIndex; i++){
-      if( prollyHashCompare(&cs.index.aIndex[i].hash, &pTable->root)==0 ){
-        check("root_chunk_is_compacted", cs.index.aIndex[i].offset >= 0);
-        if( cs.index.aIndex[i].offset < 0 ){
-          dataOff = cs.wal.iWalOffset + (-(cs.index.aIndex[i].offset + 1));
-        }else{
-          dataOff = cs.index.aIndex[i].offset + 4;
-        }
-        break;
-      }
-    }
+    ChunkIndexEntry e;
+    int found = 0;
+    check("root_chunk_is_compacted",
+          csIndexLookup(&cs, &pTable->root, &e, &found)==SQLITE_OK && found
+          && e.offset>=CHUNK_MANIFEST_SIZE && e.offset<cs.wal.iWalOffset);
+    if( found ) dataOff = e.offset + 4;
   }
   check("find_root_chunk_offset", dataOff >= 0);
   if( dataOff >= 0 ){
@@ -12758,7 +12752,11 @@ static void run_compacted_noop_commit(void){
     check("compacted_noop_reopen", open_db(path, &db)==SQLITE_OK);
     check("compacted_noop_read", execSql(db,
         "BEGIN; SELECT * FROM t")==SQLITE_OK);
-    check("compacted_noop_no_wal", doltliteGetChunkStore(db)->wal.nWalData==0);
+    check("compacted_noop_wal_is_index",
+          doltliteGetChunkStore(db)->index.lazy.active
+          && doltliteGetChunkStore(db)->wal.nCheckpointRun==1
+          && doltliteGetChunkStore(db)->wal.iCheckpointDataEnd
+               ==doltliteGetChunkStore(db)->wal.iWalOffset);
     check("compacted_noop_peer_write", execSql(peer,
         "INSERT INTO t VALUES(2,'peer')")==SQLITE_OK);
     check("compacted_noop_reset", execSql(db,

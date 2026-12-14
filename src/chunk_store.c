@@ -580,15 +580,11 @@ static int csValidateManifestHeaderBounds(
   i64 iIndexOffset,
   i64 iWalOffset
 ){
-  if( nChunks>(u32)INT_MAX || nIndexSize<0 || nIndexSize>(i64)INT_MAX
+  /* The index size is reserved: a compacted file indexes its chunks from
+  ** the checkpoint that opens its WAL, which starts where they end. */
+  if( nChunks>(u32)INT_MAX || nIndexSize!=0
    || iIndexOffset<0 || iWalOffset<CHUNK_MANIFEST_SIZE
-   || (nIndexSize>0 && iIndexOffset<CHUNK_MANIFEST_SIZE) ){
-    return SQLITE_CORRUPT;
-  }
-  /* Do not sum: iIndexOffset + nIndexSize can wrap i64. */
-  if( iIndexOffset>0
-   && (iWalOffset<iIndexOffset
-       || iWalOffset-iIndexOffset<nIndexSize) ){
+   || (iIndexOffset>0 && iWalOffset!=iIndexOffset) ){
     return SQLITE_CORRUPT;
   }
   return SQLITE_OK;

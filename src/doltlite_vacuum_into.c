@@ -361,10 +361,7 @@ int doltliteGcVacuumInto(
   int bDiscardEphemeral = 0;
   int bTargetNonEmpty = 0;
   GcMarks marked;
-  ChunkIndexEntry *aNewIndex = 0;
-  int nNewIndex = 0;
-  i64 nNewData = 0;
-  i64 finalSize = 0;
+  GcCompacted compacted;
   sqlite3_file *pOutFile = 0;
   CsFileLock pDestLock = 0;
   char *zDestLockName = 0;
@@ -438,8 +435,7 @@ int doltliteGcVacuumInto(
 
   rc = doltliteGcWriteCompactedTo(pCompactSrc, &marked, target.pVfs,
                                   target.zPath, 0, &bTargetNonEmpty, &pOutFile,
-                                  &finalSize, &aNewIndex, &nNewIndex,
-                                  &nNewData);
+                                  &compacted);
   if( bTargetNonEmpty ){
     *pzPhase = "output file already exists";
     rc = SQLITE_ERROR;
@@ -464,7 +460,6 @@ int doltliteGcVacuumInto(
   if( target.bEphemeral ) gcVacuumIntoDiscardEphemeral(target.pVfs, target.zPath);
   sqlite3_free(target.zPath);
   sqlite3_free(target.zOwnedOut);
-  sqlite3_free(aNewIndex);
   return SQLITE_OK;
 
 fail:
@@ -480,7 +475,6 @@ fail:
   }
   sqlite3_free(target.zPath);
   sqlite3_free(target.zOwnedOut);
-  sqlite3_free(aNewIndex);
   return rc;
 }
 

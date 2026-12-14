@@ -50,7 +50,6 @@ struct ChunkStoreReloadState {
 
 void walStateSetOffset(WalState *w, i64 iOffset);
 void walStateSetDataSize(WalState *w, i64 nData);
-i64 walStateGetDataSize(const WalState *w);
 
 struct ChunkStore;
 int csReplayWalSkipping(struct ChunkStore *cs, i64 iSkipStart, i64 iSkipEnd,
@@ -67,6 +66,12 @@ int csTryLoadWalCheckpoint(struct ChunkStore *cs, int *pLoaded,
 int csWriteWalCheckpoint(struct ChunkStore *cs, int sectorSize, int *pWritten);
 int csWalCheckpointDue(const struct ChunkStore *cs);
 void csStampWalCheckpoint(const struct ChunkStore *cs, u8 *aManifest);
+typedef struct CsIndexTreeWriter CsIndexTreeWriter;
+int csIndexTreeWriterOpen(sqlite3_file *pFile, i64 iOffset,
+                          CsIndexTreeWriter **pp);
+int csIndexTreeWriterAdd(CsIndexTreeWriter *p, const ChunkIndexEntry *e);
+int csIndexTreeWriterFinish(CsIndexTreeWriter *p, struct ChunkStore *cs,
+                            i64 *piEnd);
 void csCaptureReloadState(struct ChunkStore *cs, ChunkStoreReloadState *pSaved);
 void csFreeReloadState(ChunkStoreReloadState *pSaved);
 void csAdoptOpenedStoreState(struct ChunkStore *pDst, struct ChunkStore *pSrc);

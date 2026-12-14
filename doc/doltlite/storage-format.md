@@ -39,8 +39,11 @@ What version 13 changes from version 12:
   splits the same data the same way.
 - Tree nodes use two-byte offset tables, four-byte only for a node over
   64 KiB, and store no table a reader can derive from the node itself.
-- The manifest carries a store id, a 64-bit index size and a flags word, and
-  is always sealed with its own hash.
+- The manifest carries a store id and a flags word, and is always sealed
+  with its own hash.
+- A compacted file indexes its chunks with the same verified page tree a
+  checkpoint writes, so opening it reads a few pages rather than every index
+  entry. The manifest's index size is reserved and zero.
 
 Rules:
 
