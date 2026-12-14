@@ -130,7 +130,7 @@ int prollyScanFixedZeroValBoundary(
 }
 
 int prollyScanVarZeroValBoundary(
-  const u8 *pKeyOff, const u8 *pKeyData, int k, int runEnd,
+  const u8 *pKeyOff, int ow, const u8 *pKeyData, int k, int runEnd,
   i64 nCurBytes, u32 *pPrevK, int *pOutK
 ){
   u32 prevK = *pPrevK;
@@ -139,10 +139,10 @@ int prollyScanVarZeroValBoundary(
                ? prollyWeibullPow4(nCurBytes) : PROLLY_WEIBULL_PAST;
 #if PROLLY_HAS_SIMD_XXH32
   while( k + 4 <= runEnd ){
-    u32 o1 = prollyNodeOffset(pKeyOff, k + 1);
-    u32 o2 = prollyNodeOffset(pKeyOff, k + 2);
-    u32 o3 = prollyNodeOffset(pKeyOff, k + 3);
-    u32 o4 = prollyNodeOffset(pKeyOff, k + 4);
+    u32 o1 = prollyNodeOffset(pKeyOff, k + 1, ow);
+    u32 o2 = prollyNodeOffset(pKeyOff, k + 2, ow);
+    u32 o3 = prollyNodeOffset(pKeyOff, k + 3, ow);
+    u32 o4 = prollyNodeOffset(pKeyOff, k + 4, ow);
     int n0 = (int)(o1 - prevK), n1 = (int)(o2 - o1);
     int n2 = (int)(o3 - o2), n3 = (int)(o4 - o3);
     i64 step4 = (i64)(o4 - prevK) + 32;
@@ -191,7 +191,7 @@ int prollyScanVarZeroValBoundary(
   }
 #endif
   for(; k < runEnd; k++){
-    u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
+    u32 nextK = prollyNodeOffset(pKeyOff, k + 1, ow);
     int nK = (int)(nextK - prevK);
     u64 endW;
     u32 h;
@@ -211,7 +211,7 @@ int prollyScanVarZeroValBoundary(
   }
 #else
   for(; k < runEnd; k++){
-    u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
+    u32 nextK = prollyNodeOffset(pKeyOff, k + 1, ow);
     int nK = (int)(nextK - prevK);
     i64 thisSize = (i64)nK + 8;
     nCurBytes += thisSize;
@@ -370,22 +370,23 @@ int prollyLeafInsertKeepsShapeFast(
   int requireFinalBoundary
 ){
   const u8 *pKeyOff = pLeaf->pKeyOff;
+  const int ow = PROLLY_OFFW(pLeaf->flags);
   const u8 *pValOff = pLeaf->pValOff;
   const u8 *pKeyData = pLeaf->pKeyData;
   int nItems = (int)pLeaf->nItems;
   int lastEnd = nItems - 1;
-  u32 totalK = prollyNodeOffset(pKeyOff, nItems);
-  u32 totalV = prollyNodeOffset(pValOff, nItems);
-  u32 lastK0 = prollyNodeOffset(pKeyOff, lastEnd);
-  u32 lastV0 = prollyNodeOffset(pValOff, lastEnd);
+  u32 totalK = prollyNodeOffset(pKeyOff, nItems, ow);
+  u32 totalV = prollyNodeOffset(pValOff, nItems, ow);
+  u32 lastK0 = prollyNodeOffset(pKeyOff, lastEnd, ow);
+  u32 lastV0 = prollyNodeOffset(pValOff, lastEnd, ow);
   int lastK = (int)(totalK - lastK0);
   int lastV = (int)(totalV - lastV0);
   i64 lastSize = (i64)lastK + (i64)lastV + 8;
   i64 addSize = (i64)nInsKey + (i64)nInsVal + 8;
   i64 newTotal = (i64)totalK + (i64)totalV + (i64)nItems * 8 + addSize;
   int i = insIdx;
-  u32 prevK = prollyNodeOffset(pKeyOff, insIdx);
-  u32 prevV = prollyNodeOffset(pValOff, insIdx);
+  u32 prevK = prollyNodeOffset(pKeyOff, insIdx, ow);
+  u32 prevV = prollyNodeOffset(pValOff, insIdx, ow);
   i64 nBytes = (i64)prevK + (i64)prevV + (i64)insIdx * 8;
   int bZeroVal = (totalV == 0);
 
@@ -451,14 +452,14 @@ int prollyLeafInsertKeepsShapeFast(
       return 1;
     }
     while( i < lastEnd ){
-      u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
+      u32 nextK = prollyNodeOffset(pKeyOff, i + 1, ow);
       i64 thisSize = (i64)(nextK - prevK) + 8;
       if( nBytes + thisSize >= PROLLY_CHUNK_MIN ) break;
       nBytes += thisSize; prevK = nextK; i++;
     }
     if( i < lastEnd ){
       int outK = i;
-      if( prollyScanVarZeroValBoundary(pKeyOff, pKeyData, i, lastEnd,
+      if( prollyScanVarZeroValBoundary(pKeyOff, ow, pKeyData, i, lastEnd,
                                        nBytes, &prevK, &outK) ){
         return 0;
       }
@@ -468,8 +469,8 @@ int prollyLeafInsertKeepsShapeFast(
 
   /* General flat leaf with non-zero values. */
   while( i < lastEnd ){
-    u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
-    u32 nextV = prollyNodeOffset(pValOff, i + 1);
+    u32 nextK = prollyNodeOffset(pKeyOff, i + 1, ow);
+    u32 nextV = prollyNodeOffset(pValOff, i + 1, ow);
     i64 thisSize = (i64)(nextK - prevK) + (i64)(nextV - prevV) + 8;
     if( nBytes + thisSize >= PROLLY_CHUNK_MIN ) break;
     nBytes += thisSize; prevK = nextK; prevV = nextV; i++;
@@ -478,8 +479,8 @@ int prollyLeafInsertKeepsShapeFast(
   if( i < lastEnd ){
     u64 prevW = prollyWeibullPow4(nBytes);
     for(; i < lastEnd; i++){
-      u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
-      u32 nextV = prollyNodeOffset(pValOff, i + 1);
+      u32 nextK = prollyNodeOffset(pKeyOff, i + 1, ow);
+      u32 nextV = prollyNodeOffset(pValOff, i + 1, ow);
       int nK = (int)(nextK - prevK);
       u64 endW;
       nBytes += (i64)nK + (i64)(nextV - prevV) + 8;
@@ -493,8 +494,8 @@ int prollyLeafInsertKeepsShapeFast(
   }
 #else
   for(; i < lastEnd; i++){
-    u32 nextK = prollyNodeOffset(pKeyOff, i + 1);
-    u32 nextV = prollyNodeOffset(pValOff, i + 1);
+    u32 nextK = prollyNodeOffset(pKeyOff, i + 1, ow);
+    u32 nextV = prollyNodeOffset(pValOff, i + 1, ow);
     int nK = (int)(nextK - prevK);
     i64 thisSize = (i64)nK + (i64)(nextV - prevV) + 8;
     nBytes += thisSize;
@@ -826,7 +827,7 @@ int prollyMutateBuildEditedLeaf(
   int rc = SQLITE_OK, i;
   int bFlat = (pLeaf->level==0 && pLeaf->nDataPhys==pLeaf->nData
             && pLeaf->nValuePrefix==0
-            && pLeaf->pKeyOff==pLeaf->pData + 8);
+            && pLeaf->nItems>0);
   *ppData = 0; *pnData = 0; *pDirty = 0;
   if( ppParsed ) *ppParsed = 0;
   if( pSlotOff ) *pSlotOff = 0;
@@ -896,7 +897,7 @@ int prollyMutateBuildEditedLeaf(
       rc = prollyNodeSpliceLeafReplace(pLeaf, flags, insIdx, pIns->pVal,
                                        pIns->nVal, ppData, pnData, pDirty);
       if( rc==SQLITE_OK ){
-        if( ppParsed && pLeaf->flags==(u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS) ){
+        if( ppParsed && prollyNodeSameKind(pLeaf->flags, (u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS)) ){
           *ppParsed = pLeaf;
         }
         return SQLITE_OK;
@@ -941,8 +942,9 @@ static int collectZeroValLeafEdits(
   i64 keyDelta = 0;
 
   if( pLeaf->level!=0 || nOld<=0 || pLeaf->nDataPhys!=pLeaf->nData
-   || pLeaf->nValuePrefix!=0 || pLeaf->pKeyOff!=pLeaf->pData + 8
-   || prollyNodeOffset(pLeaf->pValOff, nOld)!=0 ){
+   || pLeaf->nValuePrefix!=0
+   || (pLeaf->flags & (PROLLY_NODE_NOVALS|PROLLY_NODE_BLOBKEY))
+        !=(PROLLY_NODE_NOVALS|PROLLY_NODE_BLOBKEY) ){
     return -1;
   }
   while( prollyMutMapIterValid(&iter) ){
@@ -987,8 +989,8 @@ static int collectZeroValLeafEdits(
       aEd[nEd].bIns = 0;
       nEd++;
       nOut--;
-      keyDelta -= (i64)(prollyNodeOffset(pLeaf->pKeyOff, pos + 1)
-                      - prollyNodeOffset(pLeaf->pKeyOff, pos));
+      keyDelta -= (i64)(prollyNodeOffset(pLeaf->pKeyOff, pos + 1, PROLLY_OFFW(pLeaf->flags))
+                      - prollyNodeOffset(pLeaf->pKeyOff, pos, PROLLY_OFFW(pLeaf->flags)));
       j = pos + 1;
       prollyMutMapIterNext(&iter);
     }else{
@@ -1006,14 +1008,15 @@ static int zeroValSpliceKeepsChunkShape(
   int nOut, i64 keyDelta, int requireFinalBoundary
 ){
   const u8 *pKeyOff = pLeaf->pKeyOff, *pKeyData = pLeaf->pKeyData;
+  const int ow = PROLLY_OFFW(pLeaf->flags);
   int nOld = (int)pLeaf->nItems, lastIdx = nOld - 1;
-  u32 oldTotalK = prollyNodeOffset(pKeyOff, nOld);
-  u32 lastK0 = prollyNodeOffset(pKeyOff, lastIdx);
+  u32 oldTotalK = prollyNodeOffset(pKeyOff, nOld, ow);
+  u32 lastK0 = prollyNodeOffset(pKeyOff, lastIdx, ow);
   int lastKLen = (int)(oldTotalK - lastK0);
   i64 lastSize = (i64)lastKLen + 8;
   i64 newTotal = (i64)oldTotalK + keyDelta + (i64)nOut * 8;
   int firstEdit = aEd[0].idx, i = firstEdit, outIdx = firstEdit, e;
-  i64 nBytes = (i64)prollyNodeOffset(pKeyOff, firstEdit) + (i64)firstEdit * 8;
+  i64 nBytes = (i64)prollyNodeOffset(pKeyOff, firstEdit, ow) + (i64)firstEdit * 8;
 
   if( nOut>2 && newTotal - lastSize>=PROLLY_CHUNK_MAX ) return 0;
   if( firstEdit>1 && nBytes>=PROLLY_CHUNK_MAX ) return 0;
@@ -1028,8 +1031,8 @@ static int zeroValSpliceKeepsChunkShape(
   for(e=0; e<=nEd; e++){
     int gapEnd = (e<nEd) ? aEd[e].idx : lastIdx;
     if( i<gapEnd ){
-      u32 kStart = prollyNodeOffset(pKeyOff, i);
-      u32 kEnd = prollyNodeOffset(pKeyOff, gapEnd);
+      u32 kStart = prollyNodeOffset(pKeyOff, i, ow);
+      u32 kEnd = prollyNodeOffset(pKeyOff, gapEnd, ow);
       i64 origBefore = (i64)kStart + (i64)i * 8;
       i64 origEnd = (i64)kEnd + (i64)gapEnd * 8;
       i64 runBytes = origEnd - origBefore;
@@ -1041,7 +1044,7 @@ static int zeroValSpliceKeepsChunkShape(
         i64 curBytes = nBytes;
         u32 prevK = kStart;
         if( curOut==0 ){
-          u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
+          u32 nextK = prollyNodeOffset(pKeyOff, k + 1, ow);
           curBytes += (i64)(nextK - prevK) + 8;
           prevK = nextK; curOut = 1; k++;
         }
@@ -1062,14 +1065,14 @@ static int zeroValSpliceKeepsChunkShape(
           }
         }else{
           while( k<gapEnd ){
-            u32 nextK = prollyNodeOffset(pKeyOff, k + 1);
+            u32 nextK = prollyNodeOffset(pKeyOff, k + 1, ow);
             i64 thisSize = (i64)(nextK - prevK) + 8;
             if( curBytes + thisSize>=PROLLY_CHUNK_MIN ) break;
             curBytes += thisSize; prevK = nextK; k++;
           }
           if( k<gapEnd ){
             int outK = k;
-            if( prollyScanVarZeroValBoundary(pKeyOff, pKeyData, k, gapEnd,
+            if( prollyScanVarZeroValBoundary(pKeyOff, ow, pKeyData, k, gapEnd,
                                              curBytes, &prevK, &outK) ){
               return 0;
             }
@@ -1105,25 +1108,28 @@ static void spliceZeroValLeafInto(
 ){
   const u8 *pOldKOff = pLeaf->pKeyOff, *pOldKData = pLeaf->pKeyData;
   int nOld = (int)pLeaf->nItems, firstEdit = aEd[0].idx;
-  int nOffBytes = (nOut + 1) * 4, keyBase = 8 + nOffBytes * 2;
+  const int ow = 2;
+  int nOffBytes = (nOut + 1) * ow, keyBase = 8 + nOffBytes;
   int bTrack = (nOut==nOld), i = firstEdit, outIdx = firstEdit, e;
-  u8 *pKOff = pBuf + 8, *pVOff = pKOff + nOffBytes, *pKData = pVOff + nOffBytes;
-  u32 k0 = prollyNodeOffset(pOldKOff, firstEdit), newPos = k0;
+  u8 *pKOff = pBuf + 8, *pKData = pKOff + nOffBytes;
+  ProllyNodeShape sh;
+  u32 k0 = prollyNodeOffset(pOldKOff, firstEdit, ow), newPos = k0;
   u64 dirty = 0;
 
   memcpy(pBuf, pLeaf->pData, 8);
   PROLLY_PUT_U16(pBuf + 5, (u16)nOut);
-  pBuf[7] = (u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS);
+  prollyNodeLeafShape(&sh, flags, nOut, 0, 0);
+  assert( sh.nKTab==nOffBytes && sh.nVTab==0 );
+  pBuf[7] = sh.flags;
   if( bTrack && pBuf[7]!=pLeaf->pData[7] ) dirty |= 1;
-  memcpy(pKOff, pOldKOff, (size_t)(firstEdit + 1) * 4);
-  memset(pVOff, 0, (size_t)nOffBytes);
+  memcpy(pKOff, pOldKOff, (size_t)(firstEdit + 1) * ow);
   if( k0>0 ) memcpy(pKData, pOldKData, k0);
 
   for(e=0; e<=nEd; e++){
     int gapEnd = (e<nEd) ? aEd[e].idx : nOld;
     if( i<gapEnd ){
-      u32 g0 = prollyNodeOffset(pOldKOff, i);
-      u32 g1 = prollyNodeOffset(pOldKOff, gapEnd);
+      u32 g0 = prollyNodeOffset(pOldKOff, i, ow);
+      u32 g1 = prollyNodeOffset(pOldKOff, gapEnd, ow);
       u32 gap = g1 - g0;
       i64 delta = (i64)newPos - (i64)g0;
       int nRun = gapEnd - i;
@@ -1135,19 +1141,19 @@ static void spliceZeroValLeafInto(
         newPos += gap;
       }
       if( delta==0 ){
-        memcpy(pKOff + (outIdx + 1) * 4, pOldKOff + (i + 1) * 4,
-               (size_t)nRun * 4);
+        memcpy(pKOff + (outIdx + 1) * ow, pOldKOff + (i + 1) * ow,
+               (size_t)nRun * ow);
         if( bTrack && outIdx!=i ){
-          dirty |= prollyHashDirtyRange(8 + (outIdx + 1) * 4, nRun * 4);
+          dirty |= prollyHashDirtyRange(8 + (outIdx + 1) * ow, nRun * ow);
         }
       }else{
         int m;
         for(m=0; m<nRun; m++){
-          u32 v = prollyNodeOffset(pOldKOff, i + 1 + m) + (u32)delta;
-          PROLLY_PUT_U32(pKOff + (outIdx + 1 + m) * 4, v);
+          u32 v = prollyNodeOffset(pOldKOff, i + 1 + m, ow) + (u32)delta;
+          PROLLY_PUT_U16(pKOff + (outIdx + 1 + m) * ow, (u16)v);
         }
         if( bTrack ){
-          dirty |= prollyHashDirtyRange(8 + (outIdx + 1) * 4, nRun * 4);
+          dirty |= prollyHashDirtyRange(8 + (outIdx + 1) * ow, nRun * ow);
         }
       }
       outIdx += nRun; i = gapEnd;
@@ -1162,9 +1168,9 @@ static void spliceZeroValLeafInto(
           newPos += (u32)aEd[e].nKey;
         }
         outIdx++;
-        PROLLY_PUT_U32(pKOff + outIdx * 4, newPos);
-        if( bTrack && newPos!=prollyNodeOffset(pOldKOff, outIdx) ){
-          dirty |= prollyHashDirtyRange(8 + outIdx * 4, 4);
+        PROLLY_PUT_U16(pKOff + outIdx * ow, (u16)newPos);
+        if( bTrack && newPos!=prollyNodeOffset(pOldKOff, outIdx, ow) ){
+          dirty |= prollyHashDirtyRange(8 + outIdx * ow, ow);
         }
       }else{
         i++;
@@ -1201,10 +1207,9 @@ int prollyMutateTrySpliceZeroValLeafDirect(
     *ppData = 0; *pnData = 0; *pDirty = 0;
     return SQLITE_OK;
   }
-  nNewK = (i64)prollyNodeOffset(pLeaf->pKeyOff, pLeaf->nItems) + keyDelta;
-  nTotal = 8 + (i64)(nOut + 1) * 8 + nNewK;
-  if( nOut<=0 || nOut>PROLLY_NODE_MAX_ITEMS || nNewK<0
-   || nNewK>(i64)0xffffffffU
+  nNewK = (i64)prollyNodeOffset(pLeaf->pKeyOff, pLeaf->nItems, PROLLY_OFFW(pLeaf->flags)) + keyDelta;
+  nTotal = 8 + (i64)(nOut + 1) * 2 + nNewK;
+  if( nOut<=0 || nOut>PROLLY_NODE_MAX_ITEMS || nNewK<0 || nNewK>0xffff
    || nTotal>(i64)0x7fffffff - PROLLY_NODE_BUFFER_SLOP ){
     return SQLITE_NOTFOUND;
   }

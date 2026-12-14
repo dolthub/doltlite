@@ -131,6 +131,7 @@ static int scanLeafSumIntFields(
   i64 iSum = *piSum;
   i64 nNonNull = *pnNonNull;
   const u8 *pValOff = pNode->pValOff;
+  const int ow = PROLLY_OFFW(pNode->flags);
   const u8 *pValData = pNode->pValData;
   int idx;
 
@@ -146,8 +147,8 @@ static int scanLeafSumIntFields(
   }
 
   for(idx=iStart; idx<iEnd; idx++){
-    u32 off0 = prollyNodeOffset(pValOff, idx);
-    u32 off1 = prollyNodeOffset(pValOff, idx+1);
+    u32 off0 = prollyNodeOffset(pValOff, idx, ow);
+    u32 off1 = prollyNodeOffset(pValOff, idx+1, ow);
     int nVal = (int)(off1 - off0);
     i64 v = 0;
     int isNull = 0;
@@ -548,6 +549,7 @@ static int scanLeafCountLike(
   i64 *pnTested
 ){
   const u8 *pValOff = pNode->pValOff;
+  const int ow = PROLLY_OFFW(pNode->flags);
   const u8 *pValData = pNode->pValData;
   int nItems = (int)pNode->nItems;
   int nLit = pPat->nLit;
@@ -577,8 +579,8 @@ static int scanLeafCountLike(
 #endif
 
   for(idx=0; idx<nItems; idx++){
-    u32 off0 = prollyNodeOffset(pValOff, idx);
-    u32 off1 = prollyNodeOffset(pValOff, idx+1);
+    u32 off0 = prollyNodeOffset(pValOff, idx, ow);
+    u32 off1 = prollyNodeOffset(pValOff, idx+1, ow);
     int nVal = (int)(off1 - off0);
     const u8 *zStr = 0;
     int nStr = 0;

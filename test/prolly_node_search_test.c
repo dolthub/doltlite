@@ -42,7 +42,7 @@ static void testKeys(int nPrefix, int nItems){
   if( nItems==0 ){
     memset(key, 0, 8);
     PROLLY_PUT_U32(key, PROLLY_NODE_MAGIC);
-    key[7] = PROLLY_NODE_BLOBKEY;
+    key[7] = PROLLY_NODE_BLOBKEY | PROLLY_NODE_NOVALS;
     check("parse empty node", prollyNodeParse(&node, key, 8)==SQLITE_OK);
     search(&node, (const u8*)"", 0);
     search(&node, (const u8*)"key", 3);
@@ -201,7 +201,7 @@ static void testProllyCheckSparseAndNullErr(void){
   /* Empty node (nItems == 0) with NULL pzErr must return SQLITE_CORRUPT. */
   memset(aEmptyNode, 0, sizeof(aEmptyNode));
   PROLLY_PUT_U32(aEmptyNode, PROLLY_NODE_MAGIC);
-  aEmptyNode[7] = PROLLY_NODE_INTKEY;
+  aEmptyNode[7] = PROLLY_NODE_INTKEY | PROLLY_NODE_NOVALS;
   rc = chunkStorePut(&cs, aEmptyNode, sizeof(aEmptyNode), &h);
   check("prolly_check_put_empty_node", rc==SQLITE_OK);
   if( rc==SQLITE_OK ){
@@ -1537,9 +1537,9 @@ static void testParseBorrowedEquivalenceAndCorrupt(void){
     check("pb_int_parse", prollyNodeParse(&nParse, pData, nData)==SQLITE_OK);
     check("pb_int_borrow", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_OK);
     checkNodesEqual("pb_int_eq", &nParse, &nBorrow);
-    /* Corrupt totalKeyBytes on INTKEY must be rejected */
-    pData[8 + 64 * 4] ^= 0x04;
-    check("pb_int_corrupt_keybytes", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_CORRUPT);
+    /* An item count that disagrees with the size must be rejected */
+    pData[5] ^= 0x01;
+    check("pb_int_corrupt_count", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_CORRUPT);
     sqlite3_free(pData); pData = 0;
     prollyNodeBuilderFree(&b);
   }
@@ -1573,7 +1573,7 @@ static void testParseBorrowedEquivalenceAndCorrupt(void){
     check("pb_corrupt_koff0", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_CORRUPT);
     pData[8] = 0;
     /* Make keyOff[2] < keyOff[1] */
-    PROLLY_PUT_U32(pData + 8 + 2 * 4, 0);
+    PROLLY_PUT_U16(pData + 8 + 2 * 2, 0);
     rc = prollyNodeParseBorrowed(&nBorrow, pData, nData);
     check("pb_corrupt_nonmono_koff", rc==SQLITE_CORRUPT);
     sqlite3_free(pData); pData = 0;
@@ -1629,7 +1629,7 @@ static void testSearchFixedPtrAndIntEdges(void){
     ProllyStats stats;
     memset(aEmpty, 0, sizeof(aEmpty));
     PROLLY_PUT_U32(aEmpty, PROLLY_NODE_MAGIC);
-    aEmpty[7] = PROLLY_NODE_INTKEY;
+    aEmpty[7] = PROLLY_NODE_INTKEY | PROLLY_NODE_NOVALS;
     check("w6_int_empty_parse", prollyNodeParse(&emptyNode, aEmpty, 8)==SQLITE_OK);
     memset(&stats, 0, sizeof(stats));
     idx = prollyNodeSearchInt(&emptyNode, 0, &res, &stats);

@@ -8879,10 +8879,10 @@ static void run_empty_node_builder_finish(void){
   i64 nZero = -1;
   int res = 99;
   static const u8 emptyBlob[] = {
-    'D','O','N','P', 0, 0, 0, PROLLY_NODE_BLOBKEY
+    'D','O','N','P', 0, 0, 0, PROLLY_NODE_BLOBKEY | PROLLY_NODE_NOVALS
   };
   static const u8 emptyInt[] = {
-    'D','O','N','P', 0, 0, 0, PROLLY_NODE_INTKEY
+    'D','O','N','P', 0, 0, 0, PROLLY_NODE_INTKEY | PROLLY_NODE_NOVALS
   };
 
   printf("=== Empty Node Builder Finish Test ===\n\n");
@@ -8950,10 +8950,8 @@ static void run_prolly_node_corruption(void){
     0,
     1, 0,
     PROLLY_NODE_INTKEY,
-    0,0,0,0,
-    7,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
+    0,0,
+    1,0,
     1,2,3,4,5,6,7,
     0x2a
   };
@@ -8979,10 +8977,10 @@ static void run_prolly_node_corruption(void){
       0,
       1, 0,
       PROLLY_NODE_BLOBKEY,
-      0,0,0,0,
-      2,0,0,0,
-      0,0,0,0,
-      2,0,0,0,
+      0,0,
+      2,0,
+      0,0,
+      2,0,
       'k','1',
       'v','1'
     };
@@ -8991,10 +8989,8 @@ static void run_prolly_node_corruption(void){
       0,
       1, 0,
       PROLLY_NODE_INTKEY,
-      0,0,0,0,
-      8,0,0,0,
-      0,0,0,0,
-      2,0,0,0,
+      0,0,
+      2,0,
       1,2,3,4,5,6,7,8,
       'v','1'
     };
@@ -9002,10 +8998,10 @@ static void run_prolly_node_corruption(void){
       'D','O','N','P',
       0,
       0, 0,
-      PROLLY_NODE_BLOBKEY | PROLLY_NODE_PREFIX_ELIDE
+      PROLLY_NODE_BLOBKEY | PROLLY_NODE_NOVALS | PROLLY_NODE_PREFIX_ELIDE
     };
     static const u8 badExtraBits[] = {
-      PROLLY_NODE_PREFIX_ELIDE, 0x40, 0x20, 0x10
+      PROLLY_NODE_PREFIX_ELIDE, PROLLY_NODE_NOVALS, PROLLY_NODE_WIDE, 0x10
     };
     u8 buf[sizeof(validIntLeaf)];
     int i;
@@ -9068,7 +9064,7 @@ static void run_prolly_node_corruption(void){
                       | PROLLY_NODE_PREFIX_ELIDE);
       check("internal_node_prefix_elide_rejected",
             prollyNodeParse(&node, pData, nData)==SQLITE_CORRUPT);
-      pData[7] = (u8)(PROLLY_NODE_INTKEY | PROLLY_NODE_SUBTREE_COUNTS | 0x40);
+      pData[7] = (u8)(PROLLY_NODE_INTKEY | PROLLY_NODE_SUBTREE_COUNTS | 0x10);
       check("internal_node_unknown_flag_rejected",
             prollyNodeParse(&node, pData, nData)==SQLITE_CORRUPT);
     }
@@ -18764,7 +18760,7 @@ static void run_prolly_cursor_empty_leaf_root(void){
   int rc;
   int res = 99;
   static const u8 emptyLeafRoot[] = {
-    'D', 'O', 'N', 'P', 0, 0, 0, PROLLY_NODE_BLOBKEY
+    'D', 'O', 'N', 'P', 0, 0, 0, PROLLY_NODE_BLOBKEY | PROLLY_NODE_NOVALS
   };
 
   printf("=== Prolly Cursor Empty Leaf Root Test ===\n\n");
@@ -18793,11 +18789,9 @@ static void run_prolly_cursor_empty_leaf_root(void){
   chunkStoreClose(&cs);
 }
 
-static void putU32le(u8 *p, u32 v){
+static void putU16le(u8 *p, u32 v){
   p[0] = (u8)(v & 0xff);
   p[1] = (u8)((v >> 8) & 0xff);
-  p[2] = (u8)((v >> 16) & 0xff);
-  p[3] = (u8)((v >> 24) & 0xff);
 }
 
 /* Internal node must not point at an empty leaf; Next/Prev used to mark that cursor VALID. */
@@ -18806,7 +18800,7 @@ static void run_prolly_cursor_empty_leaf_under_internal(void){
   ProllyCache cache;
   ProllyCursor cur;
   ProllyHash leafFull, leafEmpty, rootHash;
-  u8 internalNode[8 + 24 + 2 + PROLLY_HASH_SIZE*2];
+  u8 internalNode[8 + 6 + 2 + PROLLY_HASH_SIZE*2];
   int rc, res = 99;
   int n = 0;
 
@@ -18815,15 +18809,15 @@ static void run_prolly_cursor_empty_leaf_under_internal(void){
     0,
     1, 0,
     PROLLY_NODE_BLOBKEY,
-    0,0,0,0,
-    1,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
+    0,0,
+    1,0,
+    0,0,
+    1,0,
     'a',
     'A'
   };
   static const u8 emptyLeaf[] = {
-    'D','O','N','P', 0, 0, 0, PROLLY_NODE_BLOBKEY
+    'D','O','N','P', 0, 0, 0, PROLLY_NODE_BLOBKEY | PROLLY_NODE_NOVALS
   };
 
   printf("=== Prolly Cursor Empty Leaf Under Internal Test ===\n\n");
@@ -18841,12 +18835,9 @@ static void run_prolly_cursor_empty_leaf_under_internal(void){
   internalNode[n++] = 2;                      /* count lo */
   internalNode[n++] = 0;                      /* count hi */
   internalNode[n++] = PROLLY_NODE_BLOBKEY;
-  putU32le(internalNode + n, 0);  n += 4;     /* aKeyOff */
-  putU32le(internalNode + n, 1);  n += 4;
-  putU32le(internalNode + n, 2);  n += 4;
-  putU32le(internalNode + n, 0);  n += 4;     /* aValOff, hash-sized stride */
-  putU32le(internalNode + n, PROLLY_HASH_SIZE);      n += 4;
-  putU32le(internalNode + n, PROLLY_HASH_SIZE*2);    n += 4;
+  putU16le(internalNode + n, 0);  n += 2;     /* aKeyOff */
+  putU16le(internalNode + n, 1);  n += 2;
+  putU16le(internalNode + n, 2);  n += 2;
   internalNode[n++] = 'a';
   internalNode[n++] = 'b';
   memcpy(internalNode + n, leafFull.data, PROLLY_HASH_SIZE);  n += PROLLY_HASH_SIZE;
@@ -18897,19 +18888,16 @@ static int put_two_child_internal(ChunkStore *pCs, u8 level,
                                   const ProllyHash *pLeft,
                                   const ProllyHash *pRight,
                                   ProllyHash *pOut){
-  u8 buf[8 + 24 + 2 + PROLLY_HASH_SIZE*2];
+  u8 buf[8 + 6 + 2 + PROLLY_HASH_SIZE*2];
   int n = 0;
   memcpy(buf, "DONP", 4);            n = 4;
   buf[n++] = level;
   buf[n++] = 2;
   buf[n++] = 0;
   buf[n++] = PROLLY_NODE_BLOBKEY;
-  putU32le(buf + n, 0);              n += 4;
-  putU32le(buf + n, 1);              n += 4;
-  putU32le(buf + n, 2);              n += 4;
-  putU32le(buf + n, 0);              n += 4;
-  putU32le(buf + n, PROLLY_HASH_SIZE);   n += 4;
-  putU32le(buf + n, PROLLY_HASH_SIZE*2); n += 4;
+  putU16le(buf + n, 0);              n += 2;
+  putU16le(buf + n, 1);              n += 2;
+  putU16le(buf + n, 2);              n += 2;
   buf[n++] = 'a';
   buf[n++] = 'b';
   memcpy(buf + n, pLeft->data, PROLLY_HASH_SIZE);  n += PROLLY_HASH_SIZE;
@@ -18920,17 +18908,15 @@ static int put_two_child_internal(ChunkStore *pCs, u8 level,
 static int put_one_child_internal(ChunkStore *pCs, u8 level,
                                   const ProllyHash *pChild,
                                   ProllyHash *pOut){
-  u8 buf[8 + 16 + 1 + PROLLY_HASH_SIZE];
+  u8 buf[8 + 4 + 1 + PROLLY_HASH_SIZE];
   int n = 0;
   memcpy(buf, "DONP", 4);            n = 4;
   buf[n++] = level;
   buf[n++] = 1;
   buf[n++] = 0;
   buf[n++] = PROLLY_NODE_BLOBKEY;
-  putU32le(buf + n, 0);              n += 4;
-  putU32le(buf + n, 1);              n += 4;
-  putU32le(buf + n, 0);              n += 4;
-  putU32le(buf + n, PROLLY_HASH_SIZE); n += 4;
+  putU16le(buf + n, 0);              n += 2;
+  putU16le(buf + n, 1);              n += 2;
   buf[n++] = 'b';
   memcpy(buf + n, pChild->data, PROLLY_HASH_SIZE); n += PROLLY_HASH_SIZE;
   return chunkStorePut(pCs, buf, n, pOut);
@@ -18951,10 +18937,10 @@ static void run_prolly_cursor_descend_error(void){
     0,
     1, 0,
     PROLLY_NODE_BLOBKEY,
-    0,0,0,0,
-    1,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
+    0,0,
+    1,0,
+    0,0,
+    1,0,
     'a',
     'A'
   };
@@ -19087,7 +19073,7 @@ static int cache_one_child_internal(ProllyCache *pCache,
                                     const ProllyHash *pKeyHash,
                                     u8 level,
                                     const ProllyHash *pChild){
-  int n = 8 + 16 + 1 + PROLLY_HASH_SIZE;
+  int n = 8 + 4 + 1 + PROLLY_HASH_SIZE;
   u8 *buf = (u8*)sqlite3_malloc(n + PROLLY_NODE_BUFFER_SLOP);
   ProllyCacheEntry *pEntry;
   int rc = SQLITE_OK;
@@ -19099,10 +19085,8 @@ static int cache_one_child_internal(ProllyCache *pCache,
   buf[pos++] = 1;
   buf[pos++] = 0;
   buf[pos++] = PROLLY_NODE_BLOBKEY;
-  putU32le(buf + pos, 0);              pos += 4;
-  putU32le(buf + pos, 1);              pos += 4;
-  putU32le(buf + pos, 0);              pos += 4;
-  putU32le(buf + pos, PROLLY_HASH_SIZE); pos += 4;
+  putU16le(buf + pos, 0);              pos += 2;
+  putU16le(buf + pos, 1);              pos += 2;
   buf[pos++] = 'b';
   memcpy(buf + pos, pChild->data, PROLLY_HASH_SIZE);
   pEntry = prollyCachePutOwned(pCache, pKeyHash, buf, n, &rc);
@@ -19126,10 +19110,10 @@ static void run_prolly_subtree_count_validation(void){
     0,
     1, 0,
     PROLLY_NODE_BLOBKEY,
-    0,0,0,0,
-    1,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
+    0,0,
+    1,0,
+    0,0,
+    1,0,
     'a',
     'A'
   };
@@ -19138,12 +19122,12 @@ static void run_prolly_subtree_count_validation(void){
     0,
     2, 0,
     PROLLY_NODE_BLOBKEY,
-    0,0,0,0,
-    1,0,0,0,
-    2,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
-    2,0,0,0,
+    0,0,
+    1,0,
+    2,0,
+    0,0,
+    1,0,
+    2,0,
     'b','c',
     'B','C'
   };
@@ -19152,10 +19136,8 @@ static void run_prolly_subtree_count_validation(void){
     0,
     1, 0,
     PROLLY_NODE_INTKEY,
-    0,0,0,0,
-    8,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
+    0,0,
+    1,0,
     1,0,0,0,0,0,0,0,
     'X'
   };
@@ -19243,11 +19225,11 @@ static void run_prolly_node_first_offset_validation(void){
     'D','O','N','P',
     0,
     1, 0,
-    PROLLY_NODE_INTKEY,
-    8,0,0,0,          /* aKeyOff[0] -- should be 0 */
-    16,0,0,0,         /* aKeyOff[1], stride 8 so the width check passes */
-    0,0,0,0,
-    1,0,0,0,
+    PROLLY_NODE_BLOBKEY,
+    8,0,          /* aKeyOff[0] -- should be 0 */
+    16,0,
+    0,0,
+    1,0,
     1,2,3,4,5,6,7,8,
     9,10,11,12,13,14,15,16,
     0x2a
@@ -19257,10 +19239,8 @@ static void run_prolly_node_first_offset_validation(void){
     0,
     1, 0,
     PROLLY_NODE_INTKEY,
-    0,0,0,0,
-    8,0,0,0,
-    1,0,0,0,          /* aValOff[0] -- should be 0 */
-    2,0,0,0,
+    1,0,          /* aValOff[0] -- should be 0 */
+    2,0,
     1,2,3,4,5,6,7,8,
     0x2a, 0x2b
   };
@@ -19269,10 +19249,8 @@ static void run_prolly_node_first_offset_validation(void){
     0,
     1, 0,
     PROLLY_NODE_INTKEY,
-    0,0,0,0,
-    8,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
+    0,0,
+    1,0,
     1,2,3,4,5,6,7,8,
     0x2a
   };
@@ -19336,12 +19314,12 @@ static void run_prolly_cursor_node_type_and_level_validation(void){
     0,
     2, 0,
     PROLLY_NODE_BLOBKEY,
-    0,0,0,0,
-    1,0,0,0,
-    2,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
-    2,0,0,0,
+    0,0,
+    1,0,
+    2,0,
+    0,0,
+    1,0,
+    2,0,
     'a','b',
     'A','B'
   };
@@ -19350,10 +19328,8 @@ static void run_prolly_cursor_node_type_and_level_validation(void){
     0,
     1, 0,
     PROLLY_NODE_INTKEY,
-    0,0,0,0,
-    8,0,0,0,
-    0,0,0,0,
-    1,0,0,0,
+    0,0,
+    1,0,
     0x80,0,0,0,0,0,0,1,
     'X'
   };

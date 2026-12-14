@@ -1381,18 +1381,18 @@ static int indexMovetoSingleLeafInt1(BtCursor *pCur, UnpackedRecord *pIdxKey, in
         assert( !bMatch || fixedLen==9 || sortKeyByteStartsField(pSK[9]) );
       }
     }else{
-      const u8 *pKeyOff = pNode->pKeyOff;
+      const u8 *pKeyOff = pNode->pKeyOff; const int ow = PROLLY_OFFW(pNode->flags);
       while( lo<hi ){
         int mid = lo + ((hi - lo) >> 1);
-        if( prollyLoadBE64(pKeyData + prollyNodeOffset(pKeyOff, mid) + 1)<targetU64 ) lo = mid + 1;
+        if( prollyLoadBE64(pKeyData + prollyNodeOffset(pKeyOff, mid, ow) + 1)<targetU64 ) lo = mid + 1;
         else hi = mid;
       }
       if( lo<nItems ){
-        const u8 *pSK = pKeyData + prollyNodeOffset(pKeyOff, lo);
+        const u8 *pSK = pKeyData + prollyNodeOffset(pKeyOff, lo, ow);
         bMatch = (prollyLoadBE64(pSK + 1)==targetU64);
 #ifdef SQLITE_DEBUG
         {
-          int nSK = (int)(prollyNodeOffset(pKeyOff, lo+1) - prollyNodeOffset(pKeyOff, lo));
+          int nSK = (int)(prollyNodeOffset(pKeyOff, lo+1, ow) - prollyNodeOffset(pKeyOff, lo, ow));
           assert( !bMatch || nSK==9 || sortKeyByteStartsField(pSK[9]) );
         }
 #endif

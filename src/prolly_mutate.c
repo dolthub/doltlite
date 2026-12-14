@@ -46,7 +46,7 @@ static int prollyNodeKeyFlagsMatch(const ProllyNode *pNode, u8 flags){
 
 static SQLITE_INLINE int nodeHasZeroValues(const ProllyNode *pNode){
   return pNode->pValOff!=0
-      && prollyNodeOffset(pNode->pValOff, pNode->nItems)==0;
+      && prollyNodeOffset(pNode->pValOff, pNode->nItems, PROLLY_OFFW(pNode->flags))==0;
 }
 
 #define parentChildSubtreeCount prollyMutateParentChildCount
@@ -129,9 +129,9 @@ static int mergeLeaf(
       }
       if( !pEd || j>=(int)pLeaf->nItems ) break;
     }else{
-      u32 off = prollyNodeOffset(pLeaf->pKeyOff, j);
+      u32 off = prollyNodeOffset(pLeaf->pKeyOff, j, PROLLY_OFFW(pLeaf->flags));
       const u8 *pCurKey = pLeaf->pKeyData + off;
-      int nCurKey = (int)(prollyNodeOffset(pLeaf->pKeyOff, j+1) - off);
+      int nCurKey = (int)(prollyNodeOffset(pLeaf->pKeyOff, j+1, PROLLY_OFFW(pLeaf->flags)) - off);
       int cmp = pEd ? prollyKeyCmp(pCurKey, nCurKey, pEd->pKey, pEd->nKey) : -1;
       if( cmp<0 ){
         const u8 *pVal;
@@ -172,7 +172,7 @@ static int streamingMergeNode(
                && prollyChunkerLevelsBelowEmpty(pChunker, 2)
                && prollyNodeHasSubtreeCounts(pNode)
                && pNode->nDataPhys==pNode->nData && pNode->nItems>0
-               && pNode->flags==(u8)(pMut->flags | PROLLY_NODE_SUBTREE_COUNTS));
+               && prollyNodeSameKind(pNode->flags, (u8)(pMut->flags | PROLLY_NODE_SUBTREE_COUNTS)));
   u8 *pL1Data = 0;
   u64 l1Dirty = 0;
 
@@ -254,7 +254,7 @@ static int streamingMergeNode(
             const ProllyNode *pLeaf = &pChildEntry->node;
             int bKeep = (!bZeroVal && pLeaf->nDataPhys==pLeaf->nData
                       && pLeaf->nValuePrefix==0
-                      && pLeaf->flags==(u8)(pMut->flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS));
+                      && prollyNodeSameKind(pLeaf->flags, (u8)(pMut->flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS)));
             if( bPatchL1 && !pL1Data ){
               assert( !leafSlot.pPayload );
               pL1Data = prollyNodeCopyData(pNode);
@@ -769,7 +769,7 @@ static int prepareSyncSingleOrPair(
       int cmp = compareEditToCursorKey(pMut, pEd, &pS->cur[0]);
       if( cmp>0 && bRight && idx==(int)pLeaf->nItems - 1 ){
         if( pLeaf->level==0 && pLeaf->nDataPhys==pLeaf->nData
-         && pLeaf->nValuePrefix==0 && pLeaf->pKeyOff==pLeaf->pData + 8
+         && pLeaf->nValuePrefix==0 && pLeaf->nItems>0
          && !prollyNodeEndsAtBoundary(pLeaf)
          && !prollyNodeAppendWouldSplit(pLeaf, pEd->pKey, pEd->nKey, pEd->nVal) ){
           if( pWBatch ){
@@ -1149,7 +1149,7 @@ static int tryReplaceBatchLeafDirect(
   int nChanged = 0, nCopied = 0, i = 0, bLenChanged = 0, rc;
   int bFlat = (pLeaf->level==0 && pLeaf->nDataPhys==pLeaf->nData
             && pLeaf->nValuePrefix==0
-            && pLeaf->pKeyOff==pLeaf->pData + 8);
+            && pLeaf->nItems>0);
   int bInt = (pLeaf->flags & PROLLY_NODE_INTKEY)!=0;
   u64 lastIntWord = 0, dirty = 0;
   int valBase;
@@ -1210,7 +1210,7 @@ static int tryReplaceBatchLeafDirect(
                                             LEAF_SPLICE_MAX, &nCopied, &dirty);
         if( !pData ) return SQLITE_NOTFOUND;
       }
-      iVal = valBase + (int)prollyNodeOffset(pLeaf->pValOff, i);
+      iVal = valBase + (int)prollyNodeOffset(pLeaf->pValOff, i, PROLLY_OFFW(pLeaf->flags));
       if( iVal>nCopied ) memcpy(pData+nCopied, pLeaf->pData+nCopied, iVal-nCopied);
       if( nVal>0 ){ memcpy(pData+iVal, pEd->pVal, nVal); dirty |= prollyHashDirtyRange(iVal, nVal); }
       nCopied = iVal + nVal;
@@ -1227,7 +1227,7 @@ static int tryReplaceBatchLeafDirect(
       return SQLITE_NOTFOUND;
     }
     if( xReserve && pOutSlot ){
-      rc = prollyLeafSpliceMultiReplaceSize(pLeaf, aIdx, anVal, nChanged, &nOutData);
+      rc = prollyLeafSpliceMultiReplaceSize(pLeaf, pMut->flags, aIdx, anVal, nChanged, &nOutData);
       if( rc==SQLITE_TOOBIG ) return SQLITE_NOTFOUND;
       rc = xReserve(pReserveCtx, nOutData, pOutSlot);
       if( rc!=SQLITE_OK ) return rc;

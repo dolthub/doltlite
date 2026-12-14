@@ -162,7 +162,7 @@ int prollyLeafSpliceMultiReplace(
   u8 **ppData, int *pnData, u64 *pDirty
 );
 int prollyLeafSpliceMultiReplaceSize(
-  const ProllyNode *pLeaf, const int *aIdx, const int *anVal,
+  const ProllyNode *pLeaf, u8 flags, const int *aIdx, const int *anVal,
   int nEdits, int *pnOut
 );
 void prollyLeafSpliceMultiReplaceInto(
@@ -252,10 +252,10 @@ static SQLITE_INLINE int prollyChunkerSkipLeafShrinkRun(
   int j = *pJ;
   int stop = runEnd < (int)pLeaf->nItems ? runEnd : (int)pLeaf->nItems - 1;
   if( stop > j ){
-    i64 origBefore = (i64)prollyNodeOffset(pLeaf->pKeyOff, j)
-                   + (i64)prollyNodeOffset(pLeaf->pValOff, j) + (i64)j * 8;
-    i64 origStop = (i64)prollyNodeOffset(pLeaf->pKeyOff, stop)
-                 + (i64)prollyNodeOffset(pLeaf->pValOff, stop) + (i64)stop * 8;
+    i64 origBefore = (i64)prollyNodeOffset(pLeaf->pKeyOff, j, PROLLY_OFFW(pLeaf->flags))
+                   + (i64)prollyNodeOffset(pLeaf->pValOff, j, PROLLY_OFFW(pLeaf->flags)) + (i64)j * 8;
+    i64 origStop = (i64)prollyNodeOffset(pLeaf->pKeyOff, stop, PROLLY_OFFW(pLeaf->flags))
+                 + (i64)prollyNodeOffset(pLeaf->pValOff, stop, PROLLY_OFFW(pLeaf->flags)) + (i64)stop * 8;
     if( (pLevel->nBytes == origBefore
          && (stop == 1 || origStop < PROLLY_CHUNK_MAX))
      || (pLevel->nBytes < origBefore && origStop <= 8192) ){
@@ -277,7 +277,7 @@ int prollyScanFixedZeroValBoundary(
   int *pOutK
 );
 int prollyScanVarZeroValBoundary(
-  const u8 *pKeyOff, const u8 *pKeyData, int k, int runEnd,
+  const u8 *pKeyOff, int ow, const u8 *pKeyData, int k, int runEnd,
   i64 nCurBytes, u32 *pPrevK, int *pOutK
 );
 int prollyScanEditsDirectChunk(

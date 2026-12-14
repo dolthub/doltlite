@@ -14,6 +14,15 @@
 #define PROLLY_NODE_SUBTREE_COUNTS 0x04
 /* Leaf values begin with the addresses of the chunks they refer to. */
 #define PROLLY_NODE_ADDRS         0x08
+/* Offset tables hold u32 rather than u16. Set exactly when the key bytes or
+** the value bytes of the node exceed 0xffff, so a node has one encoding. */
+#define PROLLY_NODE_WIDE          0x20
+/* A leaf that is not wide and whose values are all empty. */
+#define PROLLY_NODE_NOVALS        0x40
+#define PROLLY_NODE_SHAPE_FLAGS   (PROLLY_NODE_WIDE | PROLLY_NODE_NOVALS)
+#define PROLLY_NODE_PERSIST_FLAGS (PROLLY_NODE_INTKEY | PROLLY_NODE_BLOBKEY \
+    | PROLLY_NODE_SUBTREE_COUNTS | PROLLY_NODE_ADDRS | PROLLY_NODE_SHAPE_FLAGS)
+#define PROLLY_OFFW(flags) (((flags) & PROLLY_NODE_WIDE) ? 4 : 2)
 /* In-memory only: a cached prefix omitted field 0. Not written to the node. */
 #define PROLLY_NODE_PREFIX_ELIDE  0x80
 /* In-memory only metadata flags stored in ProllyNode.auxFlags (not persisted). */
@@ -64,8 +73,12 @@ struct ProllyNode {
   const u8 *pSubtreeCounts; /* Set with PROLLY_NODE_SUBTREE_COUNTS. */
 };
 
-static SQLITE_INLINE u32 prollyNodeOffset(const u8 *pOff, int i){
-  return PROLLY_GET_U32(pOff + i*4);
+static SQLITE_INLINE u32 prollyNodeOffset(const u8 *pOff, int i, int w){
+  return w==2 ? (u32)PROLLY_GET_U16(pOff + i*2) : PROLLY_GET_U32(pOff + i*4);
+}
+static SQLITE_INLINE void prollyNodePutOffset(u8 *pOff, int i, int w, u32 v){
+  if( w==2 ){ PROLLY_PUT_U16(pOff + i*2, (u16)v); }
+  else{ PROLLY_PUT_U32(pOff + i*4, v); }
 }
 
 int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData);
@@ -73,6 +86,148 @@ int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
                           int nDataPhys);
 int prollyNodeParseBorrowed(ProllyNode *pNode, const u8 *pData, int nData);
 void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData);
+
+static SQLITE_INLINE void prollyNodeSpliceOffsets(
+  u8 *pOut, int wOut, const u8 *pOff, int wIn,
+  int nOld, int idx, int isIns, u32 delta
+){
+  int i;
+  if( wOut==wIn ){
+    memcpy(pOut, pOff, (size_t)(idx + 1) * wIn);
+  }else{
+    for(i=0; i<=idx; i++){
+      prollyNodePutOffset(pOut, i, wOut, prollyNodeOffset(pOff, i, wIn));
+    }
+  }
+  if( isIns ){
+    for(i=idx; i<=nOld; i++){
+      prollyNodePutOffset(pOut, i + 1, wOut,
+                          prollyNodeOffset(pOff, i, wIn) + delta);
+    }
+  }else{
+    for(i=idx + 1; i<nOld; i++){
+      prollyNodePutOffset(pOut, i, wOut,
+                          prollyNodeOffset(pOff, i + 1, wIn) - delta);
+    }
+  }
+}
+static SQLITE_INLINE void prollyNodeCopyOffsets(
+  u8 *pOut, int wOut, const u8 *pOff, int wIn, int n
+){
+  int i;
+  if( wOut==wIn ){ memcpy(pOut, pOff, (size_t)n * wIn); return; }
+  for(i=0; i<n; i++){
+    prollyNodePutOffset(pOut, i, wOut, prollyNodeOffset(pOff, i, wIn));
+  }
+}
+/* A node that is not wide stores no offset table it can derive: integer
+** keys are 8 bytes each, child addresses are PROLLY_HASH_SIZE each, and
+** NOVALS has no values. Readers get those offsets from a shared table. */
+typedef struct ProllyNodeShape ProllyNodeShape;
+struct ProllyNodeShape {
+  u8 flags;
+  u8 ow;
+  int nKTab;
+  int nVTab;
+};
+static SQLITE_INLINE void prollyNodeShapeInit(
+  ProllyNodeShape *p, u8 level, u8 flags, int nItems, i64 nKey, i64 nVal
+){
+  u8 f = (u8)(flags & (u8)~PROLLY_NODE_SHAPE_FLAGS);
+  int n;
+  if( nKey>0xffff || nVal>0xffff ) f |= PROLLY_NODE_WIDE;
+  else if( level==0 && nVal==0 ) f |= PROLLY_NODE_NOVALS;
+  p->flags = f;
+  p->ow = (u8)PROLLY_OFFW(f);
+  n = nItems>0 ? (nItems + 1) * p->ow : 0;
+  p->nKTab = (f & (PROLLY_NODE_INTKEY|PROLLY_NODE_WIDE))==PROLLY_NODE_INTKEY
+           ? 0 : n;
+  p->nVTab = (!(f & PROLLY_NODE_WIDE) && (level>0 || nVal==0)) ? 0 : n;
+}
+static SQLITE_INLINE void prollyNodeLeafShape(
+  ProllyNodeShape *p, u8 flags, int nItems, i64 nKey, i64 nVal
+){
+  prollyNodeShapeInit(p, 0, (u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS),
+                      nItems, nKey, nVal);
+}
+static SQLITE_INLINE int prollyNodeSameKind(u8 a, u8 b){
+  return ((a ^ b) & (u8)~PROLLY_NODE_SHAPE_FLAGS)==0;
+}
+/* Sets pKeyOff, pValOff and pKeyData from pData, level, flags and nItems. */
+void prollyNodeLocateTables(ProllyNode *pNode);
+
+static SQLITE_INLINE u8 *prollyNodeCopySpliced(
+  u8 *pCur, const u8 *pSrc, u32 off0, u32 off1, u32 nOldTotal,
+  const u8 *pAdd, u32 nAdd
+){
+  if( off0>0 ){ memcpy(pCur, pSrc, off0); pCur += off0; }
+  if( nAdd>0 ){ memcpy(pCur, pAdd, nAdd); pCur += nAdd; }
+  if( nOldTotal>off1 ){
+    memcpy(pCur, pSrc + off1, nOldTotal - off1);
+    pCur += nOldTotal - off1;
+  }
+  return pCur;
+}
+
+typedef struct ProllyLeafSplice ProllyLeafSplice;
+struct ProllyLeafSplice {
+  ProllyNodeShape sh;
+  int nNew;
+  u32 nOldK, nOldV, k0, k1, v0, v1, dk, dv;
+  i64 nTotal;
+};
+static SQLITE_INLINE int prollyNodeSpliceLeafPlan(
+  ProllyLeafSplice *p, const ProllyNode *pLeaf, u8 flags,
+  int idx, int isIns, int nKey, int nVal
+){
+  int nOld = (int)pLeaf->nItems;
+  int wIn = PROLLY_OFFW(pLeaf->flags);
+  i64 nNewK, nNewV;
+  p->nNew = isIns ? nOld + 1 : nOld - 1;
+  p->nOldK = prollyNodeOffset(pLeaf->pKeyOff, nOld, wIn);
+  p->nOldV = prollyNodeOffset(pLeaf->pValOff, nOld, wIn);
+  p->k0 = prollyNodeOffset(pLeaf->pKeyOff, idx, wIn);
+  p->v0 = prollyNodeOffset(pLeaf->pValOff, idx, wIn);
+  p->k1 = isIns ? p->k0 : prollyNodeOffset(pLeaf->pKeyOff, idx + 1, wIn);
+  p->v1 = isIns ? p->v0 : prollyNodeOffset(pLeaf->pValOff, idx + 1, wIn);
+  p->dk = isIns ? (u32)nKey : (p->k1 - p->k0);
+  p->dv = isIns ? (u32)nVal : (p->v1 - p->v0);
+  nNewK = isIns ? ((i64)p->nOldK + p->dk) : ((i64)p->nOldK - p->dk);
+  nNewV = isIns ? ((i64)p->nOldV + p->dv) : ((i64)p->nOldV - p->dv);
+  prollyNodeLeafShape(&p->sh, flags, p->nNew, nNewK, nNewV);
+  p->nTotal = 8 + (i64)p->sh.nKTab + p->sh.nVTab + nNewK + nNewV;
+  if( p->nNew<=0 || p->nNew>PROLLY_NODE_MAX_ITEMS
+   || p->nTotal>(i64)0x7fffffff - PROLLY_NODE_BUFFER_SLOP ){
+    return SQLITE_TOOBIG;
+  }
+  return SQLITE_OK;
+}
+static SQLITE_INLINE void prollyNodeSpliceLeafInto(
+  const ProllyLeafSplice *p, const ProllyNode *pLeaf, int idx, int isIns,
+  const u8 *pKey, const u8 *pVal, u8 *pBuf
+){
+  int nOld = (int)pLeaf->nItems;
+  int wIn = PROLLY_OFFW(pLeaf->flags);
+  u8 *pCur = pBuf + 8;
+  memcpy(pBuf, pLeaf->pData, 8);
+  PROLLY_PUT_U16(pBuf + 5, (u16)p->nNew);
+  pBuf[7] = p->sh.flags;
+  if( p->sh.nKTab ){
+    prollyNodeSpliceOffsets(pCur, p->sh.ow, pLeaf->pKeyOff, wIn,
+                            nOld, idx, isIns, p->dk);
+    pCur += p->sh.nKTab;
+  }
+  if( p->sh.nVTab ){
+    prollyNodeSpliceOffsets(pCur, p->sh.ow, pLeaf->pValOff, wIn,
+                            nOld, idx, isIns, p->dv);
+    pCur += p->sh.nVTab;
+  }
+  pCur = prollyNodeCopySpliced(pCur, pLeaf->pKeyData, p->k0, p->k1, p->nOldK,
+                               isIns ? pKey : 0, isIns ? p->dk : 0);
+  pCur = prollyNodeCopySpliced(pCur, pLeaf->pValData, p->v0, p->v1, p->nOldV,
+                               isIns ? pVal : 0, isIns ? p->dv : 0);
+  assert( (i64)(pCur - pBuf)==p->nTotal );
+}
 
 void prollyNodeKey(const ProllyNode *pNode, int i, const u8 **ppKey, int *pnKey);
 
@@ -94,8 +249,8 @@ static SQLITE_INLINE void prollyNodeValueSpanInline(
   u32 off1;
   int nValPhys;
   assert( i >= 0 && i < (int)pNode->nItems );
-  off0 = prollyNodeOffset(pNode->pValOff, i);
-  off1 = prollyNodeOffset(pNode->pValOff, i+1);
+  off0 = prollyNodeOffset(pNode->pValOff, i, PROLLY_OFFW(pNode->flags));
+  off1 = prollyNodeOffset(pNode->pValOff, i+1, PROLLY_OFFW(pNode->flags));
   *pnVal = (int)(off1 - off0);
   if( pNode->nValuePrefix ){
     *ppVal = pNode->pValData + i*prollyNodePrefixStride(pNode);

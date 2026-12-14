@@ -37,6 +37,8 @@ What version 13 changes from version 12:
 - Integers too large for a double sort exactly in every key position.
 - Chunk boundaries are computed in integer arithmetic, so every platform
   splits the same data the same way.
+- Tree nodes use two-byte offset tables, four-byte only for a node over
+  64 KiB, and store no table a reader can derive from the node itself.
 - The manifest carries a store id, a 64-bit index size and a flags word, and
   is always sealed with its own hash.
 

@@ -1261,8 +1261,8 @@ static SQLITE_INLINE void cursorCurrentTreeValue(
   pNode = &pLeaf->node;
   i = pProllyCur->aLevel[pProllyCur->iLevel].idx;
   assert( i>=0 && i<(int)pNode->nItems );
-  off0 = prollyNodeOffset(pNode->pValOff, i);
-  off1 = prollyNodeOffset(pNode->pValOff, i+1);
+  off0 = prollyNodeOffset(pNode->pValOff, i, PROLLY_OFFW(pNode->flags));
+  off1 = prollyNodeOffset(pNode->pValOff, i+1, PROLLY_OFFW(pNode->flags));
   *ppData = pNode->pValData + (pNode->nValuePrefix
       ? i*prollyNodePrefixStride(pNode) : off0);
   *pnData = (int)(off1 - off0);
@@ -1328,7 +1328,7 @@ static SQLITE_INLINE int prollyNodeHasZeroValues(const ProllyNode *pNode){
   if( aux & PROLLY_NODE_AUX_ZERO_VALUES ) return 1;
   if( aux & PROLLY_NODE_AUX_NONZERO_VALS ) return 0;
   return pNode->pValOff!=0
-      && prollyNodeOffset(pNode->pValOff, pNode->nItems)==0;
+      && prollyNodeOffset(pNode->pValOff, pNode->nItems, PROLLY_OFFW(pNode->flags))==0;
 }
 
 static SQLITE_INLINE int prollyBytesEqFast(const u8 *pA, const u8 *pB, int n){
@@ -1356,8 +1356,8 @@ static SQLITE_INLINE void prollyBtreeNodeKeyInline(
     return;
   }
   {
-    u32 off0 = prollyNodeOffset(pNode->pKeyOff, i);
-    u32 off1 = prollyNodeOffset(pNode->pKeyOff, i+1);
+    u32 off0 = prollyNodeOffset(pNode->pKeyOff, i, PROLLY_OFFW(pNode->flags));
+    u32 off1 = prollyNodeOffset(pNode->pKeyOff, i+1, PROLLY_OFFW(pNode->flags));
     *ppKey = pNode->pKeyData + off0;
     *pnKey = (int)(off1 - off0);
   }
