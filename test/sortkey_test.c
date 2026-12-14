@@ -2063,6 +2063,69 @@ static void testWave7Swar16FindZeroOrFF(void){
   }
 }
 
+static void testRecordSlopZeroPadding(void){
+  /* Verify all 5 recordFromSortKeyBuffer emission paths allocate and zero
+  ** 8 trailing slop bytes (issue #6595), both on fresh allocation and on
+  ** reused dirty buffers. */
+  u8 aNum[9];
+  u8 aNumBlob[16];
+  u8 aNumText[18];
+  u8 aNullText[10];
+  u8 *pBuf = 0;
+  int nAlloc = 0;
+  int nOut = 0;
+  int i, pass;
+
+  aNum[0] = SORTKEY_NUM;
+  memset(aNum + 1, 0, 8);
+  aNum[1] = 0xC0; /* +2.0 / int */
+
+  memcpy(aNumBlob, aNum, 9);
+  aNumBlob[9] = SORTKEY_BLOB;
+  aNumBlob[10] = 'a'; aNumBlob[11] = 'b'; aNumBlob[12] = 'c';
+  aNumBlob[13] = 0x00; aNumBlob[14] = 0x00;
+
+  memcpy(aNumText, aNum, 9);
+  aNumText[9] = SORTKEY_TEXT;
+  memcpy(aNumText + 10, "hello", 5);
+  aNumText[15] = 0x00; aNumText[16] = 0x00;
+
+  aNullText[0] = SORTKEY_NULL;
+  aNullText[1] = SORTKEY_TEXT;
+  aNullText[2] = 'x';
+  aNullText[3] = 0x00; aNullText[4] = 0x00;
+
+  {
+    const u8 *aCases[5];
+    int aLens[5];
+    aCases[0] = (const u8*)""; aLens[0] = 0;
+    aCases[1] = aNum;          aLens[1] = 9;
+    aCases[2] = aNumBlob;      aLens[2] = 15;
+    aCases[3] = aNumText;      aLens[3] = 17;
+    aCases[4] = aNullText;     aLens[4] = 5;
+
+    for(i = 0; i < 5; i++){
+      for(pass = 0; pass < 2; pass++){
+        int j, allZero = 1;
+        if( pass==0 ){
+          sqlite3_free(pBuf); pBuf = 0; nAlloc = 0;
+        }else{
+          memset(pBuf, 0xFF, (size_t)nAlloc);
+        }
+        check("slop_rc",
+              recordFromSortKeyBuffer(aCases[i], aLens[i],
+                                      &pBuf, &nAlloc, &nOut)==SQLITE_OK);
+        check("slop_alloc", pBuf!=0 && nOut>0 && nAlloc>=nOut + 8);
+        for(j = 0; j < 8; j++){
+          if( pBuf[nOut + j]!=0 ) allZero = 0;
+        }
+        check("slop_zeroed", allZero);
+      }
+    }
+    sqlite3_free(pBuf);
+  }
+}
+
 int main(void){
   check("install_oom_getmalloc",
         sqlite3_config(SQLITE_CONFIG_GETMALLOC, &gRealMem)==SQLITE_OK);
@@ -2084,5 +2147,6 @@ int main(void){
   testSwarVarlenAndFindZeroEdges();
   testWave6SortKeyEncodingEdges();
   testWave7Swar16FindZeroOrFF();
+  testRecordSlopZeroPadding();
   return dlTestSummary();
 }

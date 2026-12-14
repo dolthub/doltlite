@@ -22,16 +22,17 @@ int cacheCursorPayloadCopy(BtCursor *pCur, const u8 *pData, int nData){
   u8 *pCopy = 0;
   if( nData>0 && nData<=PROLLY_NODE_VALUE_PREFIX ){
     pCopy = pCur->pReconPayload;
-    if( pCur->nReconPayloadAlloc<nData ){
-      pCopy = sqlite3_malloc(PROLLY_NODE_VALUE_PREFIX);
+    if( pCur->nReconPayloadAlloc < nData + PROLLY_NODE_BUFFER_SLOP ){
+      pCopy = sqlite3_malloc(PROLLY_NODE_VALUE_PREFIX + PROLLY_NODE_BUFFER_SLOP);
       if( !pCopy ) return SQLITE_NOMEM;
     }
     memmove(pCopy, pData, nData);
+    memset(pCopy + nData, 0, PROLLY_NODE_BUFFER_SLOP);
     CLEAR_CACHED_PAYLOAD(pCur);
     if( pCopy!=pCur->pReconPayload ){
       sqlite3_free(pCur->pReconPayload);
       pCur->pReconPayload = pCopy;
-      pCur->nReconPayloadAlloc = PROLLY_NODE_VALUE_PREFIX;
+      pCur->nReconPayloadAlloc = PROLLY_NODE_VALUE_PREFIX + PROLLY_NODE_BUFFER_SLOP;
     }
     pCur->pCachedPayload = pCopy;
     pCur->nCachedPayload = nData;
@@ -39,9 +40,11 @@ int cacheCursorPayloadCopy(BtCursor *pCur, const u8 *pData, int nData){
     return SQLITE_OK;
   }
   if( nData > 0 ){
-    pCopy = sqlite3_malloc(nData);
+    if( nData > 0x7fffffff - PROLLY_NODE_BUFFER_SLOP ) return SQLITE_TOOBIG;
+    pCopy = sqlite3_malloc(nData + PROLLY_NODE_BUFFER_SLOP);
     if( !pCopy ) return SQLITE_NOMEM;
     memcpy(pCopy, pData, nData);
+    memset(pCopy + nData, 0, PROLLY_NODE_BUFFER_SLOP);
   }
   CLEAR_CACHED_PAYLOAD(pCur);
   pCur->pCachedPayload = pCopy;
@@ -55,15 +58,15 @@ int cacheCursorPayloadZeroTail(BtCursor *pCur, const u8 *pData,
   i64 nTotal64 = (i64)nData + nZeroTail;
   int nTotal;
   u8 *pCopy;
-  if( nTotal64 > 0x7fffffff ) return SQLITE_TOOBIG;
+  if( nTotal64 > 0x7fffffff - PROLLY_NODE_BUFFER_SLOP ) return SQLITE_TOOBIG;
   nTotal = (int)nTotal64;
   if( nTotal<=0 ) return cacheCursorPayloadCopy(pCur, pData, nData);
-  pCopy = sqlite3_malloc(nTotal);
+  pCopy = sqlite3_malloc(nTotal + PROLLY_NODE_BUFFER_SLOP);
   if( !pCopy ) return SQLITE_NOMEM;
   if( nData > 0 ){
     memcpy(pCopy, pData, nData);
   }
-  memset(pCopy + nData, 0, (size_t)(nTotal - nData));
+  memset(pCopy + nData, 0, (size_t)(nTotal - nData) + PROLLY_NODE_BUFFER_SLOP);
   CLEAR_CACHED_PAYLOAD(pCur);
   pCur->pCachedPayload = pCopy;
   pCur->nCachedPayload = nTotal;

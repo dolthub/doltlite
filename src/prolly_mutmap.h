@@ -17,6 +17,7 @@ typedef struct ProllyMutMapOrderBlock ProllyMutMapOrderBlock;
 
 #define MUTMAP_INLINE_ENTRIES 4
 #define MUTMAP_INLINE_ARENA 384
+#define MUTMAP_ARENA_SLOP 8
 #define MUTMAP_ORDER_BLOCK_CAP 256
 #define MUTMAP_VERIFY_TRACK_MAX 16
 
@@ -158,7 +159,7 @@ struct ProllyMutMap {
   int nInlineArenaUsed;
   /* Inline small-map backing storage (kept at end so init zeroes only header). */
   ProllyMutMapEntry aInlineEntries[MUTMAP_INLINE_ENTRIES];
-  u8 aInlineArena[MUTMAP_INLINE_ARENA];
+  u8 aInlineArena[MUTMAP_INLINE_ARENA + MUTMAP_ARENA_SLOP];
 };
 
 static SQLITE_INLINE int prollyMutMapOrderBlockStart(const ProllyMutMap *mm, int b){
