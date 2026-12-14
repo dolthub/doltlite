@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+CACHE_PAGES = 16384
 MODES = ("memdb", "wal")
 MODE_LABELS = {
     "memdb": "`--memdb`",
@@ -95,12 +96,13 @@ def parse_speedtest1_output(text):
 
 
 def build_command(binary, mode, size, db_path=None):
+    options = ["--size", str(size), "--cachesize", str(CACHE_PAGES)]
     if mode == "memdb":
-        return [str(binary), "--memdb", "--size", str(size)]
+        return [str(binary), "--memdb", *options]
     if mode == "wal":
         if db_path is None:
             raise ValueError("wal mode requires a database path")
-        return [str(binary), "--journal", "wal", "--size", str(size), str(db_path)]
+        return [str(binary), "--journal", "wal", *options, str(db_path)]
     raise ValueError(f"unsupported speedtest1 mode: {mode}")
 
 
@@ -366,7 +368,7 @@ def render_markdown(
     lines = [
         "### SQLite speedtest1",
         "",
-        f"Paired interleaved runs: {runs} per mode (`--size {size}`).",
+        f"Paired interleaved runs: {runs} per mode (`--size {size} --cachesize {CACHE_PAGES}`).",
         "",
     ]
     lines.extend(
@@ -408,6 +410,7 @@ def write_json(path, measurements, args):
     payload = {
         "configuration": {
             "size": args.size,
+            "cache_pages": CACHE_PAGES,
             "runs": args.runs,
             "modes": [item["mode"] for item in measurements],
             "baseline_label": args.baseline_label,
