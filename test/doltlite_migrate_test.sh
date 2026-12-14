@@ -81,6 +81,32 @@ check "commit_map_lists_every_commit" "8" "$(wc -l < "$A.commit-map.tsv" | tr -d
 "$NEW" "$A" "CREATE TABLE after_migrate(id INTEGER PRIMARY KEY); SELECT dolt_commit('-Am', 'after'); SELECT dolt_gc();" >/dev/null 2>&1
 check "migrated_file_commits_and_collects" "ok" "$("$NEW" "$A" "PRAGMA integrity_check;")"
 
+# Bytes a text pipe would change, and triggers a replay must not fire.
+B="$TMPROOT/bytes"
+mkdir "$B"
+"$OLD" "$B/old.db" "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+CREATE TABLE audit(n INTEGER PRIMARY KEY AUTOINCREMENT, what TEXT);
+CREATE TABLE guard(id INTEGER PRIMARY KEY);
+CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO audit(what) VALUES('ins '||new.id); END;
+SELECT dolt_commit('-Am','schema');
+INSERT INTO t VALUES(1, 'line1'||char(13)||char(10)||'line2');
+INSERT INTO t VALUES(2, CAST(x'c3285aff' AS TEXT));
+INSERT INTO guard VALUES(1);
+CREATE TRIGGER g_bi BEFORE INSERT ON guard BEGIN SELECT RAISE(ABORT,'guard full'); END;
+SELECT dolt_commit('-Am','crlf'||char(13)||char(10)||'message');
+SELECT dolt_tag('v1','-m','tag'||char(13)||char(10)||'message');" >/dev/null 2>&1
+python3 "$TOOL" --old-binary "$OLD" --new-binary "$NEW" --verify all --quiet \
+  "$B/old.db" "$B/new.db" 2>"$B/err"
+check "migrate_bytes_exit" "0" "$?"
+check "text_bytes_and_messages_survive" "6C696E65310D0A6C696E6532
+C3285AFF
+2
+63726C660D0A6D657373616765
+7461670D0A6D657373616765" "$("$NEW" "$B/new.db" "SELECT hex(v) FROM t ORDER BY id;
+SELECT count(*) FROM audit;
+SELECT hex(message) FROM dolt_log LIMIT 1;
+SELECT hex(message) FROM dolt_tags;" 2>&1)"
+
 echo
 echo "doltlite_migrate_test: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

@@ -33,7 +33,12 @@ class MigrateError(Exception):
 
 
 def sql_str(value):
-    return "'" + str(value).replace("'", "''") + "'"
+    # The shell reads a script by line and drops a carriage return before a
+    # line feed, so a value with control or non-UTF-8 bytes goes as hex.
+    text = str(value)
+    if any(ch < " " or "\udc80" <= ch <= "\udcff" for ch in text):
+        return "CAST(x'" + text.encode("utf-8", "surrogateescape").hex() + "' AS TEXT)"
+    return "'" + text.replace("'", "''") + "'"
 
 
 class Engine:
@@ -42,15 +47,21 @@ class Engine:
         self.path = path
 
     def _run(self, args, stdin=None):
+        # Bytes both ways: TEXT need not be UTF-8, and a text pipe rewrites
+        # line endings. surrogateescape carries any byte through a str.
         proc = subprocess.run(
-            [self.binary] + args, input=stdin, capture_output=True, text=True
+            [self.binary] + args,
+            input=None if stdin is None else stdin.encode("utf-8", "surrogateescape"),
+            capture_output=True,
         )
-        if proc.returncode != 0 or "rror" in proc.stderr:
+        stderr = proc.stderr.decode("utf-8", "replace")
+        stdout = proc.stdout.decode("utf-8", "surrogateescape")
+        if proc.returncode != 0 or "rror" in stderr:
             raise MigrateError(
                 f"{self.binary} {' '.join(args[:2])}: "
-                f"{(proc.stderr or proc.stdout).strip()[:2000]}"
+                f"{(stderr or stdout).strip()[:2000]}"
             )
-        return proc.stdout
+        return stdout
 
     def rows(self, sql, ref=None):
         path = self.path if ref is None else f"{self.path}/{ref}"
@@ -127,6 +138,14 @@ def patch(old, source, target, ref=None):
     return [row["statement"] for row in rows]
 
 
+def replay(statements):
+    """A patch as one transaction, with triggers off: the patch already holds
+    the rows the old triggers wrote."""
+    if not statements:
+        return []
+    return [".dbconfig enable_trigger off", "BEGIN;"] + statements + ["COMMIT;"]
+
+
 def content_digest(engine, ref):
     """A format-independent digest of the schema and of every table's rows.
 
@@ -156,7 +175,8 @@ def content_digest(engine, ref):
         ncol = len(engine.rows(f"SELECT 1 FROM pragma_table_info({sql_str(entry['name'])})", ref))
         order = ", ".join(str(i + 1) for i in range(ncol))
         digest.update(entry["name"].encode())
-        digest.update(engine.text(f"SELECT * FROM {name} ORDER BY {order}", ref).encode())
+        rows = engine.text(f"SELECT * FROM {name} ORDER BY {order}", ref)
+        digest.update(rows.encode("utf-8", "surrogateescape"))
     return digest.hexdigest()
 
 
@@ -205,7 +225,7 @@ def migrate(args):
         new_parents = ",".join(mapping[p] for p in plist)
         out = new.script(
             [f"SELECT dolt_reset('--hard', {sql_str(base)});"]
-            + statements
+            + replay(statements)
             + [
                 "SELECT 'MIGRATED ' || dolt_migrate_commit("
                 f"{sql_str(new_parents)}, {sql_str(meta['committer'])},"
@@ -257,9 +277,9 @@ def migrate(args):
         staged = patch(old, "HEAD", "STAGED", name)
         working = patch(old, "STAGED", "WORKING", name)
         if staged:
-            new.script(staged + ["SELECT dolt_add('-A');"], name)
+            new.script(replay(staged) + ["SELECT dolt_add('-A');"], name)
         if working:
-            new.script(working, name)
+            new.script(replay(working), name)
 
     if args.verify != "none":
         for name, tip in sorted(branches.items()):
