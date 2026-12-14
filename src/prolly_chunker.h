@@ -17,12 +17,22 @@ typedef struct ProllyChunker ProllyChunker;
 typedef struct ProllyChunkerLevel ProllyChunkerLevel;
 typedef struct ProllyChunkerLeaf ProllyChunkerLeaf;
 typedef struct ProllyChunkerL1 ProllyChunkerL1;
+typedef struct ProllyChunkerWire ProllyChunkerWire;
+
+struct ProllyChunkerWire {
+  int iSlot;
+  ProllyCacheEntry *pChild;
+};
 
 struct ProllyChunkerLevel {
   ProllyNodeBuilder builder;
   int nItems;
   i64 nBytes;
   u64 subtreeCount;
+  ProllyChunkerWire *aWire;
+  int nWire;
+  int nWireAlloc;
+  u32 wireGen;
 };
 
 struct ProllyChunkerLeaf {

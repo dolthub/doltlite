@@ -936,9 +936,11 @@ static int sortKeyFieldParse(
     int nData = 0;
     for(;;){
       const u8 *pZero;
-      while( pos+1<nSortKey && pSortKey[pos]==zero && pSortKey[pos+1]==esc ){
-        nData++; pos += 2;
+      if( !desc ){
+        while( pos+16<=nSortKey && memcmp(pSortKey+pos, aSortKeyZeroEsc16, 16)==0 ){ nData += 8; pos += 16; }
+        if( pos+8<=nSortKey && memcmp(pSortKey+pos, aSortKeyZeroEsc16, 8)==0 ){ nData += 4; pos += 8; }
       }
+      while( pos+1<nSortKey && pSortKey[pos]==zero && pSortKey[pos+1]==esc ){ nData++; pos += 2; }
       if( pos>=nSortKey ) return -1;
       pZero = sortKeyFindZeroOrFF(pSortKey + pos, pSortKey + nSortKey, desc);
       if( pZero==0 ) return -1;
@@ -1126,12 +1128,8 @@ void sortKeyFieldCopy(const SortKeyField *pField, u8 *pOut){
     return;
   }
   if( !pField->desc ){
-    while( p + 16 <= pEnd && memcmp(p, aSortKeyZeroEsc16, 16)==0 ){
-      memset(pOut, 0, 8); p += 16; pOut += 8;
-    }
-    if( p + 8 <= pEnd && memcmp(p, aSortKeyZeroEsc16, 8)==0 ){
-      memset(pOut, 0, 4); p += 8; pOut += 4;
-    }
+    while( p + 16 <= pEnd && memcmp(p, aSortKeyZeroEsc16, 16)==0 ){ memset(pOut, 0, 8); p += 16; pOut += 8; }
+    if( p + 8 <= pEnd && memcmp(p, aSortKeyZeroEsc16, 8)==0 ){ memset(pOut, 0, 4); p += 8; pOut += 4; }
   }
   while( p<pEnd ){
     u8 b = *p++;

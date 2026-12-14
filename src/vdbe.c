@@ -7061,6 +7061,94 @@ case OP_SeekGT: {       /* jump0, in3, group, ncycle */
     }
 #endif
     r.eqSeen = 0;
+#ifdef DOLTLITE_PROLLY
+    if( eqOnly && oc==OP_SeekGE && !pC->isTable && !pC->isEphemeral
+     && pOp[1].opcode==OP_IdxGT
+     && pOp[1].p1==pOp->p1
+     && pOp[1].p2==pOp->p2
+     && pOp[1].p3==pOp->p3
+     && pOp[1].p4.i==pOp->p4.i
+     && pOp[1].p5==0
+     && pOp[2].opcode==OP_AggStep1
+     && pOp[2].p1==0
+     && pOp[2].p4type==P4_FUNCCTX
+     && *(const u8*)(pOp[2].p4.pCtx->pOut + 1)==1
+     && pOp[3].opcode==OP_Next
+     && pOp[3].p1==pOp->p1
+     && pOp[3].p2==(int)(&pOp[1] - aOp)
+     && pOp->p2==(int)(&pOp[4] - aOp)
+     && !(db->flags & SQLITE_StmtScanStatus)
+    ){
+      Mem *pAcc = &aMem[pOp[2].p3];
+      if( pAcc->flags==MEM_Int || pAcc->flags==MEM_Null ){
+        i64 nAdded = 0;
+        int bDone = 0;
+        int rcEq = sqlite3BtreeProllySeekAndCountEq(
+            pC->uc.pCursor, &r, &nAdded, &bDone);
+        if( rcEq==SQLITE_OK ){
+#ifdef SQLITE_TEST
+          sqlite3_search_count++;
+#endif
+          while( !bDone ){
+            i64 nLeaf = 0;
+            if( AtomicLoad(&db->u1.isInterrupted) ){
+              rc = SQLITE_INTERRUPT;
+              goto abort_due_to_error;
+            }
+            rcEq = sqlite3BtreeNext(pC->uc.pCursor, 0);
+            if( rcEq==SQLITE_DONE ){
+              rcEq = SQLITE_OK;
+              bDone = 1;
+              break;
+            }
+            if( rcEq!=SQLITE_OK ) break;
+            rcEq = sqlite3BtreeProllyCountEqPrefixInLeaf(
+                pC->uc.pCursor, &nLeaf, &bDone);
+            if( rcEq!=SQLITE_OK ) break;
+            nAdded += nLeaf;
+          }
+          if( rcEq==SQLITE_OK && bDone ){
+            if( nAdded>0 ){
+              if( pAcc->flags==MEM_Null ){
+                pAcc->flags = MEM_Int;
+                pAcc->u.i = nAdded;
+              }else{
+                pAcc->u.i += nAdded;
+              }
+#ifdef SQLITE_DEBUG
+              pAcc->uTemp = 0x1122e0e3;
+#endif
+            }
+            pC->cacheStatus = CACHE_STALE;
+            pC->idxRowidCacheValid = 0;
+            pOp += 3;
+            break;
+          }
+          if( rcEq!=SQLITE_NOTFOUND ){
+            rc = rcEq;
+            goto abort_due_to_error;
+          }
+          if( nAdded>0 ){
+            if( pAcc->flags==MEM_Null ){
+              pAcc->flags = MEM_Int;
+              pAcc->u.i = nAdded;
+            }else{
+              pAcc->u.i += nAdded;
+            }
+#ifdef SQLITE_DEBUG
+            pAcc->uTemp = 0x1122e0e3;
+#endif
+          }
+          pC->cacheStatus = CACHE_STALE;
+          pC->idxRowidCacheValid = 0;
+          break;
+        }else if( rcEq!=SQLITE_NOTFOUND ){
+          rc = rcEq;
+          goto abort_due_to_error;
+        }
+      }
+    }
+#endif
     rc = sqlite3BtreeIndexMoveto(pC->uc.pCursor, &r, &res);
     if( rc!=SQLITE_OK ){
       goto abort_due_to_error;
@@ -7085,7 +7173,7 @@ case OP_SeekGT: {       /* jump0, in3, group, ncycle */
   sqlite3_search_count++;
 #endif
 #ifdef DOLTLITE_PROLLY
-  if( !pC->isTable && !pC->isEphemeral && oc==OP_SeekGE && res>0
+  if( !pC->isTable && !pC->isEphemeral && !eqOnly && oc==OP_SeekGE && res>0
    && pOp[1].opcode==OP_IdxGT
    && pOp[1].p1==pOp->p1
    && pOp[1].p3==pOp->p3
