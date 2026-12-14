@@ -10,6 +10,7 @@
 #include "prolly_btree_int.h"
 #include "prolly_hashset.h"
 #include "prolly_node.h"
+#include "doltlite_commit.h"
 #if DOLTLITE_ENABLE_REMOTES
 #include "doltlite_remote.h"
 #endif
@@ -77,9 +78,6 @@ struct DoltliteChunkSourceState {
   ChunkStore writer;
   u8 writerOpen;
   u8 memoryOnly;
-  /* Key-tree nodes whose children were asked for on this connection. */
-  ProllyHashSet settled;
-  u8 bSettled;
 #if DOLTLITE_ENABLE_REMOTES
   DoltliteRemote *pOriginRemote;
   char *zOriginUrl;
@@ -812,21 +810,43 @@ void chunkStoreSourceClose(ChunkStore *cs){
 #endif
   if( p->writerOpen ) chunkStoreClose(&p->writer);
   while( p->pLruTail ) csSourceCacheRemove(p, p->pLruTail);
-  if( p->bSettled ) prollyHashSetFree(&p->settled);
   csSourceClearError(p);
   sqlite3_free(p);
 }
 
+static int csHashListAdd(
+  ProllyHashSet *pSeen, ProllyHash **paList, int *pn, int *pnAlloc,
+  const ProllyHash *pHash
+){
+  int rc = SQLITE_OK;
+  if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  if( pSeen ){
+    if( prollyHashSetContains(pSeen, pHash) ) return SQLITE_OK;
+    rc = prollyHashSetAdd(pSeen, pHash);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  if( *pn==*pnAlloc ){
+    int nNew = *pnAlloc ? *pnAlloc*2 : 64;
+    ProllyHash *aNew = sqlite3_realloc64(*paList,
+                                         (sqlite3_uint64)nNew*sizeof(ProllyHash));
+    if( !aNew ) return SQLITE_NOMEM;
+    *paList = aNew;
+    *pnAlloc = nNew;
+  }
+  (*paList)[(*pn)++] = *pHash;
+  return SQLITE_OK;
+}
+
 static int csSourceHydrateNode(
-  ChunkStore *cs, DoltliteChunkSourceState *p, const ProllyHash *pHash,
-  int depth
+  ChunkStore *cs, DoltliteChunkSourceState *p, ProllyHashSet *pSettled,
+  const ProllyHash *pHash, int depth
 ){
   ProllyNode node;
   u8 *pData = 0;
   int nData = 0;
   int rc, i;
 
-  if( prollyHashSetContains(&p->settled, pHash) ) return SQLITE_OK;
+  if( prollyHashSetContains(pSettled, pHash) ) return SQLITE_OK;
   if( depth>=PROLLY_CURSOR_MAX_DEPTH ) return SQLITE_CORRUPT;
   rc = chunkStoreGet(cs, pHash, &pData, &nData);
   if( rc==SQLITE_OK ) rc = prollyNodeParse(&node, pData, nData);
@@ -846,32 +866,83 @@ static int csSourceHydrateNode(
     for(i=0; i<(int)node.nItems && rc==SQLITE_OK; i++){
       ProllyHash child;
       prollyNodeChildHash(&node, i, &child);
-      rc = csSourceHydrateNode(cs, p, &child, depth+1);
+      rc = csSourceHydrateNode(cs, p, pSettled, &child, depth+1);
     }
   }
   sqlite3_free(pData);
-  if( rc==SQLITE_OK ) rc = prollyHashSetAdd(&p->settled, pHash);
+  if( rc==SQLITE_OK ) rc = prollyHashSetAdd(pSettled, pHash);
   return rc;
 }
 
 /* A lazy clone fetches what it reads, and nothing reads all of a commit's
-** closure, so a commit that is read brings its closure with it. Only a
-** failure to allocate is an error: a chunk that could not be fetched is
-** fetched when it is needed, or reported when the origin is removed. */
-int chunkStoreSourceHydrateKeyTree(ChunkStore *cs, const ProllyHash *pRoot){
-  DoltliteChunkSourceState *p = cs->pChunkSource;
-  int rc;
-  if( !p || !csSourceActive(p) || prollyHashIsEmpty(pRoot) ) return SQLITE_OK;
-  if( !p->bSettled ){
-    rc = prollyHashSetInit(&p->settled, 256);
-    if( rc!=SQLITE_OK ) return rc;
-    p->bSettled = 1;
+** closure, so the closures of the commits already here are fetched when
+** the origin is about to be removed. Commits are read with no source, so
+** one that was never fetched stays unfetched. A chunk that cannot be
+** fetched is left for the removal's own check to report. */
+int chunkStoreSourceHydrateClosures(ChunkStore *cs, sqlite3 *db){
+  const BranchRef *aBranch;
+  const TagRef *aTag;
+  const TrackingBranch *aTracking;
+  ProllyHashSet seen;
+  ProllyHash *aQueue = 0, *aClosure = 0;
+  int nQueue = 0, nQueueAlloc = 0, nClosure = 0, nClosureAlloc = 0;
+  int nBranch, nTag, nTracking, i, iHead = 0, rc;
+
+  if( !csHasOrigin(cs) || chunkStoreSourceEnabled(cs) ) return SQLITE_OK;
+  rc = prollyHashSetInit(&seen, 256);
+  if( rc!=SQLITE_OK ) return rc;
+  refsTableGetBranches(&cs->refs, &nBranch, &aBranch);
+  refsTableGetTags(&cs->refs, &nTag, &aTag);
+  refsTableGetTracking(&cs->refs, &nTracking, &aTracking);
+  for(i=0; rc==SQLITE_OK && i<nBranch+nTag+nTracking; i++){
+    const ProllyHash *pTip = i<nBranch ? &aBranch[i].commitHash
+        : i<nBranch+nTag ? &aTag[i-nBranch].commitHash
+        : &aTracking[i-nBranch-nTag].commitHash;
+    rc = csHashListAdd(&seen, &aQueue, &nQueue, &nQueueAlloc, pTip);
   }
-  rc = csSourceHydrateNode(cs, p, pRoot, 0);
-  if( rc!=SQLITE_OK && rc!=SQLITE_NOMEM ){
-    csSourceClearError(p);
-    rc = SQLITE_OK;
+  while( rc==SQLITE_OK && iHead<nQueue ){
+    DoltliteCommit commit;
+    u8 *pData = 0;
+    int nData = 0;
+    ProllyHash h = aQueue[iHead++];
+    rc = chunkStoreGet(cs, &h, &pData, &nData);
+    if( rc==SQLITE_NOTFOUND ){
+      rc = SQLITE_OK;
+      continue;
+    }
+    if( rc!=SQLITE_OK ) break;
+    memset(&commit, 0, sizeof(commit));
+    if( doltliteCommitDeserialize(pData, nData, &commit)==SQLITE_OK ){
+      for(i=0; rc==SQLITE_OK && i<commit.nParents; i++){
+        rc = csHashListAdd(&seen, &aQueue, &nQueue, &nQueueAlloc,
+                           &commit.aParents[i]);
+      }
+      if( rc==SQLITE_OK && commit.bClosure ){
+        rc = csHashListAdd(0, &aClosure, &nClosure, &nClosureAlloc,
+                           &commit.closure);
+      }
+      doltliteCommitClear(&commit);
+    }
+    sqlite3_free(pData);
   }
+  sqlite3_free(chunkStoreSourceTakeError(cs, 0));
+  prollyHashSetFree(&seen);
+  sqlite3_free(aQueue);
+  if( rc==SQLITE_OK && nClosure>0 ){
+    rc = doltliteOriginSourceEnable(cs, db, 0);
+    if( rc==SQLITE_OK ){
+      DoltliteChunkSourceState *p = cs->pChunkSource;
+      rc = prollyHashSetInit(&seen, 256);
+      for(i=0; rc==SQLITE_OK && i<nClosure; i++){
+        rc = csSourceHydrateNode(cs, p, &seen, &aClosure[i], 0);
+        if( rc!=SQLITE_NOMEM ) rc = SQLITE_OK;
+      }
+      prollyHashSetFree(&seen);
+      csSourceClearError(p);
+      doltliteOriginSourceDisable(cs);
+    }
+  }
+  sqlite3_free(aClosure);
   return rc;
 }
 
@@ -1200,9 +1271,9 @@ int chunkStoreSourceGet(ChunkStore *cs, const ProllyHash *pHash,
   return csSourceSetModeError(cs, pHash);
 }
 
-int chunkStoreSourceHydrateKeyTree(ChunkStore *cs, const ProllyHash *pRoot){
+int chunkStoreSourceHydrateClosures(ChunkStore *cs, sqlite3 *db){
   UNUSED_PARAMETER(cs);
-  UNUSED_PARAMETER(pRoot);
+  UNUSED_PARAMETER(db);
   return SQLITE_OK;
 }
 

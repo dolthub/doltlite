@@ -720,7 +720,7 @@ int chunkStoreSourceGet(ChunkStore *cs, const ProllyHash *pHash,
                         u8 **ppData, int *pnData);
 int chunkStoreSourcePrefetchMany(ChunkStore *cs, const ProllyHash *aHash,
                                  int nHash);
-int chunkStoreSourceHydrateKeyTree(ChunkStore *cs, const ProllyHash *pRoot);
+int chunkStoreSourceHydrateClosures(ChunkStore *cs, sqlite3 *db);
 int chunkStoreSourceSet(ChunkStore *cs, sqlite3 *db,
                         doltlite_chunk_source *pSource, int *pChanged);
 void chunkStoreSourceCloseWriter(ChunkStore *cs);

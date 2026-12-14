@@ -666,7 +666,9 @@ static void doltRemoteFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
     if( !zNormalizedName ) return;
     m.zName = zNormalizedName;
     m.isDelete = 1;
-    rc = doltliteMutateRefs(db, mutateRemoteRef, &m);
+    rc = strcmp(zNormalizedName, "origin")==0
+       ? chunkStoreSourceHydrateClosures(cs, db) : SQLITE_OK;
+    if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateRemoteRef, &m);
     sqlite3_free(zOwnedName);
     if( rc!=SQLITE_OK ){
       remoteSqlSealAndReport(ctx, db, rc,
