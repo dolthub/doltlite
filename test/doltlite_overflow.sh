@@ -113,6 +113,21 @@ out=$("$DOLTLITE" "$DB" "$MISMATCH PRAGMA integrity_check;")
 check "long_values_survive_gc" "0
 ok" "$out"
 
+# gc reads a long value's data chunks once, to copy them, and not a second
+# time to look for children they cannot have.
+G="$TMPROOT/gcread.db"
+"$DOLTLITE" "$G" "CREATE TABLE g(id INTEGER PRIMARY KEY, b BLOB);
+WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<100)
+INSERT INTO g SELECT x, randomblob(100000) FROM c;
+SELECT dolt_commit('-Am','long');" >/dev/null 2>&1
+out=$("$DOLTLITE" "$G" "CREATE TEMP TABLE s AS SELECT name, value FROM dolt_engine_stats;
+SELECT dolt_gc();
+SELECT e.value-s.value < 15000000 FROM dolt_engine_stats e JOIN s USING(name) WHERE e.name='verify_bytes';
+SELECT sum(length(b)) FROM g; PRAGMA integrity_check;" 2>&1 | tail -3)
+check "gc_reads_long_value_chunks_once" "1
+10000000
+ok" "$out"
+
 "$DOLTLITE" "$W" "DELETE FROM w; SELECT dolt_commit('-am','gone'); SELECT dolt_reset('--hard','HEAD~2'); SELECT dolt_gc();" >/dev/null 2>&1
 out=$("$DOLTLITE" "$W" "SELECT count(*), sum(length(body)) FROM w;")
 check "reset_then_gc_keeps_reachable_values" "500|4000000" "$out"

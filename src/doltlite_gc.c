@@ -341,6 +341,20 @@ static int gcChildCb(void *ctx, const ProllyHash *pHash){
                      iChild);
 }
 
+/* A chunk with no children needs no read to mark; one the index lacks
+** still goes through the queue so the drain reports it. */
+static int gcLeafCb(void *ctx, const ProllyHash *pHash){
+  GcChildCtx *p = (GcChildCtx*)ctx;
+  int i = -1;
+  int rc, seen;
+  if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = csIndexSpoolFind(p->q->marked->pIndex, pHash, &i);
+  if( rc!=SQLITE_OK ) return rc;
+  if( i<0 ) return gcChildCb(ctx, pHash);
+  p->iNextChild++;
+  return gcMarksAdd(p->q->marked, pHash, &seen);
+}
+
 static int gcSessionChildCb(void *ctx, const ProllyHash *pHash){
   GcChildCtx *p = (GcChildCtx*)ctx;
   int bHas = 0;
@@ -474,7 +488,8 @@ static int gcMarkDrain(
         childCtx.nParentItems = (int)node.nItems;
       }
     }
-    rc = doltliteEnumerateChunkChildren(data, nData, gcChildCb, &childCtx);
+    rc = doltliteEnumerateChunkChildrenEx(data, nData, gcChildCb, gcLeafCb,
+                                          &childCtx);
 
     sqlite3_free(data);
     if( rc!=SQLITE_OK ) break;
