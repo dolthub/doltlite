@@ -127,4 +127,94 @@ int schemaCatalogAssignSlots(SchemaCatalogRow *aRows, int nRows){
   return SQLITE_OK;
 }
 
+/* Remap main's in-memory Schema tnums in place across canonical DDL commits
+** instead of discarding and reparsing sqlite_master; fall back on any hazard. */
+int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload){
+  sqlite3 *db = p->db;
+  Schema *pSchema;
+  HashElem *pElem;
+  u8 aSeenSmall[256];
+  u8 *aSeen = aSeenSmall;
+  int nMatched = 0, nReloadRoots = 0, i, bOk = 0;
+  if( !db || db->nDb!=2 || db->aDb[0].pBt!=p
+   || (pSchema = db->aDb[0].pSchema)==0
+   || db->nSchemaLock!=0 || db->bPendingSchemaReset!=0 || db->init.busy!=0
+   || db->pVcCommand!=0 || db->pDisconnect!=0 || p->bTxnCheckout
+   || p->bJoinedPublish || p->bCommandTxn
+   || (db->flags & (SQLITE_WriteSchema|SQLITE_ResetDatabase))!=0
+   || !DbHasProperty(db, 0, DB_SchemaLoaded)
+   || DbHasProperty(db, 0, DB_ResetWanted)
+   || pSchema->schema_cookie!=(int)p->aMeta[BTREE_SCHEMA_VERSION]
+   || pSchema->file_format!=(u8)pReload->aMeta[BTREE_FILE_FORMAT]
+   || pSchema->enc!=(u8)pReload->aMeta[BTREE_TEXT_ENCODING] ){
+    return 0;
+  }
+  if( pReload->cat.n>(int)sizeof(aSeenSmall) ){
+    sqlite3BeginBenignMalloc();
+    aSeen = sqlite3_malloc(pReload->cat.n);
+    sqlite3EndBenignMalloc();
+    if( !aSeen ) return 0;
+  }
+  memset(aSeen, 0, (size_t)pReload->cat.n);
+  for(i=0; i<pReload->cat.n; i++){
+    if( pReload->cat.a[i].iTable>=2 ) nReloadRoots++;
+  }
+  for(pElem=sqliteHashFirst(&pSchema->tblHash); pElem; pElem=sqliteHashNext(pElem)){
+    Table *pTab = (Table*)sqliteHashData(pElem);
+    TableEntry *pOld, *pNew;
+    Index *pIdx;
+    int idx;
+    if( IsVirtual(pTab) ) goto remap_done;
+    if( IsView(pTab) ){ if( pTab->tnum!=0 ) goto remap_done; continue; }
+    if( pTab->tnum==1 && sqlite3_stricmp(pTab->zName, "sqlite_master")==0 ) continue;
+    if( pTab->tnum<2 || (pOld = findTable(p, pTab->tnum))==0
+     || pOld->iCommitTable<2 || pOld->iCanonAddColOffset==(Pgno)0xffffffffU
+     || (pNew = findTable(pReload, pOld->iCommitTable))==0 ){
+      goto remap_done;
+    }
+    idx = (int)(pNew - pReload->cat.a);
+    if( aSeen[idx] ) goto remap_done;
+    aSeen[idx] = 1; nMatched++;
+    for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+      if( sqlite3HashFind(&pSchema->idxHash, pIdx->zName)!=pIdx ) goto remap_done;
+    }
+  }
+  for(pElem=sqliteHashFirst(&pSchema->idxHash); pElem; pElem=sqliteHashNext(pElem)){
+    Index *pIdx = (Index*)sqliteHashData(pElem);
+    TableEntry *pOld, *pNew;
+    int idx;
+    if( pIdx->tnum<2 || (pOld = findTable(p, pIdx->tnum))==0
+     || pOld->iCommitTable<2 || (pNew = findTable(pReload, pOld->iCommitTable))==0 ){
+      goto remap_done;
+    }
+    idx = (int)(pNew - pReload->cat.a);
+    if( pIdx->pTable && !HasRowid(pIdx->pTable) && IsPrimaryKeyIndex(pIdx) ){
+      if( pIdx->tnum!=pIdx->pTable->tnum || !aSeen[idx] ) goto remap_done;
+    }else{
+      if( aSeen[idx] ) goto remap_done;
+      aSeen[idx] = 1; nMatched++;
+    }
+  }
+  if( nMatched!=nReloadRoots ) goto remap_done;
+  for(pElem=sqliteHashFirst(&pSchema->idxHash); pElem; pElem=sqliteHashNext(pElem)){
+    Index *pIdx = (Index*)sqliteHashData(pElem);
+    pIdx->tnum = findTable(p, pIdx->tnum)->iCommitTable;
+  }
+  for(pElem=sqliteHashFirst(&pSchema->tblHash); pElem; pElem=sqliteHashNext(pElem)){
+    Table *pTab = (Table*)sqliteHashData(pElem);
+    if( IsOrdinaryTable(pTab) && pTab->tnum>=2 ){
+      TableEntry *pOld = findTable(p, pTab->tnum);
+      pTab->tnum = pOld->iCommitTable;
+      if( pOld->iCanonAddColOffset ) pTab->u.tab.addColOffset = (int)pOld->iCanonAddColOffset;
+    }
+  }
+  pSchema->schema_cookie = (int)pReload->aMeta[BTREE_SCHEMA_VERSION];
+  pSchema->iGeneration++;
+  db->mDbFlags &= ~(DBFLAG_SchemaChange|DBFLAG_SchemaKnownOk);
+  bOk = 1;
+remap_done:
+  if( aSeen!=aSeenSmall ) sqlite3_free(aSeen);
+  return bOk;
+}
+
 #endif

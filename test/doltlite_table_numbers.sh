@@ -136,6 +136,31 @@ check "dropping_half_matches_creating_half" \
 check "survivors_keep_their_rows" "1500|2998|4|ok" \
   "$("$DOLTLITE" "$D4" "SELECT count(*) FROM sqlite_schema WHERE type='table'; SELECT v FROM many2998; SELECT v FROM many4 WHERE v=4; PRAGMA integrity_check;" 2>&1 | paste -sd'|' -)"
 
+# Schema changes one statement at a time on a schema of 1,500 tables: each
+# commit keeps the loaded schema and patches the numbers it changed.
+check "ddl_on_a_large_schema" "2998|2|7|new|1|71|ok" \
+  "$("$DOLTLITE" "$D4" "
+    CREATE TABLE fresh(id INTEGER PRIMARY KEY, v);
+    INSERT INTO fresh VALUES(1,'new');
+    CREATE INDEX ifresh ON fresh(v);
+    ALTER TABLE many2 ADD COLUMN extra DEFAULT 7;
+    ALTER TABLE many6 RENAME TO renamed6;
+    DROP TABLE many8;
+    CREATE VIEW vfresh AS SELECT count(*) AS n FROM fresh;
+    SELECT v FROM many2998;
+    SELECT v FROM many2;
+    SELECT extra FROM many2;
+    SELECT v FROM fresh INDEXED BY ifresh WHERE v='new';
+    SELECT n FROM vfresh;
+    SELECT v+65 FROM renamed6;
+    PRAGMA integrity_check;" 2>&1 | paste -sd'|' -)"
+check "ddl_on_a_large_schema_reopens" "1498|6|new|ok" \
+  "$("$DOLTLITE" "$D4" "
+    SELECT count(*) FROM sqlite_schema WHERE type='table' AND name LIKE 'many%';
+    SELECT v FROM renamed6;
+    SELECT v FROM fresh;
+    PRAGMA integrity_check;" 2>&1 | paste -sd'|' -)"
+
 echo
 echo "doltlite_table_numbers: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

@@ -991,6 +991,7 @@ struct SchemaCatalogRow {
 void freeSchemaCatalogRows(SchemaCatalogRow *aRows, int nRows);
 int schemaTypeRank(const char *zType);
 int schemaCatalogAssignSlots(SchemaCatalogRow *aRows, int nRows);
+int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload);
 int schemaNameIsInternalAutoindex(const char *zName);
 u8 *buildSchemaCatalogRecord(
   const char *zType,
