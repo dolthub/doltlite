@@ -129,10 +129,6 @@ static inline int doltliteRecordInfoGrowCopy(
   return SQLITE_OK;
 }
 
-static inline int doltliteRecordInfoGrow(DoltliteRecordInfo *p, int nNeed){
-  return doltliteRecordInfoGrowCopy(p, nNeed - 1, nNeed);
-}
-
 int doltliteParseRecordStrict(const u8 *pData, int nData,
                               DoltliteRecordInfo *pInfo);
 
