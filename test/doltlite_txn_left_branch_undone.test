@@ -2,9 +2,6 @@ set testdir [file dirname $argv0]
 source $testdir/tester.tcl
 set testprefix doltlite-txn-left-branch-undone
 
-# dolt_commit refuses when the transaction left uncommitted writes on
-# another branch. A branch whose writes were undone, by ROLLBACK TO or by
-# later statements, holds none.
 proc setup {} {
   reset_db
   db eval {
@@ -23,7 +20,6 @@ proc finish {} {
     SELECT count(*) FROM dolt_status;
   }
 }
-set refused {1 {Cannot commit changes on more than one branch / database}}
 
 setup
 do_test 1.0 {
@@ -62,12 +58,12 @@ do_test 3.0 {
     SELECT dolt_checkout('other');
     INSERT INTO t VALUES(3,'other');
   }
-  catchsql {SELECT dolt_commit('-Am','on other')}
-} $refused
+  catchsql {SELECT length(dolt_commit('-Am','on other'))}
+} {0 40}
 do_test 3.1 {
   db eval {COMMIT}
   finish
-} {2 1,3 0 1,2 1}
+} {3 1,3 0 1,2 1}
 
 # The savepoint is after the write, so ROLLBACK TO keeps it.
 setup
@@ -80,12 +76,12 @@ do_test 4.0 {
     ROLLBACK TO s;
     INSERT INTO t VALUES(3,'other');
   }
-  catchsql {SELECT dolt_commit('-Am','on other')}
-} $refused
+  catchsql {SELECT length(dolt_commit('-Am','on other'))}
+} {0 40}
 do_test 4.1 {
   db eval {COMMIT}
   finish
-} {2 1,3 0 1,2 1}
+} {3 1,3 0 1,2 1}
 
 # Leave main dirty, come back, undo it there, leave again.
 setup
@@ -114,11 +110,11 @@ do_test 6.0 {
     INSERT INTO t VALUES(3,'other');
     SELECT dolt_checkout('main');
   }
-  catchsql {SELECT dolt_commit('-Am','on main')}
-} $refused
+  catchsql {SELECT length(dolt_commit('-Am','on main'))}
+} {0 40}
 do_test 6.1 {
   db eval {ROLLBACK}
   db eval {SELECT group_concat(id) FROM t}
-} {1}
+} {1,2}
 
 finish_test

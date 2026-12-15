@@ -122,12 +122,6 @@ do_execsql_test nonlocal-txn-rollback {
   SELECT max(id) FROM users;
   SELECT max(id) FROM notes;
 } {3 2}
-do_test nonlocal-txn-commit-refused {
-  db eval {BEGIN; INSERT INTO users VALUES(5,'x'); INSERT INTO notes VALUES(5,'x')}
-  set r [catchsql {SELECT dolt_commit('-am','both')}]
-  db eval ROLLBACK
-  set r
-} {1 {Cannot commit changes on more than one branch / database}}
 do_test nonlocal-txn-add {
   db eval {BEGIN; INSERT INTO users VALUES(5,'x'); INSERT INTO notes VALUES(5,'x')}
   set r [db eval {SELECT dolt_add('notes')}]
@@ -164,6 +158,14 @@ do_execsql_test nonlocal-checkout-back {
   SELECT dolt_checkout('other');
   SELECT count(*) FROM users;
 } {0 3}
+
+do_test nonlocal-txn-commit-local-only {
+  db eval {BEGIN; INSERT INTO users VALUES(4,'x'); INSERT INTO notes VALUES(3,'x')}
+  set r [db one {SELECT length(dolt_commit('-am','local'))}]
+  db eval ROLLBACK
+  lappend r [nl_disk other {SELECT max(id) FROM notes; SELECT message FROM dolt_log LIMIT 1}]
+  lappend r [nl_disk main {SELECT max(id) FROM users; SELECT staged FROM dolt_status WHERE table_name='users'}]
+} {40 {3 local} {4 0}}
 
 do_catchsql_test nonlocal-shape-guard {
   SELECT dolt_checkout('-b','fresh','main');

@@ -356,16 +356,6 @@ struct Btree {
   u8 bTxnWrote;
   u8 bHasDeferredVerify;
   u8 bTxnCheckout;
-  /* Branches an in-transaction checkout left with uncommitted writes, and
-  ** the catalog the session arrived on. Each entry is the name, a tab, the
-  ** hex catalog the branch had before this transaction wrote to it, and a
-  ** newline. */
-  char *zTxnLeftDirty;
-  char *zTxnLeaving;
-  u8 bTxnLeavingWrote;
-  ProllyHash txnLeavingBase;
-  ProllyHash txnArrivalCatalog;
-  ProllyHash txnArrivalStaged;
   u8 bFilterSchemaPlaceholders;
   u8 bCatalogDropped;     /* OOM drop: empty committedCatalogHash is not a new db */
   u8 bForceCatalogReload; /* Invalidated: live catalog may lag committedCatalogHash */

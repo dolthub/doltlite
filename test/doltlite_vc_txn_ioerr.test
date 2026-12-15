@@ -154,26 +154,23 @@ foreach kind {xRead xWrite xSync} {
     do_test $prefix.error {lindex $result 0} 1
     do_test $prefix.code {expr {$code in {1 10}}} 1
     sqlite3 observer test.db -readonly 1
-    set expected 1
     if {$code==10} {
       incr ioerrors
-      set expected 0
-      do_test $prefix.txn {sqlite3_get_autocommit db} 0
-      do_test $prefix.savepoint {catchsql {ROLLBACK TO caller}} {0 {}}
     } else {
       incr semantic
       do_test $prefix.message {
         string match {nothing to commit*} [lindex $result 1]
       } 1
-      do_test $prefix.sealed {lindex [catchsql {ROLLBACK TO caller}] 0} 1
     }
-    do_test $prefix.disk {observer eval {SELECT count(*) FROM local}} $expected
+    do_test $prefix.txn {sqlite3_get_autocommit db} 0
+    do_test $prefix.savepoint {catchsql {ROLLBACK TO caller}} {0 {}}
+    do_test $prefix.disk {observer eval {SELECT count(*) FROM local}} 0
     do_test $prefix.staging {
       db eval {SELECT count(*) FROM dolt_status WHERE staged=1}
     } 0
     observer close
     if {![sqlite3_get_autocommit db]} {db eval ROLLBACK}
-    do_test $prefix.rollback {db eval {SELECT count(*) FROM local}} $expected
+    do_test $prefix.rollback {db eval {SELECT count(*) FROM local}} 0
     db close
     if {$hits==0} break
   }

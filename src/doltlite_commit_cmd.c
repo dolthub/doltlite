@@ -553,6 +553,7 @@ static int doltliteCommitStageModifiedOnly(
     if( amend ){
       rc = SQLITE_OK;
     }else{
+      doltliteKeepJoinedTxnOnError(db);
       sqlite3_result_error(context,
         "nothing to commit, working tree clean (use dolt_add to stage changes)", -1);
       rc = SQLITE_ERROR;
@@ -1051,6 +1052,7 @@ static void doltliteCommitNamedBranch(
   DoltliteNamedCommit m;
   DoltliteBranchExpectation expected;
   Btree *pAttached = 0;
+  int i;
   char hex[PROLLY_HASH_SIZE*2+1];
   int bSkipped = 0;
   int rc;
@@ -1072,13 +1074,16 @@ static void doltliteCommitNamedBranch(
     sqlite3_result_error(context, "dolt_commit requires a message", -1);
     return;
   }
-  /* The target attached here and the transaction's only dirty branch: its
-  ** writes are what this commits. */
-  if( doltliteStoreDirtyBranches(db, &pAttached)!=1 || pAttached==0
-   || pAttached==db->aDb[0].pBt
-   || strcmp(doltliteBtreeBranchName(pAttached), m.zBranch)!=0 ){
-    pAttached = 0;
-  }else if( !doltliteInAtomicCommand(db) ){
+  for(i=2; i<db->nDb; i++){
+    Btree *q = db->aDb[i].pBt;
+    if( doltliteBtreeSameStore(db->aDb[0].pBt, q)
+     && doltliteBtreeTxnWrote(q)
+     && strcmp(doltliteBtreeBranchName(q), m.zBranch)==0 ){
+      pAttached = q;
+      break;
+    }
+  }
+  if( pAttached && !doltliteInAtomicCommand(db) ){
     rc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(context, rc);
@@ -1107,10 +1112,6 @@ static void doltliteCommitNamedBranch(
   rc = commitBuildBranchCommit(context, opts, &m.state, 0, 1, 1,
                                &m.commit, &bSkipped);
   if( rc!=SQLITE_OK ) return;
-  if( bSkipped ){
-    sqlite3_result_int(context, 0);
-    return;
-  }
   if( !db->autoCommit || db->pSavepoint ){
     rc = doltlitePrepareJoinedCommit(db);
     if( rc==SQLITE_DONE ) rc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
@@ -1118,6 +1119,10 @@ static void doltliteCommitNamedBranch(
       sqlite3_result_error_code(context, rc);
       return;
     }
+  }
+  if( bSkipped ){
+    sqlite3_result_int(context, 0);
+    return;
   }
   expected.zBranch = m.zBranch;
   expected.pTip = &m.state.head;
@@ -1133,9 +1138,6 @@ static void doltliteCommitNamedBranch(
   doltliteHistoricalModulesReset(db);
   sqlite3_result_text(context, hex, -1, SQLITE_TRANSIENT);
 }
-
-static int commitAllSessionEmpty(sqlite3_context*, DoltliteCommitOptions*,
-                                 int*);
 
 static int commitValidatePreconditions(
   sqlite3_context *context,
@@ -1263,6 +1265,7 @@ static int commitResolveStagedCatalog(
      && doltliteGetHeadCatalogHash(db, pCatalogHash)==SQLITE_OK ){
       /* catalogHash populated from HEAD */
     }else{
+      doltliteKeepJoinedTxnOnError(db);
       sqlite3_result_error(context,
         "nothing to commit (use dolt_add first, or dolt_commit('-A', '-m', 'msg'))", -1);
       return SQLITE_ERROR;
@@ -1288,6 +1291,7 @@ static int commitResolveStagedCatalog(
       if( pOpts->skipEmpty ){
         sqlite3_result_int(context, 0);
       }else{
+        doltliteKeepJoinedTxnOnError(db);
         sqlite3_result_error(context,
           "nothing to commit, working tree clean (use dolt_add to stage changes)", -1);
       }
@@ -1415,19 +1419,6 @@ static void doltliteCommitFuncImpl(
     }
     chunkStoreUnlock(cs);
     doltliteInvalidateSessionWorkingState(db);
-  }
-
-  /* A commit made here would end the transaction and publish the rows it
-  ** wrote on a branch it has since left. With nothing to commit the
-  ** statement fails below instead, and those rows stay as written. */
-  if( parseRc==SQLITE_OK && doltliteTxnCheckoutLeftOtherDirty(db) ){
-    int bEmpty = 0;
-    if( commitAllSessionEmpty(context, &opts, &bEmpty)!=SQLITE_OK ) return;
-    if( !bEmpty ){
-      sqlite3_result_error(context,
-          "Cannot commit changes on more than one branch / database", -1);
-      return;
-    }
   }
 
   /* Seal top-level SAVEPOINT before option validation: Dolt keeps that
@@ -1558,9 +1549,6 @@ static int commitAllCompare(const void *a, const void *b){
                 ((const CommitAllBranch*)b)->zBranch);
 }
 
-/* dolt_commit seals the transaction before it finds nothing to commit;
-** dolt_commit_all must refuse an empty session branch with the
-** transaction still open. */
 static int commitAllSessionEmpty(
   sqlite3_context *context,
   DoltliteCommitOptions *opts,

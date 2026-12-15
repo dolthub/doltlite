@@ -368,23 +368,21 @@ foreach {name pre cmd probe durable} {
   }
 }
 
-# Staging counts as a write to the branch arrived on: the branch left holds
-# the transaction's rows, and committing here would publish them.
 checkout_txn_reset
 db eval {
   SELECT dolt_checkout('f');
   INSERT INTO t VALUES(9,'f-before');
   SELECT dolt_checkout('main');
 }
-do_test commit-one-branch.staged-only.refused {
+do_test commit-one-branch.staged-only.commit {
   db eval {
     BEGIN;
     INSERT INTO t VALUES(1,'main');
     SELECT dolt_checkout('f');
     SELECT dolt_add('.');
   }
-  catchsql {SELECT dolt_commit('-m','c')}
-} {1 {Cannot commit changes on more than one branch / database}}
+  catchsql {SELECT length(dolt_commit('-m','c'))}
+} {0 40}
 do_test commit-one-branch.staged-only.rollback {
   db eval ROLLBACK
   db close
@@ -394,13 +392,9 @@ do_test commit-one-branch.staged-only.rollback {
     SELECT group_concat(id) FROM t; SELECT count(*) FROM dolt_log;
     SELECT count(*) FROM dolt_status WHERE staged;
   }]
-} {{0 2} {9 2 0}}
+} {{1 2} {9 3 0}}
 sqlite3 db test.db
 
-# The transaction wrote one branch and moved to another that it has not
-# touched. A commit that would succeed there (changes staged or pending from
-# before, or --allow-empty) would end the transaction and publish the rows
-# left behind, so it is refused; Dolt accepts it and discards those rows.
 foreach {name pre commit} {
   prestaged   {INSERT INTO t VALUES(9,'f-before'); SELECT dolt_add('.')}
               {SELECT dolt_commit('-m','c')}
@@ -412,14 +406,14 @@ foreach {name pre commit} {
   db eval {SELECT dolt_checkout('f')}
   db eval $pre
   db eval {SELECT dolt_checkout('main')}
-  do_test commit-one-branch.left-only.$name.refused {
+  do_test commit-one-branch.left-only.$name.commit {
     db eval {
       BEGIN;
       INSERT INTO t VALUES(1,'main');
       SELECT dolt_checkout('f');
     }
-    catchsql $commit
-  } {1 {Cannot commit changes on more than one branch / database}}
+    string length [db one $commit]
+  } 40
   do_test commit-one-branch.left-only.$name.rollback {
     set r [sqlite3_get_autocommit db]
     db eval ROLLBACK
@@ -427,46 +421,42 @@ foreach {name pre commit} {
     lappend r [checkout_txn_branch main {
       SELECT count(*) FROM t; SELECT count(*) FROM dolt_log;
     }] [checkout_txn_branch f {SELECT count(*) FROM dolt_log}]
-  } {0 {0 2} 2}
+  } {0 {1 2} 3}
   sqlite3 db test.db
 }
 
-# As in Dolt, dolt_commit commits one branch: it is refused while the
-# transaction holds uncommitted writes on more than one branch, whether the
-# other branch was written before or after a checkout.
-set refused {1 {Cannot commit changes on more than one branch / database}}
 set nothing {1 {nothing to commit, working tree clean (use dolt_add to stage changes)}}
-foreach {name sql expected} {
+foreach {name sql expected rows} {
   both-dirty {
     INSERT INTO t VALUES(1,'main');
     SELECT dolt_checkout('f');
     INSERT INTO t VALUES(2,'f');
-  } refused
+  } ok {1 1 0}
   left-dirty-only {
     INSERT INTO t VALUES(1,'main');
     SELECT dolt_checkout('f');
-  } nothing
+  } nothing {0 0 0}
   round-trip-both-dirty {
     INSERT INTO t VALUES(1,'main');
     SELECT dolt_checkout('f');
     INSERT INTO t VALUES(2,'f');
     SELECT dolt_checkout('main');
-  } refused
+  } ok {1 1 0}
   round-trip-one-dirty {
     INSERT INTO t VALUES(1,'main');
     SELECT dolt_checkout('f');
     SELECT dolt_checkout('main');
-  } ok
+  } ok {1 0 0}
   target-dirty-only {
     SELECT dolt_checkout('f');
     INSERT INTO t VALUES(2,'f');
-  } ok
+  } ok {0 1 0}
   two-left-dirty {
     INSERT INTO t VALUES(1,'main');
     SELECT dolt_checkout('f');
     INSERT INTO t VALUES(2,'f');
     SELECT dolt_checkout('g');
-  } refused
+  } nothing {0 0 0}
 } {
   checkout_txn_reset
   db eval {SELECT dolt_branch('g'); BEGIN}
@@ -479,25 +469,16 @@ foreach {name sql expected} {
       expr {$r eq [set $expected]}
     }
   } 1
-  # A refused commit leaves the transaction open and ROLLBACK undoes every
-  # branch. One that fails with nothing to commit has, as in Dolt, already
-  # ended the transaction: the write on the branch it left stays.
+  do_test commit-one-branch.$name.rollback {
+    db eval ROLLBACK
+    set r {}
+    foreach b {main f g} {
+      db eval "SELECT dolt_checkout('$b')"
+      lappend r [db eval {SELECT count(*) FROM t}]
+    }
+    set r
+  } $rows
   if {$expected eq "nothing"} {
-    do_test commit-one-branch.$name.rollback {
-      db eval ROLLBACK
-      db eval {SELECT dolt_checkout('main'); SELECT count(*) FROM t}
-    } {0 1}
-  }
-  if {$expected eq "refused"} {
-    do_test commit-one-branch.$name.rollback {
-      db eval ROLLBACK
-      set r {}
-      foreach b {main f g} {
-        db eval "SELECT dolt_checkout('$b')"
-        lappend r [db eval {SELECT count(*) FROM t}]
-      }
-      set r
-    } {0 0 0}
     do_test commit-one-branch.$name.reusable {
       db eval {
         SELECT dolt_checkout('main');
