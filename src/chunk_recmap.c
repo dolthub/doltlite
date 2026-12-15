@@ -157,7 +157,16 @@ static int recMapBuild(
     for(pass=0; pass<2 && rc==SQLITE_OK; pass++){
       for(g=0; g<pCodec->nGroup && rc==SQLITE_OK; g++){
         int nO = aOld[g+1]-aOld[g], nN = aNew[g+1]-aNew[g];
-        int nMax = nO>nN ? nO : nN;
+        int nMax;
+        /* Items after an added or removed one keep their bytes and change
+        ** position, so the ends that match are set aside first. */
+        while( nO>0 && nN>0
+            && recMapEntSame(pOld->pBlob, &pOld->aEnt[aOld[g]+nO-1],
+                             pBlob, &aEnt[aNew[g]+nN-1]) ){
+          nO--;
+          nN--;
+        }
+        nMax = nO>nN ? nO : nN;
         for(i=0; i<nMax && rc==SQLITE_OK; i++){
           const RecMapEnt *pO = i<nO ? &pOld->aEnt[aOld[g]+i] : 0;
           const RecMapEnt *pN = i<nN ? &aEnt[aNew[g]+i] : 0;
