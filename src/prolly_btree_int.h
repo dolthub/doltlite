@@ -685,7 +685,14 @@ static inline void removeTable(Btree *p, Pgno iTable){
   btreeClearTableTrustedClean(p, iTable);
   catRemove(&p->cat, iTable);
 }
-void clearMergeCursorState(BtCursor *pCur);
+static SQLITE_INLINE void clearMergeCursorState(BtCursor *pCur){
+  pCur->mmIdx = -1; pCur->mmPhysIdx = -1;
+  pCur->mmActive = 0; pCur->mmPhysActive = 0;
+  pCur->mmExactMiss = 0; pCur->mmMissHashSlot = -1;
+  pCur->deferredTreeSeek = 0; pCur->deferredMergedSeek = 0;
+  pCur->mergeSrc = MERGE_SRC_TREE; pCur->mergeStepDir = 0;
+  pCur->curFlags &= ~BTCF_AtLast;
+}
 
 static SQLITE_INLINE void tableEntryBumpFlushEpoch(struct TableEntry *pTE){
   if( pTE ){

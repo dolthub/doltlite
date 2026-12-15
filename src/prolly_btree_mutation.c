@@ -27,15 +27,6 @@ int applyMutMapToTableRoot(BtShared *pBt, struct TableEntry *pTE, ProllyMutMap *
   return SQLITE_OK;
 }
 
-void clearMergeCursorState(BtCursor *pCur){
-  pCur->mmIdx = -1; pCur->mmPhysIdx = -1;
-  pCur->mmActive = 0; pCur->mmPhysActive = 0;
-  pCur->mmExactMiss = 0; pCur->mmMissHashSlot = -1;
-  pCur->deferredTreeSeek = 0; pCur->deferredMergedSeek = 0;
-  pCur->mergeSrc = MERGE_SRC_TREE; pCur->mergeStepDir = 0;
-  pCur->curFlags &= ~BTCF_AtLast;
-}
-
 int currentMutMapEntry(BtCursor *pCur, ProllyMutMapEntry **ppEntry){
   assert( pCur!=0 && pCur->mmActive && pCur->pMutMap!=0 );
   if( pCur->mmPhysActive ){
