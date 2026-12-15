@@ -4954,6 +4954,7 @@ vacuum vacuum-7.6 class=intentional issue=1840  # PRAGMA auto_vacuum reads back 
 # in-progress-statement VACUUM error path all diverge.
 vacuum2 vacuum2-2.1 class=intentional  # hexio read of page-1 change counter (offset 24) — no stock header in a chunk file
 vacuum2 vacuum2-2.2 class=intentional  # same header-poke arithmetic
+vacuum2 vacuum2-3.1 class=intentional issue=2493  # file size / page_size expectation
 vacuum2 vacuum2-3.3 class=intentional issue=2493  # file size / page_size expectation
 vacuum2 vacuum2-3.13 class=intentional issue=2493  # file size / page_size expectation
 vacuum2 vacuum2-4.2 class=intentional issue=2493  # auto_vacuum reads back 0 (no-op, not persisted)

@@ -74,8 +74,8 @@ SELECT dolt_gc();" > /dev/null 2>&1
 
 # A table's number comes from its name and is no bound on the page count,
 # nor the page count on it: the schema loads whatever the count is.
-out=$(dltest_query "$DB" "SELECT ((SELECT max(rootpage) FROM sqlite_master) > (SELECT * FROM pragma_page_count)) || '|' || (SELECT count(*) FROM sqlite_master WHERE rootpage>0) || '|' || (SELECT * FROM pragma_integrity_check);" 2>&1 | tr -d '\n')
-dltest_assert_equal "pc_gc_schema_loads_past_page_count" "$out" "1|$(dltest_query "$DB" "SELECT count(*) FROM sqlite_master WHERE rootpage>0;" 2>&1 | tr -d '\n')|ok"
+out=$(dltest_query "$DB" "SELECT ((SELECT max(rootpage) FROM sqlite_master) > (SELECT * FROM pragma_page_count)) || '|' || (SELECT count(*) FROM sqlite_master WHERE rootpage>0) || '|' || (SELECT * FROM pragma_integrity_check);" 2>&1 | tr -d '\r\n')
+dltest_assert_equal "pc_gc_schema_loads_past_page_count" "$out" "1|$(dltest_query "$DB" "SELECT count(*) FROM sqlite_master WHERE rootpage>0;" 2>&1 | tr -d '\r\n')|ok"
 db_rm "$DB"
 
 dltest_finish
