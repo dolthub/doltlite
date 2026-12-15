@@ -3,7 +3,9 @@
 import argparse
 import csv
 import pathlib
+import re
 import statistics
+import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -16,6 +18,13 @@ SYSBENCH_INDIVIDUAL_LIMIT = 1.65
 SYSBENCH_AVERAGE_LIMIT = 0.75
 SYSBENCH_AC_WRITE_INDIVIDUAL_LIMIT = 2.65
 SYSBENCH_AC_WRITE_AVERAGE_LIMIT = 2.15
+INMEM_DRIFT_SECTIONS = (("Reads", "mem_reads"), ("Writes", "mem_writes"))
+DRIFT_WINDOW_DEFAULT = 14
+DRIFT_MIN_HISTORY = 5
+DRIFT_SECTION_LIMIT = 0.08
+DRIFT_SECTION_MIN_DELTA = 0.03
+DRIFT_WORKLOAD_LIMIT = 0.15
+DRIFT_WORKLOAD_MIN_DELTA = 0.08
 SQL_SUMMARY_GROUPS = (
     ("In-memory", (("Reads", "mem_reads"), ("Writes", "mem_writes"))),
     (
@@ -69,6 +78,38 @@ class Suite:
     samples: dict
     status: int
     duration_seconds: int
+
+
+@dataclass(frozen=True)
+class HistorySnapshot:
+    sections: dict
+    workloads: dict
+
+
+@dataclass(frozen=True)
+class DriftMetric:
+    kind: str
+    section: str
+    label: str
+    baseline: object
+    current: float
+    delta: object
+    drift_pct: object
+    history_count: int
+    status: str
+
+
+@dataclass(frozen=True)
+class DriftSummary:
+    window: int
+    history_count: int
+    min_history: int
+    enforced: bool
+    passed: bool
+    sections: tuple
+    workloads: tuple
+    breached_workloads: tuple
+    worst_workload: object
 
 
 def read_integer(path, description):
@@ -342,11 +383,372 @@ def section_passes(suites, section):
     return True
 
 
-def report_passes(suites, remote=None, remote_scale=None, speedtest1=None):
+def split_markdown_row(line):
+    stripped = line.strip()
+    if not stripped.startswith("|") or not stripped.endswith("|"):
+        return None
+    return [cell.strip() for cell in stripped[1:-1].split("|")]
+
+
+def parse_formatted_time_us(text):
+    text = text.strip()
+    if text.endswith("µs"):
+        return float(text[:-2])
+    if text.endswith("ms"):
+        return float(text[:-2]) * 1_000.0
+    if text.endswith("s"):
+        return float(text[:-1]) * 1_000_000.0
+    return None
+
+
+def parse_ratio_multiple(text):
+    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)×", text.strip())
+    if not match:
+        return None
+    return float(match.group(1))
+
+
+def parse_paired_ratio_cell(text):
+    match = re.search(r"\(paired\s+([0-9]+(?:\.[0-9]+)?)×\)", text)
+    if not match:
+        return None
+    return float(match.group(1))
+
+
+def parse_history_report(markdown):
+    lines = markdown.splitlines()
+    sections = {}
+    inmem_index = None
+    for index, line in enumerate(lines):
+        if line.strip() == "### In-memory":
+            inmem_index = index
+            break
+    if inmem_index is None:
+        return None
+
+    table_index = inmem_index + 1
+    while table_index < len(lines) and not lines[table_index].strip():
+        table_index += 1
+    if table_index + 2 >= len(lines):
+        return None
+
+    headers = split_markdown_row(lines[table_index])
+    if not headers or "Operation" not in headers or "Mean multiple" not in headers:
+        # Legacy reports before `Mean multiple` used summed-time ratios, which
+        # are not comparable to unweighted workload means.
+        return None
+    operation_col = headers.index("Operation")
+    multiple_col = headers.index("Mean multiple")
+
+    label_to_section = dict(INMEM_DRIFT_SECTIONS)
+    row_index = table_index + 2
+    while row_index < len(lines) and lines[row_index].lstrip().startswith("|"):
+        cells = split_markdown_row(lines[row_index])
+        if cells and len(cells) > max(operation_col, multiple_col):
+            section = label_to_section.get(cells[operation_col])
+            ratio = parse_ratio_multiple(cells[multiple_col])
+            if section is not None and ratio is not None and ratio > 0:
+                sections[section] = ratio
+        row_index += 1
+
+    if set(sections) != {section for _, section in INMEM_DRIFT_SECTIONS}:
+        return None
+
+    per_suite_workloads = {}
+    current_suite = None
+    in_table = False
+    valid_suites = set(SYSBENCH_SUITES)
+    valid_sections = {section for _, section in INMEM_DRIFT_SECTIONS}
+    for line in lines:
+        stripped = line.strip()
+        summary_match = re.match(
+            r"^<summary>(\w+) workload details</summary>$", stripped
+        )
+        if summary_match:
+            suite_name = summary_match.group(1)
+            current_suite = suite_name if suite_name in valid_suites else None
+            in_table = False
+            continue
+        if stripped == "</details>":
+            current_suite = None
+            in_table = False
+            continue
+        if current_suite is None:
+            continue
+        if stripped.startswith("| Section | Workload |"):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if stripped.startswith("|---"):
+            continue
+        if not stripped.startswith("|"):
+            in_table = False
+            continue
+        cells = split_markdown_row(line)
+        if not cells or len(cells) < 5 or cells[0] not in valid_sections:
+            continue
+        section = cells[0]
+        workload = cells[1].strip("`")
+        if not workload:
+            continue
+        paired = parse_paired_ratio_cell(cells[4])
+        if paired is not None and paired > 0:
+            ratio = paired
+        else:
+            try:
+                sqlite_us = parse_formatted_time_us(cells[2])
+                doltlite_us = parse_formatted_time_us(cells[3])
+            except ValueError:
+                continue
+            if sqlite_us is None or doltlite_us is None or sqlite_us <= 0:
+                continue
+            ratio = doltlite_us / sqlite_us
+        per_suite_workloads.setdefault((section, workload), {})[
+            current_suite
+        ] = ratio
+
+    workloads = {}
+    for key, suite_ratios in per_suite_workloads.items():
+        if len(suite_ratios) == len(SYSBENCH_SUITES):
+            workloads[key] = statistics.mean(
+                suite_ratios[name] for name in SYSBENCH_SUITES
+            )
+
+    return HistorySnapshot(sections=sections, workloads=workloads)
+
+
+def load_history_files(paths, window=DRIFT_WINDOW_DEFAULT):
+    snapshots = []
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"unable to read history report: {path}") from exc
+        snapshot = parse_history_report(text)
+        if snapshot is not None:
+            snapshots.append(snapshot)
+            if len(snapshots) >= window:
+                break
+    return tuple(snapshots)
+
+
+def load_history_from_git(
+    git_dir,
+    ref="HEAD",
+    report_path="performance-report.md",
+    window=DRIFT_WINDOW_DEFAULT,
+):
+    max_commits = max(window * 3, window + 10)
+    log = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(git_dir),
+            "log",
+            "--format=%H",
+            "-n",
+            str(max_commits),
+            ref,
+            "--",
+            report_path,
+        ],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if log.returncode != 0:
+        return ()
+
+    snapshots = []
+    for commit in log.stdout.splitlines():
+        commit = commit.strip()
+        if not commit:
+            continue
+        show = subprocess.run(
+            ["git", "-C", str(git_dir), "show", f"{commit}:{report_path}"],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if show.returncode != 0:
+            continue
+        snapshot = parse_history_report(show.stdout)
+        if snapshot is not None:
+            snapshots.append(snapshot)
+            if len(snapshots) >= window:
+                break
+    return tuple(snapshots)
+
+
+def lower_quartile(values):
+    ordered = sorted(values)
+    return ordered[len(ordered) // 4]
+
+
+def current_inmem_workload_ratios(sysbench_suites):
+    by_key = {}
+    valid_sections = {section for _, section in INMEM_DRIFT_SECTIONS}
+    for suite in sysbench_suites:
+        for result in suite.results:
+            if result.section not in valid_sections:
+                continue
+            ratio = paired_ratio(suite, result)
+            if ratio is None:
+                ratio = result.candidate_us / result.baseline_us
+            by_key.setdefault((result.section, result.test), {})[
+                suite.name
+            ] = ratio
+    averages = {}
+    for key, suite_ratios in by_key.items():
+        if len(suite_ratios) == len(SYSBENCH_SUITES):
+            averages[key] = statistics.mean(
+                suite_ratios[name] for name in SYSBENCH_SUITES
+            )
+    return averages
+
+
+def build_drift_metric(
+    kind,
+    section,
+    label,
+    current,
+    history_values,
+    min_history,
+    rel_limit,
+    min_delta,
+):
+    if len(history_values) < min_history:
+        return DriftMetric(
+            kind=kind,
+            section=section,
+            label=label,
+            baseline=None,
+            current=current,
+            delta=None,
+            drift_pct=None,
+            history_count=len(history_values),
+            status="SKIP",
+        )
+    baseline = lower_quartile(history_values)
+    delta = current - baseline
+    rel_drift = delta / baseline if baseline > 0 else 0.0
+    failed = rel_drift > rel_limit and delta >= min_delta
+    return DriftMetric(
+        kind=kind,
+        section=section,
+        label=label,
+        baseline=baseline,
+        current=current,
+        delta=delta,
+        drift_pct=rel_drift * 100.0,
+        history_count=len(history_values),
+        status="FAIL" if failed else "PASS",
+    )
+
+
+def evaluate_inmem_drift(
+    suites,
+    history,
+    window=DRIFT_WINDOW_DEFAULT,
+    min_history=DRIFT_MIN_HISTORY,
+):
+    snapshots = tuple(history[:window])
+    by_name = {suite.name: suite for suite in suites}
+    sysbench_suites = tuple(by_name[name] for name in SYSBENCH_SUITES)
+
+    section_metrics = []
+    for label, section in INMEM_DRIFT_SECTIONS:
+        results = section_results(sysbench_suites, section)
+        if not results:
+            raise ValueError(f"missing results for section: {section}")
+        current = mean_paired_ratio(results)
+        hist_values = [
+            snap.sections[section]
+            for snap in snapshots
+            if section in snap.sections
+        ]
+        section_metrics.append(
+            build_drift_metric(
+                kind="section",
+                section=section,
+                label=label,
+                current=current,
+                history_values=hist_values,
+                min_history=min_history,
+                rel_limit=DRIFT_SECTION_LIMIT,
+                min_delta=DRIFT_SECTION_MIN_DELTA,
+            )
+        )
+
+    workload_averages = current_inmem_workload_ratios(sysbench_suites)
+    workload_metrics = []
+    for (section, workload), current in sorted(workload_averages.items()):
+        hist_values = [
+            snap.workloads[(section, workload)]
+            for snap in snapshots
+            if (section, workload) in snap.workloads
+        ]
+        workload_metrics.append(
+            build_drift_metric(
+                kind="workload",
+                section=section,
+                label=workload,
+                current=current,
+                history_values=hist_values,
+                min_history=min_history,
+                rel_limit=DRIFT_WORKLOAD_LIMIT,
+                min_delta=DRIFT_WORKLOAD_MIN_DELTA,
+            )
+        )
+
+    enforced = len(snapshots) >= min_history
+    breached_workloads = tuple(
+        sorted(
+            (m for m in workload_metrics if m.status == "FAIL"),
+            key=lambda m: (-m.drift_pct, -m.delta, m.section, m.label),
+        )
+    )
+    evaluated_workloads = [m for m in workload_metrics if m.status != "SKIP"]
+    worst_workload = (
+        max(
+            evaluated_workloads,
+            key=lambda m: (m.status == "FAIL", m.drift_pct, m.delta),
+        )
+        if evaluated_workloads
+        else None
+    )
+    passed = True
+    if enforced:
+        passed = (
+            all(m.status != "FAIL" for m in section_metrics)
+            and not breached_workloads
+        )
+
+    return DriftSummary(
+        window=window,
+        history_count=len(snapshots),
+        min_history=min_history,
+        enforced=enforced,
+        passed=passed,
+        sections=tuple(section_metrics),
+        workloads=tuple(workload_metrics),
+        breached_workloads=breached_workloads,
+        worst_workload=worst_workload,
+    )
+
+
+def report_passes(
+    suites, remote=None, remote_scale=None, speedtest1=None, drift=None
+):
     if any(result is not None and not remote_perf.gates_pass(result)
            for result in (remote, remote_scale)):
         return False
     if speedtest1 is not None and speedtest1.status != 0:
+        return False
+    if drift is not None and not drift.passed:
         return False
     if any(suite.status != 0 for suite in suites):
         return False
@@ -514,6 +916,65 @@ def render_speedtest1(suite):
     return lines
 
 
+def format_drift_cell(metric):
+    return f"{metric.drift_pct:+.1f}% ({metric.delta:+.2f}×)"
+
+
+def render_inmem_drift(drift):
+    lines = [
+        f"### Rolling {drift.window}-day in-memory drift",
+        "",
+    ]
+    if not drift.enforced:
+        lines.extend(
+            [
+                f"Insufficient rolling baseline history ({drift.history_count} "
+                f"of {drift.min_history} required prior `Mean multiple` reports); "
+                "drift gate skipped.",
+                "",
+            ]
+        )
+        return lines
+
+    lines.extend(
+        [
+            "Compares today's in-memory paired ratios against the lower "
+            f"quartile (25th percentile) of the last {drift.history_count} "
+            "nightly reports. Section averages fail above "
+            f"+{DRIFT_SECTION_LIMIT * 100:.0f}% (and "
+            f"+{DRIFT_SECTION_MIN_DELTA:.2f}×); 4-suite workload averages "
+            f"fail above +{DRIFT_WORKLOAD_LIMIT * 100:.0f}% (and "
+            f"+{DRIFT_WORKLOAD_MIN_DELTA:.2f}×).",
+            "",
+            "| Scope | Baseline (p25) | Current | Drift | Result |",
+            "|---|---:|---:|---:|---|",
+        ]
+    )
+    for metric in drift.sections:
+        lines.append(
+            f"| In-memory {metric.label} | {metric.baseline:.2f}× | "
+            f"{metric.current:.2f}× | {format_drift_cell(metric)} | "
+            f"**{metric.status}** |"
+        )
+    if drift.breached_workloads:
+        for metric in drift.breached_workloads:
+            lines.append(
+                f"| Workload `{escape_markdown(metric.label)}` "
+                f"({escape_markdown(metric.section)}) | "
+                f"{metric.baseline:.2f}× | {metric.current:.2f}× | "
+                f"{format_drift_cell(metric)} | **{metric.status}** |"
+            )
+    elif drift.worst_workload is not None:
+        metric = drift.worst_workload
+        lines.append(
+            f"| Worst workload (`{escape_markdown(metric.label)}`) | "
+            f"{metric.baseline:.2f}× | {metric.current:.2f}× | "
+            f"{format_drift_cell(metric)} | **{metric.status}** |"
+        )
+    lines.append("")
+    return lines
+
+
 def render_report(
     suites,
     commit,
@@ -523,10 +984,11 @@ def render_report(
     remote=None,
     remote_scale=None,
     speedtest1=None,
+    drift=None,
 ):
     overall = (
         "PASS"
-        if report_passes(suites, remote, remote_scale, speedtest1)
+        if report_passes(suites, remote, remote_scale, speedtest1, drift=drift)
         else "FAIL"
     )
     by_name = {suite.name: suite for suite in suites}
@@ -571,6 +1033,8 @@ def render_report(
             "",
         ]
     )
+    if drift is not None:
+        lines.extend(render_inmem_drift(drift))
     lines.extend(render_key_shape_breakdown(sysbench_suites))
     if speedtest1 is not None:
         lines.extend(render_speedtest1(speedtest1))
@@ -610,6 +1074,15 @@ def parse_args(argv):
     parser.add_argument("--remote-gates", action="store_true")
     parser.add_argument("--remote-scale-results-dir", type=pathlib.Path)
     parser.add_argument("--speedtest1-results-dir", type=pathlib.Path)
+    parser.add_argument("--history-git-dir", type=pathlib.Path)
+    parser.add_argument("--history-git-ref", default="HEAD")
+    parser.add_argument(
+        "--history-report-path", default="performance-report.md"
+    )
+    parser.add_argument("--history-files", nargs="*", type=pathlib.Path)
+    parser.add_argument(
+        "--baseline-window", type=int, default=DRIFT_WINDOW_DEFAULT
+    )
     parser.add_argument("--commit", required=True)
     parser.add_argument("--run-url", required=True)
     parser.add_argument("--generated-at", required=True)
@@ -621,6 +1094,12 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.remote_gates and args.remote_results_dir is None:
         parser.error("--remote-gates requires --remote-results-dir")
+    if args.history_git_dir is not None and args.history_files is not None:
+        parser.error(
+            "--history-git-dir and --history-files are mutually exclusive"
+        )
+    if args.baseline_window < 1:
+        parser.error("--baseline-window must be at least 1")
     return args
 
 
@@ -669,6 +1148,24 @@ def main(argv=None):
         speedtest1 = None
         if args.speedtest1_results_dir is not None:
             speedtest1 = load_suite(args.speedtest1_results_dir, "speedtest1")
+        drift = None
+        if args.history_files is not None:
+            history = load_history_files(
+                args.history_files, window=args.baseline_window
+            )
+            drift = evaluate_inmem_drift(
+                suites, history, window=args.baseline_window
+            )
+        elif args.history_git_dir is not None:
+            history = load_history_from_git(
+                args.history_git_dir,
+                ref=args.history_git_ref,
+                report_path=args.history_report_path,
+                window=args.baseline_window,
+            )
+            drift = evaluate_inmem_drift(
+                suites, history, window=args.baseline_window
+            )
         report = render_report(
             suites,
             args.commit,
@@ -678,12 +1175,15 @@ def main(argv=None):
             remote,
             remote_scale,
             speedtest1=speedtest1,
+            drift=drift,
         )
         args.output.write_text(report, encoding="utf-8")
         if args.result_output is not None:
             result = (
                 "PASS"
-                if report_passes(suites, remote, remote_scale, speedtest1)
+                if report_passes(
+                    suites, remote, remote_scale, speedtest1, drift=drift
+                )
                 else "FAIL"
             )
             args.result_output.write_text(f"{result}\n", encoding="utf-8")

@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 
@@ -800,6 +801,626 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Nightly result: **FAIL**", report)
         self.assertEqual(result, "FAIL\n")
+
+    def render_history_report(
+        self,
+        reads_multiple,
+        writes_multiple,
+        mem_reads_workloads=None,
+        mem_writes_workloads=None,
+    ):
+        lines = [
+            "# DoltLite Performance Report",
+            "",
+            "## SQL workload summary",
+            "",
+            "### In-memory",
+            "",
+            "| Operation | Mean multiple | Paired-ratio noise | Result |",
+            "|---|---:|---:|---|",
+            f"| Reads | {reads_multiple:.2f}× | 1.2% | **PASS** |",
+            f"| Writes | {writes_multiple:.2f}× | 1.1% | **PASS** |",
+            "",
+            "### File-backed",
+            "",
+            "| Operation | Mean multiple | Paired-ratio noise | Result |",
+            "|---|---:|---:|---|",
+            "| Reads | 0.45× | 1.5% | **PASS** |",
+            "| Writes | 0.65× | 2.0% | **PASS** |",
+            "| Autocommit writes | 1.50× | 2.5% | **PASS** |",
+            "",
+        ]
+        if mem_reads_workloads or mem_writes_workloads:
+            lines.append("<details>")
+            lines.append(
+                "<summary>Key-shape and individual-workload breakdown</summary>"
+            )
+            lines.append("")
+            for suite_name in nightly_report.SYSBENCH_SUITES:
+                lines.extend(
+                    [
+                        "<details>",
+                        f"<summary>{suite_name} workload details</summary>",
+                        "",
+                        "| Section | Workload | SQLite median | DoltLite median | "
+                        "Ratio | Paired-ratio noise | Result |",
+                        "|---|---|---:|---:|---:|---:|---|",
+                    ]
+                )
+                for wl, (base_us, cand_us) in (
+                    mem_reads_workloads or {}
+                ).items():
+                    ratio = cand_us / base_us
+                    lines.append(
+                        f"| mem_reads | `{wl}` | "
+                        f"{nightly_report.format_time(base_us)} | "
+                        f"{nightly_report.format_time(cand_us)} | "
+                        f"{ratio:.1f}× | 1.0% | PASS |"
+                    )
+                for wl, (base_us, cand_us) in (
+                    mem_writes_workloads or {}
+                ).items():
+                    ratio = cand_us / base_us
+                    lines.append(
+                        f"| mem_writes | `{wl}` | "
+                        f"{nightly_report.format_time(base_us)} | "
+                        f"{nightly_report.format_time(cand_us)} | "
+                        f"{ratio:.1f}× | 1.0% | PASS |"
+                    )
+                lines.extend(["", "</details>", ""])
+            lines.extend(["</details>", ""])
+        return "\n".join(lines)
+
+    def write_history_series(self, directory, reports):
+        paths = []
+        for idx, text in enumerate(reports):
+            path = directory / f"history-{idx:02d}.md"
+            path.write_text(text, encoding="utf-8")
+            paths.append(path)
+        return paths
+
+    def write_multi_workload_suites(
+        self, directory, mem_reads_map, mem_writes_map
+    ):
+        self.write_suite(directory, "vc")
+        for suite_name in nightly_report.SYSBENCH_SUITES:
+            result_rows = []
+            sample_rows = []
+            for wl, (base_us, cand_us) in mem_reads_map.items():
+                result_rows.append(f"mem_reads\t{wl}\t{base_us}\t{cand_us}")
+                for run in (1, 2, 3):
+                    sample_rows.append(
+                        ("mem_reads", wl, run, base_us, cand_us)
+                    )
+            for wl, (base_us, cand_us) in mem_writes_map.items():
+                result_rows.append(f"mem_writes\t{wl}\t{base_us}\t{cand_us}")
+                for run in (1, 2, 3):
+                    sample_rows.append(
+                        ("mem_writes", wl, run, base_us, cand_us)
+                    )
+            for section, wl, base_us, cand_us in (
+                ("file_reads", "point", 200, 100),
+                ("file_writes", "insert", 200, 120),
+                ("ac_reads", "point", 200, 110),
+                ("ac_writes", "insert_ac", 100, 150),
+            ):
+                result_rows.append(f"{section}\t{wl}\t{base_us}\t{cand_us}")
+                for run in (1, 2, 3):
+                    sample_rows.append((section, wl, run, base_us, cand_us))
+            (directory / f"{suite_name}.tsv").write_text(
+                "\n".join(result_rows) + "\n", encoding="utf-8"
+            )
+            with (directory / f"{suite_name}-samples.tsv").open(
+                "w", encoding="utf-8"
+            ) as handle:
+                handle.write(
+                    "section\ttest\trun\tbaseline_us\tcandidate_us\n"
+                )
+                for row in sample_rows:
+                    handle.write(
+                        "\t".join(str(value) for value in row) + "\n"
+                    )
+            (directory / f"{suite_name}.status").write_text(
+                "0\n", encoding="utf-8"
+            )
+            (directory / f"{suite_name}.duration").write_text(
+                "120\n", encoding="utf-8"
+            )
+
+    def test_drift_degrades_gracefully_with_no_history_or_shallow_clone(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            self.write_all_suites(directory)
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+
+            # Empty --history-files
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--history-files",
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-14 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(result_output.read_text(encoding="utf-8"), "PASS\n")
+            text = output.read_text(encoding="utf-8")
+            self.assertIn("### Rolling 14-day in-memory drift", text)
+            self.assertIn(
+                "Insufficient rolling baseline history (0 of 5 required",
+                text,
+            )
+
+            # Non-git directory / shallow clone with 2 commits
+            repo = directory / "shallow-repo"
+            repo.mkdir()
+            subprocess.run(
+                ["git", "init", "-q"], cwd=repo, check=True
+            )
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.test"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test"],
+                cwd=repo,
+                check=True,
+            )
+            for idx in range(2):
+                (repo / "performance-report.md").write_text(
+                    self.render_history_report(0.50 + idx * 0.01, 0.70),
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    ["git", "add", "performance-report.md"],
+                    cwd=repo,
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "commit",
+                        "-q",
+                        "-m",
+                        f"Update nightly performance report (2026-12-0{idx + 1})",
+                    ],
+                    cwd=repo,
+                    check=True,
+                )
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--history-git-dir",
+                    str(repo),
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-14 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(result_output.read_text(encoding="utf-8"), "PASS\n")
+            text = output.read_text(encoding="utf-8")
+            self.assertIn(
+                "Insufficient rolling baseline history (2 of 5 required",
+                text,
+            )
+
+    def test_drift_skips_legacy_format_before_mean_multiple(self):
+        legacy = """# DoltLite Performance Report
+
+## SQL workload summary
+
+### In-memory
+
+| Operation | SQLite median total | DoltLite median total | Ratio | Paired-ratio noise | Result |
+|---|---:|---:|---:|---:|---|
+| Reads | 10s | 2s | 0.2× | 1.4% | **PASS** |
+| Writes | 2s | 1s | 0.5× | 1.2% | **PASS** |
+"""
+        self.assertIsNone(nightly_report.parse_history_report(legacy))
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            self.write_all_suites(directory)
+            # 10 legacy reports with tiny 0.2x ratio would falsely trigger FAIL
+            # if parsed as Mean multiple; skipping them degrades gracefully.
+            history_paths = self.write_history_series(directory, [legacy] * 10)
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--history-files",
+                    *[str(p) for p in history_paths],
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-14 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(result_output.read_text(encoding="utf-8"), "PASS\n")
+            self.assertIn(
+                "Insufficient rolling baseline history (0 of 5 required",
+                output.read_text(encoding="utf-8"),
+            )
+
+    def test_drift_passes_and_preserves_release_summary_parsing(self):
+        summary_path = (
+            pathlib.Path(__file__).parents[1]
+            / "tool"
+            / "release-performance-summary.py"
+        )
+        summary_spec = importlib.util.spec_from_file_location(
+            "release_performance_summary_check", summary_path
+        )
+        release_summary = importlib.util.module_from_spec(summary_spec)
+        summary_spec.loader.exec_module(release_summary)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            self.write_all_suites(directory)
+            history_reports = [
+                self.render_history_report(
+                    0.50,
+                    0.70,
+                    mem_reads_workloads={"point": (10000, 5000)},
+                    mem_writes_workloads={"insert": (10000, 7000)},
+                )
+                for _ in range(14)
+            ]
+            history_paths = self.write_history_series(
+                directory, history_reports
+            )
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--history-files",
+                    *[str(p) for p in history_paths],
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-14 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            report = output.read_text(encoding="utf-8")
+            result = result_output.read_text(encoding="utf-8")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result, "PASS\n")
+        self.assertIn("Nightly result: **PASS**", report)
+        self.assertIn("### Rolling 14-day in-memory drift", report)
+        self.assertIn(
+            "| In-memory Reads | 0.50× | 0.50× | +0.0% (+0.00×) | **PASS** |",
+            report,
+        )
+        self.assertIn(
+            "| In-memory Writes | 0.70× | 0.70× | +0.0% (+0.00×) | **PASS** |",
+            report,
+        )
+        self.assertIn("| Worst workload (`", report)
+        self.assertFalse(
+            any(line.endswith((" ", "\t")) for line in report.splitlines())
+        )
+        parsed = release_summary.render_summary(report)
+        self.assertIn("| Reads | 0.50× |", parsed)
+        self.assertIn("| Writes | 0.70× |", parsed)
+
+    def test_drift_fails_on_section_drift_below_absolute_ceiling(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            # Current mem_reads=0.56x (well below 0.75x ceiling), baseline=0.50x (+12%, +0.06x).
+            self.write_multi_workload_suites(
+                directory,
+                mem_reads_map={
+                    "point": (10000, 5600),
+                    "range": (10000, 5600),
+                },
+                mem_writes_map={"insert": (10000, 6800)},
+            )
+            history_reports = [
+                self.render_history_report(
+                    0.50,
+                    0.68,
+                    mem_reads_workloads={
+                        "point": (10000, 5000),
+                        "range": (10000, 5000),
+                    },
+                    mem_writes_workloads={"insert": (10000, 6800)},
+                )
+                for _ in range(14)
+            ]
+            history_paths = self.write_history_series(
+                directory, history_reports
+            )
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--history-files",
+                    *[str(p) for p in history_paths],
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-14 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            report = output.read_text(encoding="utf-8")
+            result = result_output.read_text(encoding="utf-8")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result, "FAIL\n")
+        self.assertIn("Nightly result: **FAIL**", report)
+        self.assertIn(
+            "| In-memory Reads | 0.50× | 0.56× | +12.0% (+0.06×) | **FAIL** |",
+            report,
+        )
+        self.assertIn(
+            "| In-memory Writes | 0.68× | 0.68× | +0.0% (+0.00×) | **PASS** |",
+            report,
+        )
+
+    def test_drift_fails_on_single_workload_regression_when_section_passes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            # 4 read workloads: 3 flat at 0.50x, covering_index_scan regresses 0.50x -> 0.62x (+24%, +0.12x).
+            # Section mean moves 0.50x -> 0.53x (+6%, PASS), but workload gate catches it!
+            self.write_multi_workload_suites(
+                directory,
+                mem_reads_map={
+                    "point": (10000, 5000),
+                    "range": (10000, 5000),
+                    "scan": (10000, 5000),
+                    "covering_index_scan": (10000, 6200),
+                },
+                mem_writes_map={"oltp_bulk_insert": (10000, 6500)},
+            )
+            history_reports = [
+                self.render_history_report(
+                    0.50,
+                    0.65,
+                    mem_reads_workloads={
+                        "point": (10000, 5000),
+                        "range": (10000, 5000),
+                        "scan": (10000, 5000),
+                        "covering_index_scan": (10000, 5000),
+                    },
+                    mem_writes_workloads={"oltp_bulk_insert": (10000, 6500)},
+                )
+                for _ in range(14)
+            ]
+            history_paths = self.write_history_series(
+                directory, history_reports
+            )
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--history-files",
+                    *[str(p) for p in history_paths],
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-14 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            report = output.read_text(encoding="utf-8")
+            result = result_output.read_text(encoding="utf-8")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result, "FAIL\n")
+        self.assertIn("Nightly result: **FAIL**", report)
+        self.assertIn(
+            "| In-memory Reads | 0.50× | 0.53× | +6.0% (+0.03×) | **PASS** |",
+            report,
+        )
+        self.assertIn(
+            "| Workload `covering_index_scan` (mem_reads) | "
+            "0.50× | 0.62× | +24.0% (+0.12×) | **FAIL** |",
+            report,
+        )
+
+    def test_drift_noise_immunity_outliers_and_small_ratio_guard(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            # Fast workload table_scan jitters 0.15x -> 0.18x (+20%, but only +0.03x < +0.08x).
+            # Normal workload point is 0.51x (+2% above 0.50x p25 despite 2 lucky 0.30x days).
+            self.write_multi_workload_suites(
+                directory,
+                mem_reads_map={
+                    "point": (10000, 5100),
+                    "table_scan": (100000, 18000),
+                },
+                mem_writes_map={"insert": (10000, 6600)},
+            )
+            # 2 lucky low outlier days + 12 normal days -> p25 (index 3 of 14) ignores the 2 outliers!
+            history_reports = [
+                self.render_history_report(
+                    0.20,
+                    0.40,
+                    mem_reads_workloads={
+                        "point": (10000, 3000),
+                        "table_scan": (100000, 10000),
+                    },
+                    mem_writes_workloads={"insert": (10000, 4000)},
+                )
+                for _ in range(2)
+            ] + [
+                self.render_history_report(
+                    0.33,
+                    0.65,
+                    mem_reads_workloads={
+                        "point": (10000, 5000),
+                        "table_scan": (100000, 15000),
+                    },
+                    mem_writes_workloads={"insert": (10000, 6500)},
+                )
+                for _ in range(12)
+            ]
+            history_paths = self.write_history_series(
+                directory, history_reports
+            )
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--history-files",
+                    *[str(p) for p in history_paths],
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-14 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            report = output.read_text(encoding="utf-8")
+            result = result_output.read_text(encoding="utf-8")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result, "PASS\n")
+        self.assertIn("Nightly result: **PASS**", report)
+        self.assertIn(
+            "| Worst workload (`table_scan`) | 0.15× | 0.18× | "
+            "+20.0% (+0.03×) | **PASS** |",
+            report,
+        )
+
+    def test_drift_loads_from_git_history_and_workflow_wires_fetch_depth(self):
+        repository = pathlib.Path(__file__).parent.parent
+        workflow = (
+            repository / ".github" / "workflows" / "nightly-performance.yml"
+        ).read_text(encoding="utf-8")
+        report_job = workflow.split("\n  report:\n", 1)[1]
+        self.assertIn("fetch-depth: 0", report_job)
+        self.assertIn("--history-git-dir .", report_job)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            self.write_multi_workload_suites(
+                directory,
+                mem_reads_map={"point": (10000, 5600)},
+                mem_writes_map={"insert": (10000, 6800)},
+            )
+            repo = directory / "git-history"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.test"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test"], cwd=repo, check=True
+            )
+            for idx in range(6):
+                report_text = (
+                    f"<!-- run {idx} -->\n"
+                    + self.render_history_report(
+                        0.50,
+                        0.68,
+                        mem_reads_workloads={"point": (10000, 5000)},
+                        mem_writes_workloads={"insert": (10000, 6800)},
+                    )
+                )
+                (repo / "performance-report.md").write_text(
+                    report_text,
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    ["git", "add", "performance-report.md"],
+                    cwd=repo,
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "commit",
+                        "-q",
+                        "-m",
+                        f"Update nightly performance report (2026-12-0{idx + 1})",
+                    ],
+                    cwd=repo,
+                    check=True,
+                )
+            output = directory / "performance-report.md"
+            result_output = directory / "performance-report.result"
+            rc = nightly_report.main(
+                [
+                    "--results-dir",
+                    str(directory),
+                    "--history-git-dir",
+                    str(repo),
+                    "--commit",
+                    "abc123",
+                    "--run-url",
+                    "https://example.test/run",
+                    "--generated-at",
+                    "2026-12-14 09:30 UTC",
+                    "--output",
+                    str(output),
+                    "--result-output",
+                    str(result_output),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(result_output.read_text(encoding="utf-8"), "FAIL\n")
+            self.assertIn(
+                "| In-memory Reads | 0.50× | 0.56× | +12.0% (+0.06×) | **FAIL** |",
+                output.read_text(encoding="utf-8"),
+            )
 
 
 if __name__ == "__main__":

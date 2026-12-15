@@ -386,6 +386,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        fetch-depth: 0
         persist-credentials: false
 
     - name: Download nightly measurements
@@ -448,6 +449,7 @@ jobs:
           echo ""
           echo "Ceilings compare this run with SQLite or a fixed latency limit."
           echo "They do not establish a slowdown from a previous DoltLite revision."
+          echo "The rolling 14-day in-memory drift gate compares this run against recent DoltLite nightly reports."
           echo "1 GB remote timings are observational; verification, metrics and command failures block."
           echo ""
         } > "$issue_body"
@@ -499,6 +501,8 @@ jobs:
         python3 test/nightly_performance_report.py \
           "${remote_args[@]}" \
           "${speedtest1_args[@]}" \
+          --history-git-dir . \
+          --history-git-ref "$report_commit" \
           --results-dir nightly-results \
           --commit "$report_commit" \
           --run-url "$run_url" \
@@ -537,7 +541,7 @@ jobs:
           {
             echo "### Performance checks"
             echo ""
-            echo "One or more performance ceilings or file-remote verification checks failed."
+            echo "One or more performance ceilings, rolling in-memory drift gates, or file-remote verification checks failed."
             echo ""
           } >> "$issue_body"
         elif [ "$report_result_value" != "PASS" ]; then
