@@ -501,11 +501,13 @@ int commitPhaseTwoPrepSchemaReload(
 ){
   BtCursor *pC;
   int rc;
-  memcpy(pReload->aMeta, p->aMeta, sizeof(pReload->aMeta));
-  rc = deserializeCatalog(pReload, catData, nCatData);
-  if( rc!=SQLITE_OK ){
-    catFree(&pReload->cat);
-    return rc;
+  if( catData ){
+    memcpy(pReload->aMeta, p->aMeta, sizeof(pReload->aMeta));
+    rc = deserializeCatalog(pReload, catData, nCatData);
+    if( rc!=SQLITE_OK ){
+      catFree(&pReload->cat);
+      return rc;
+    }
   }
   for(pC = pBt->pCursor; pC; pC = pC->pNext){
     if( pC->pBtree==p ){
@@ -534,7 +536,7 @@ static void commitPhaseTwoRemapReaders(Btree *p, Btree *pReload){
         if( pOp->opcode!=OP_OpenRead && pOp->opcode!=OP_ReopenIdx ) continue;
         if( pV->db->aDb[pOp->p3].pBt!=p ) continue;
         pTE = findTable(p, (Pgno)pOp->p2);
-        if( pTE && findTable(pReload, pTE->iCommitTable) ){
+        if( pTE && (!pReload || findTable(pReload, pTE->iCommitTable)) ){
           pOp->p2 = (int)pTE->iCommitTable;
         }else{
           pV->expired = 1;
@@ -555,11 +557,25 @@ static void commitPhaseTwoRemapReaders(Btree *p, Btree *pReload){
     TableEntry *pTE;
     if( pC->pBtree!=p || pC->eState==CURSOR_FAULT ) continue;
     pTE = findTable(p, pC->pgnoRoot);
-    if( pTE && findTable(pReload, pTE->iCommitTable) ){
+    if( pTE && (!pReload || findTable(pReload, pTE->iCommitTable)) ){
       pC->pgnoRoot = pTE->iCommitTable;
     }else{
       faultBtreeCursor(pC, SQLITE_ABORT, 0, 0);
     }
+  }
+}
+static void commitPhaseTwoRefreshSchema(Btree *p, int bRemappedSchema){
+  if( p->db ){
+    if( !bRemappedSchema ){
+      doltliteResetSchemasPreserveExpiry(p->db);
+      /* Next load is this commit's schema refresh, not a peer schema change. */
+      if( p->db->nSchemaLock==0 ){
+        p->bPreserveDeferFks = 1;
+        p->preserveDeferFkCatalog = p->committedCatalogHash;
+      }
+    }
+  }else{
+    invalidateSchema(p);
   }
 }
 void commitPhaseTwoAdoptReloadedCatalog(Btree *p, Btree *pReload, int *pbHaveReload){
@@ -578,18 +594,38 @@ void commitPhaseTwoAdoptReloadedCatalog(Btree *p, Btree *pReload, int *pbHaveRel
     memset(&pReload->cat, 0, sizeof(pReload->cat));
     *pbHaveReload = 0;
   }
-  if( p->db ){
-    if( !bRemappedSchema ){
-      doltliteResetSchemasPreserveExpiry(p->db);
-      /* Next load is this commit's schema refresh, not a peer schema change. */
-      if( p->db->nSchemaLock==0 ){
-        p->bPreserveDeferFks = 1;
-        p->preserveDeferFkCatalog = p->committedCatalogHash;
-      }
-    }
-  }else{
-    invalidateSchema(p);
-  }
+  commitPhaseTwoRefreshSchema(p, bRemappedSchema);
+}
+/* What commitPhaseTwoAdoptReloadedCatalog does, for a record that only added
+** objects: every other entry and number is the one already in memory. */
+static void commitPhaseTwoAdoptAddedCatalog(
+  Btree *p, const u8 *pRec, int nRec, const ProllyHash *pHash
+){
+  Pgno aNewTrusted[BTREE_TRUSTED_CLEAN_MAX];
+  u32 aMeta[16];
+  u32 cookie = catalogRecordCookie(pRec, nRec, pHash);
+  int bRemappedSchema;
+  sqlite3ExpirePreparedStatements(p->db, 1);
+  btreeRemapTrustedCleanForReload(p, 0, aNewTrusted);
+  commitPhaseTwoRemapReaders(p, 0);
+  bRemappedSchema = catalogAddedRemapSchema(p, cookie);
+  catalogAddedRenumber(p);
+  memcpy(p->aTrustedClean, aNewTrusted, sizeof(p->aTrustedClean));
+  memset(aMeta, 0, sizeof(aMeta));
+  aMeta[BTREE_FILE_FORMAT] = 4;
+  aMeta[BTREE_TEXT_ENCODING] = SQLITE_UTF8;
+  aMeta[BTREE_DEFAULT_CACHE_SIZE] = p->aMeta[BTREE_DEFAULT_CACHE_SIZE];
+  aMeta[BTREE_INCR_VACUUM] = p->aMeta[BTREE_INCR_VACUUM];
+  aMeta[BTREE_USER_VERSION] = p->aMeta[BTREE_USER_VERSION];
+  aMeta[BTREE_APPLICATION_ID] = p->aMeta[BTREE_APPLICATION_ID];
+  aMeta[BTREE_SCHEMA_VERSION] = cookie;
+  aMeta[BTREE_LARGEST_ROOT_PAGE] = p->cat.iNextTable - 1;
+  memcpy(p->aMeta, aMeta, sizeof(p->aMeta));
+  p->committedAMeta[BTREE_SCHEMA_VERSION] = cookie;
+#ifdef DOLTLITE_PROLLY_CHECK
+  catalogAddedAdoptCheck(p, pRec, nRec, bRemappedSchema);
+#endif
+  commitPhaseTwoRefreshSchema(p, bRemappedSchema);
 }
 void commitPhaseTwoEndWriteTxn(Btree *p){
   /* Nested VC SQL must release its snapshot for later steps to refresh,
@@ -657,6 +693,7 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   Btree reloadBtree;
   int bReloadSchema = 0;
   int bHaveReloadCatalog = 0;
+  int bAdded = 0;
   memset(&reloadBtree, 0, sizeof(reloadBtree));
   if( p->bJoinedPublish ){
     return btreeCommitJoinedWrite(p, pBt);
@@ -688,13 +725,14 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   /* Schema commits adopt the canonical catalog (live == persisted). */
   bReloadSchema = p->bSchemaChangedTxn;
   if( bReloadSchema ){
+    bAdded = p->aCatalogAdded!=0;
     rc = commitPhaseTwoPrepSchemaReload(
-        p, pBt, catData, nCatData, &reloadBtree);
+        p, pBt, bAdded ? 0 : catData, nCatData, &reloadBtree);
     if( rc!=SQLITE_OK ){
       commitPhaseTwoAbort(p, pBt, &catData, 0, 0, rc);
       return rc;
     }
-    bHaveReloadCatalog = 1;
+    bHaveReloadCatalog = !bAdded;
   }
   /* Nested dolt_* statement commit: leave conflicted chunks pending. */
   if( !prollyHashIsEmpty(&p->vc.conflictsCatalogHash) ){
@@ -722,7 +760,9 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   memcpy(p->committedAMeta, p->aMeta, sizeof(p->committedAMeta));
   btreeMarkWorkingStateChanged(p, 1);
   if( !btreeCommitKeepsTrustedClean(p) ) btreeClearTrustedClean(p);
-  if( bReloadSchema ){
+  if( bAdded ){
+    commitPhaseTwoAdoptAddedCatalog(p, catData, nCatData, &catHash);
+  }else if( bReloadSchema ){
     commitPhaseTwoAdoptReloadedCatalog(
         p, &reloadBtree, &bHaveReloadCatalog);
   }

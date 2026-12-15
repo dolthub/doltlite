@@ -145,6 +145,55 @@ struct CatalogAdd {
 };
 #define CATALOG_ADD_MAX 32
 
+struct CatalogAdded {
+  char *zName;
+  Pgno oldPg;
+  Pgno newPg;
+  Pgno iAddColOffset;
+  u8 bTable;
+};
+
+void btreeClearCatalogAdded(Btree *p){
+  int i;
+  for(i=0; i<p->nCatalogAdded; i++) sqlite3_free(p->aCatalogAdded[i].zName);
+  sqlite3_free(p->aCatalogAdded);
+  p->aCatalogAdded = 0;
+  p->nCatalogAdded = 0;
+}
+
+/* Keeps what the commit needs to adopt the record in place, and takes the
+** names from aAdd. */
+static int catalogAddedRemember(
+  Btree *p, CatalogAdd *aAdd, int nAdd, const struct TableEntry *pMaster
+){
+  int i;
+  btreeClearCatalogAdded(p);
+  p->catalogAddedMaster = pMaster->root;
+  p->catalogAddedMasterSchema = pMaster->schemaHash;
+  p->aCatalogAdded = sqlite3_malloc64(sizeof(struct CatalogAdded)*(u64)nAdd);
+  if( !p->aCatalogAdded ) return SQLITE_NOMEM;
+  for(i=0; i<nAdd; i++){
+    struct CatalogAdded *pA;
+    int bTable = strcmp(aAdd[i].zType, "table")==0;
+    if( !aAdd[i].pTE ) continue;
+    if( bTable && (!aAdd[i].pTE->zName
+                   || strcmp(aAdd[i].pTE->zName, aAdd[i].zName)!=0) ){
+      char *z = sqlite3_mprintf("%s", aAdd[i].zName);
+      if( !z ) return SQLITE_NOMEM;
+      sqlite3_free(aAdd[i].pTE->zName);
+      aAdd[i].pTE->zName = z;
+    }
+    pA = &p->aCatalogAdded[p->nCatalogAdded++];
+    pA->zName = aAdd[i].zName;
+    aAdd[i].zName = 0;
+    pA->oldPg = aAdd[i].oldPg;
+    pA->newPg = aAdd[i].newPg;
+    pA->iAddColOffset = aAdd[i].iAddColOffset;
+    pA->bTable = (u8)bTable;
+  }
+  return SQLITE_OK;
+}
+
 static void catalogAddFree(CatalogAdd *a, int n){
   int i;
   for(i=0; i<n; i++){
@@ -394,6 +443,7 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
       master.iTable = 1;
       master.flags = e.flags;
       memcpy(master.root.data, e.pRoot, PROLLY_HASH_SIZE);
+      memcpy(master.schemaHash.data, e.pSchemaHash, PROLLY_HASH_SIZE);
     }
   }
   if( master.iTable!=1 || master.flags!=pLiveMaster->flags ) return SQLITE_NOTFOUND;
@@ -475,6 +525,7 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
     }
   }
   if( rc==SQLITE_OK && (q!=pEnd || (int)(w - buf)!=nBuf) ) rc = SQLITE_NOTFOUND;
+  if( rc==SQLITE_OK ) rc = catalogAddedRemember(pBtree, aAdd, nAdd, &master);
   if( rc!=SQLITE_OK ) goto added_done;
 
   for(i=0; i<pBtree->cat.n; i++){
@@ -522,15 +573,10 @@ int serializeCatalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
   return rc;
 }
 
-/* Remap main's in-memory Schema tnums in place across canonical DDL commits
-** instead of discarding and reparsing sqlite_master; fall back on any hazard. */
-int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload){
+/* The main Schema, when its numbers can be changed where they are. */
+static Schema *schemaRemappable(Btree *p, u8 fileFormat, u8 enc){
   sqlite3 *db = p->db;
   Schema *pSchema;
-  HashElem *pElem;
-  u8 aSeenSmall[256];
-  u8 *aSeen = aSeenSmall;
-  int nMatched = 0, nReloadRoots = 0, i, bOk = 0;
   if( !db || db->nDb!=2 || db->aDb[0].pBt!=p
    || (pSchema = db->aDb[0].pSchema)==0
    || db->nSchemaLock!=0 || db->bPendingSchemaReset!=0 || db->init.busy!=0
@@ -540,10 +586,162 @@ int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload){
    || !DbHasProperty(db, 0, DB_SchemaLoaded)
    || DbHasProperty(db, 0, DB_ResetWanted)
    || pSchema->schema_cookie!=(int)p->aMeta[BTREE_SCHEMA_VERSION]
-   || pSchema->file_format!=(u8)pReload->aMeta[BTREE_FILE_FORMAT]
-   || pSchema->enc!=(u8)pReload->aMeta[BTREE_TEXT_ENCODING] ){
+   || pSchema->file_format!=fileFormat || pSchema->enc!=enc ){
     return 0;
   }
+  return pSchema;
+}
+
+static Index *catalogAddedPkIndex(Table *pTab, Pgno pg){
+  Index *pPk = HasRowid(pTab) ? 0 : sqlite3PrimaryKeyIndex(pTab);
+  return pPk && pPk->tnum==pg ? pPk : 0;
+}
+
+/* Gives the added objects their committed numbers in the parsed schema, the
+** only ones whose numbers the commit changed. False, with nothing changed,
+** when the schema has to be read again. */
+int catalogAddedRemapSchema(Btree *p, u32 cookie){
+  Schema *pSchema = schemaRemappable(p, 4, SQLITE_UTF8);
+  int pass, i;
+  if( !pSchema ) return 0;
+  for(pass=0; pass<2; pass++){
+    for(i=0; i<p->nCatalogAdded; i++){
+      struct CatalogAdded *pA = &p->aCatalogAdded[i];
+      if( pA->bTable ){
+        Table *pTab = (Table*)sqlite3HashFind(&pSchema->tblHash, pA->zName);
+        Index *pPk;
+        if( pass==0 ){
+          if( !pTab || !IsOrdinaryTable(pTab) || pTab->tnum!=pA->oldPg
+           || pA->iAddColOffset==(Pgno)0xffffffffU ){
+            return 0;
+          }
+          continue;
+        }
+        pPk = catalogAddedPkIndex(pTab, pA->oldPg);
+        if( pPk ) pPk->tnum = pA->newPg;
+        pTab->tnum = pA->newPg;
+        if( pA->iAddColOffset ) pTab->u.tab.addColOffset = (int)pA->iAddColOffset;
+      }else{
+        Index *pIdx = (Index*)sqlite3HashFind(&pSchema->idxHash, pA->zName);
+        if( pass==0 ){
+          if( !pIdx || pIdx->tnum!=pA->oldPg ) return 0;
+          continue;
+        }
+        pIdx->tnum = pA->newPg;
+      }
+    }
+  }
+  pSchema->schema_cookie = (int)cookie;
+  pSchema->iGeneration++;
+  p->db->mDbFlags &= ~(DBFLAG_SchemaChange|DBFLAG_SchemaKnownOk);
+  return 1;
+}
+
+/* The entry as loading the record would leave it. */
+static void catalogEntryReloaded(struct TableEntry *pTE, Pgno iTable, u8 bTable){
+  struct TableEntry te;
+  memset(&te, 0, sizeof(te));
+  te.iTable = te.iCommitTable = iTable;
+  te.flags = pTE->flags;
+  te.iIdent = pTE->iIdent;
+  te.root = pTE->root;
+  te.schemaHash = pTE->schemaHash;
+  te.tableRootKnown = 1;
+  te.isTableRoot = bTable;
+  if( bTable ){
+    te.zName = pTE->zName;
+  }else{
+    sqlite3_free(pTE->zName);
+  }
+  tableEntryFreePending(pTE);
+  *pTE = te;
+}
+
+/* Moves each added object's entry to its committed number, and gives the
+** schema table the root the record has for it. */
+void catalogAddedRenumber(Btree *p){
+  Catalog *cat = &p->cat;
+  struct TableEntry *pMaster = catFind(cat, 1);
+  int i;
+  if( pMaster ){
+    pMaster->root = p->catalogAddedMaster;
+    pMaster->schemaHash = p->catalogAddedMasterSchema;
+    catalogEntryReloaded(pMaster, 1, 0);
+  }
+  for(i=0; i<p->nCatalogAdded; i++){
+    struct CatalogAdded *pA = &p->aCatalogAdded[i];
+    struct TableEntry *pTE = catFind(cat, pA->oldPg), te;
+    int iOld, lo = 0, hi = cat->n - 1;
+    if( !pTE ) continue;
+    te = *pTE;
+    iOld = (int)(pTE - cat->a);
+    memmove(pTE, pTE+1, (size_t)(cat->n-1-iOld)*sizeof(te));
+    while( lo<hi ){
+      int mid = lo + (hi - lo)/2;
+      if( cat->a[mid].iTable<pA->newPg ) lo = mid + 1; else hi = mid;
+    }
+    memmove(&cat->a[lo+1], &cat->a[lo], (size_t)(cat->n-1-lo)*sizeof(te));
+    cat->a[lo] = te;
+    catalogEntryReloaded(&cat->a[lo], pA->newPg, pA->bTable);
+  }
+  cat->iNextTable = cat->n>0 && cat->a[cat->n-1].iTable>=1
+      ? cat->a[cat->n-1].iTable + 1 : 2;
+  btreeClearCatalogAdded(p);
+}
+
+#ifdef DOLTLITE_PROLLY_CHECK
+void catalogAddedAdoptCheck(Btree *p, const u8 *pRec, int nRec, int bSchema){
+  Btree tmp;
+  int i, bOk;
+  memset(&tmp, 0, sizeof(tmp));
+  memcpy(tmp.aMeta, p->aMeta, sizeof(tmp.aMeta));
+  sqlite3BeginBenignMalloc();
+  bOk = deserializeCatalog(&tmp, pRec, nRec)!=SQLITE_OK;
+  sqlite3EndBenignMalloc();
+  if( bOk ) return;
+  bOk = tmp.cat.n==p->cat.n && tmp.cat.iNextTable==p->cat.iNextTable
+     && memcmp(tmp.aMeta, p->aMeta, sizeof(tmp.aMeta))==0;
+  for(i=0; bOk && i<tmp.cat.n; i++){
+    struct TableEntry *a = &tmp.cat.a[i], *b = &p->cat.a[i];
+    bOk = a->iTable==b->iTable && a->flags==b->flags && a->iIdent==b->iIdent
+       && prollyHashCompare(&a->root, &b->root)==0
+       && prollyHashCompare(&a->schemaHash, &b->schemaHash)==0
+       && a->isTableRoot==b->isTableRoot && b->tableRootKnown
+       && (a->zName==0)==(b->zName==0)
+       && (a->zName==0 || strcmp(a->zName, b->zName)==0);
+  }
+  if( bOk && bSchema ){
+    Schema *pSchema = p->db->aDb[0].pSchema;
+    HashElem *pE;
+    for(pE=sqliteHashFirst(&pSchema->tblHash); bOk && pE; pE=sqliteHashNext(pE)){
+      Table *pTab = (Table*)sqliteHashData(pE);
+      bOk = !IsOrdinaryTable(pTab) || pTab->tnum<2 || findTable(p, pTab->tnum)!=0;
+    }
+    for(pE=sqliteHashFirst(&pSchema->idxHash); bOk && pE; pE=sqliteHashNext(pE)){
+      Index *pIdx = (Index*)sqliteHashData(pE);
+      bOk = pIdx->tnum<2 || findTable(p, pIdx->tnum)!=0;
+    }
+  }
+  catFree(&tmp.cat);
+  if( !bOk ){
+    fprintf(stderr, "doltlite: catalog adopted in place differs from the one "
+                    "loaded from its record\n");
+    abort();
+  }
+}
+#endif
+
+/* Remap main's in-memory Schema tnums in place across canonical DDL commits
+** instead of discarding and reparsing sqlite_master; fall back on any hazard. */
+int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload){
+  sqlite3 *db = p->db;
+  Schema *pSchema = schemaRemappable(p, (u8)pReload->aMeta[BTREE_FILE_FORMAT],
+                                     (u8)pReload->aMeta[BTREE_TEXT_ENCODING]);
+  HashElem *pElem;
+  u8 aSeenSmall[256];
+  u8 *aSeen = aSeenSmall;
+  int nMatched = 0, nReloadRoots = 0, i, bOk = 0;
+  if( !pSchema ) return 0;
   if( pReload->cat.n>(int)sizeof(aSeenSmall) ){
     sqlite3BeginBenignMalloc();
     aSeen = sqlite3_malloc(pReload->cat.n);

@@ -1732,6 +1732,7 @@ int serializeCatalogForCommit(Btree *pBtree, u8 **ppOut, int *pnOut){
   assert( pBtree!=0 && ppOut!=0 && pnOut!=0 );
   PROLLY_ASSERT_WRITE_TXN(pBtree);
   pBtree->eCatalogSerialize = 0;
+  btreeClearCatalogAdded(pBtree);
   rc = serializeCatalogPatchRoots(pBtree, ppOut, pnOut);
   if( rc==SQLITE_OK ) return SQLITE_OK;
   if( rc!=SQLITE_NOTFOUND ) return rc;

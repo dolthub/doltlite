@@ -482,6 +482,10 @@ struct Btree {
   ** one, 1 numbered from names, 2 numbers preserved. */
   ProllyHash canonCatalogHash;
   u8 eCatalogSerialize;
+  struct CatalogAdded *aCatalogAdded;
+  int nCatalogAdded;
+  ProllyHash catalogAddedMaster;
+  ProllyHash catalogAddedMasterSchema;
   u8 *pCatalogPatchPrev;
   u8 *pCatalogPatchNext;
   int nCatalogPatchBuf;
@@ -1006,6 +1010,13 @@ void freeSchemaCatalogRows(SchemaCatalogRow *aRows, int nRows);
 int schemaTypeRank(const char *zType);
 int schemaCatalogAssignSlots(SchemaCatalogRow *aRows, int nRows);
 int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload);
+void btreeClearCatalogAdded(Btree*);
+int catalogAddedRemapSchema(Btree*, u32 cookie);
+void catalogAddedRenumber(Btree*);
+#ifdef DOLTLITE_PROLLY_CHECK
+void catalogAddedAdoptCheck(Btree*, const u8*, int, int);
+#endif
+u32 catalogRecordCookie(const u8*, int, const ProllyHash*);
 u64 catalogMintIdent(const struct TableEntry *aTables, int nTables,
                      const char *zName);
 int serializeCatalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut);
@@ -1168,7 +1179,8 @@ static SQLITE_INLINE void btreeRemapTrustedCleanForReload(
   for(i=0; i<p->cat.n; i++){
     struct TableEntry *pOld = &p->cat.a[i];
     if( btreeTestTrustedMaskBit(p->aTrustedClean, pOld->iTable)
-     && pOld->iCommitTable>=2 && findTable(pReload, pOld->iCommitTable)!=0 ){
+     && pOld->iCommitTable>=2
+     && (!pReload || findTable(pReload, pOld->iCommitTable)!=0) ){
       btreeSetTrustedMaskBit(aNewTrusted, pOld->iCommitTable);
     }
   }

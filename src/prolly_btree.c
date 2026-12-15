@@ -14,6 +14,7 @@ void btreeClearCatalogCache(Btree *p){
   p->nCatalogPatchBuf = 0;
   p->nCatalogPatch = 0;
   memset(&p->catalogCacheHash, 0, sizeof(p->catalogCacheHash));
+  btreeClearCatalogAdded(p);
 }
 
 /* Pending edits drain into the tree once they hold this much memory, not

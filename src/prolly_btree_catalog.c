@@ -332,6 +332,36 @@ static void catCookieFeed(
   else{ memcpy(aBuf, pIn, (size_t)nIn); *pnBuf = nIn; }
 }
 
+/* The schema cookie of a well-formed record, kept under pHash when given. */
+u32 catalogRecordCookie(const u8 *data, int nData, const ProllyHash *pHash){
+  blake3_hasher h;
+  u8 aBuf[CAT_COOKIE_BUF_SZ], aHdr[5];
+  ProllyHash out;
+  const u8 *q;
+  int nBuf = 0, nTables = 0, i;
+  u32 cookie = 0;
+  if( pHash && catCookieCacheLookup(pHash, &cookie) ) return cookie;
+  catalogParseHeader(data, nData, &nTables, &q);
+  aHdr[0] = data[0];
+  putU32LE(aHdr + 1, (u32)nTables);
+  blake3_hasher_init(&h);
+  catCookieFeed(&h, aBuf, &nBuf, aHdr, 5);
+  for(i=0; i<nTables; i++){
+    CatalogRawEntry e;
+    const u8 *pStart = q;
+    catalogReadEntry(&q, data+nData, &e);
+    catCookieFeed(&h, aBuf, &nBuf, pStart, 5);
+    if( e.iTable<=1 ) catCookieFeed(&h, aBuf, &nBuf, e.pRoot, PROLLY_HASH_SIZE);
+    catCookieFeed(&h, aBuf, &nBuf, e.pSchemaHash, PROLLY_HASH_SIZE);
+    catCookieFeed(&h, aBuf, &nBuf, e.pStrSection, e.nStrSection);
+  }
+  if( nBuf>0 ) blake3_hasher_update(&h, aBuf, (size_t)nBuf);
+  blake3_hasher_finalize(&h, out.data, PROLLY_HASH_SIZE);
+  cookie = prollyBtreeGetU32LE(out.data) | 1;
+  if( pHash ) catCookieCacheStore(pHash, cookie);
+  return cookie;
+}
+
 static int catSetEntryName(struct TableEntry *pTE, const u8 *pName, int nName){
   sqlite3_free(pTE->zName);
   pTE->zName = sqlite3_malloc(nName + 1);
@@ -390,10 +420,7 @@ static int deserializeCatalogEx(
   const u8 *q = data;
   int nTables, i, bCanonicalV5 = 0, bSorted = 1, iZeroIdx = -1;
   Catalog catNew;
-  u32 aMetaNew[16], cachedCookie = 0;
-  blake3_hasher cookieHasher;
-  u8 aCookieBuf[CAT_COOKIE_BUF_SZ];
-  int nCookieBuf = 0, bStreamCookie = 0, bHaveCookie = 0;
+  u32 aMetaNew[16];
 
   assert( pBtree!=0 && (data!=0 || nData==0) );
   {
@@ -415,16 +442,6 @@ static int deserializeCatalogEx(
   aMetaNew[BTREE_APPLICATION_ID] = pBtree->aMeta[BTREE_APPLICATION_ID];
   aMetaNew[BTREE_USER_VERSION] = prollyBtreeGetU32LE(data + CAT_HEADER_SIZE_V3);
   aMetaNew[BTREE_APPLICATION_ID] = prollyBtreeGetU32LE(data + CAT_HEADER_SIZE_V3 + 4);
-  if( pKnownHash && catCookieCacheLookup(pKnownHash, &cachedCookie) ){
-    bHaveCookie = 1;
-  }else{
-    u8 aHdr[5];
-    aHdr[0] = data[0];
-    putU32LE(aHdr + 1, (u32)nTables);
-    blake3_hasher_init(&cookieHasher);
-    catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, aHdr, 5);
-    bStreamCookie = 1;
-  }
   if( nTables>0 ){
     /* Minimum valid V3/V5 catalog entry is >= 45 bytes; reject corrupt counts. */
     if( nTables > nData / 40 + 1 ) return SQLITE_CORRUPT;
@@ -437,22 +454,10 @@ static int deserializeCatalogEx(
   for(i=0; i<nTables; i++){
     CatalogRawEntry e;
     struct TableEntry *pTE;
-    const u8 *pEntryStart = q;
     if( !catalogReadEntry(&q, data+nData, &e)
      || (Pgno)e.iTable==(Pgno)0xffffffff ){
       catFree(&catNew);
       return SQLITE_CORRUPT;
-    }
-    if( bStreamCookie ){
-      catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, pEntryStart, 5);
-      if( e.iTable<=1 ){
-        catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, e.pRoot,
-                      PROLLY_HASH_SIZE);
-      }
-      catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, e.pSchemaHash,
-                    PROLLY_HASH_SIZE);
-      catCookieFeed(&cookieHasher, aCookieBuf, &nCookieBuf, e.pStrSection,
-                    e.nStrSection);
     }
     if( bCanonicalV5 ){
       if( i==0 ){
@@ -492,15 +497,7 @@ static int deserializeCatalogEx(
   if( !bSorted && catSortAndDedup(&catNew)!=SQLITE_OK ){
     catFree(&catNew); return SQLITE_NOMEM;
   }
-  if( bHaveCookie ){
-    aMetaNew[BTREE_SCHEMA_VERSION] = cachedCookie;
-  }else{
-    ProllyHash cookieHash;
-    if( nCookieBuf > 0 ) blake3_hasher_update(&cookieHasher, aCookieBuf, (size_t)nCookieBuf);
-    blake3_hasher_finalize(&cookieHasher, cookieHash.data, PROLLY_HASH_SIZE);
-    aMetaNew[BTREE_SCHEMA_VERSION] = prollyBtreeGetU32LE(cookieHash.data) | 1;
-    if( pKnownHash ) catCookieCacheStore(pKnownHash, aMetaNew[BTREE_SCHEMA_VERSION]);
-  }
+  aMetaNew[BTREE_SCHEMA_VERSION] = catalogRecordCookie(data, nData, pKnownHash);
   if( catNew.n!=nTables ) bCanonicalV5 = 0;
   {
     Pgno maxCatalogTable = catNew.n>0 ? catNew.a[catNew.n-1].iTable : 0;
