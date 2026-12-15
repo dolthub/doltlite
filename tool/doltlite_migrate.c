@@ -2616,7 +2616,7 @@ static void printUsage(FILE *fp){
 
 int main(int argc, char **argv){
   MigrateOpts opt;
-  char aExeDir[4096];
+  static char aExeDir[4096];
   const char *aPos[2];
   int nPos = 0;
   int i;
