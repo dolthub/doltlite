@@ -196,6 +196,22 @@ static SQLITE_INLINE struct TableEntry *doltliteFindTableByNumber(
   return 0;
 }
 
+/* The entry of another catalog that is the same object as p. A table's
+** number follows its name, so a renamed table is found by its identity; an
+** index, which has none, by its number. */
+static SQLITE_INLINE struct TableEntry *doltliteFindSameObject(
+  struct TableEntry *a, int n, const struct TableEntry *p
+){
+  int i;
+  if( !p->zName || p->iIdent==0 ){
+    return doltliteFindTableByNumber(a, n, p->iTable);
+  }
+  for(i=0; i<n; i++){
+    if( a[i].iIdent==p->iIdent && a[i].zName ) return &a[i];
+  }
+  return 0;
+}
+
 static SQLITE_INLINE struct TableEntry *doltliteFindTableByName(
   struct TableEntry *a, int n, const char *zName
 ){

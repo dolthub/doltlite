@@ -48,6 +48,7 @@ doltlite_commit_sign.sh
 doltlite_store_identity.sh
 doltlite_overflow.sh
 doltlite_node_layout.sh
+doltlite_table_numbers.sh
 doltlite_table_identity.sh
 doltlite_lazy_default.sh
 doltlite_refs_map.sh

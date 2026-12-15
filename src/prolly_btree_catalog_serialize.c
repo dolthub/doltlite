@@ -505,14 +505,6 @@ void freeSchemaCatalogRows(SchemaCatalogRow *aRows, int nRows){
   sqlite3_free(aRows);
 }
 
-/* Reload order: tables, indexes, views, then triggers. */
-static int schemaTypeRank(const char *zType){
-  if( strcmp(zType, "table")==0 ) return 0;
-  if( strcmp(zType, "index")==0 ) return 1;
-  if( strcmp(zType, "view")==0 )  return 2;
-  return 3;
-}
-
 static int schemaCatalogRowCmp(const void *a, const void *b){
   const SchemaCatalogRow *ra = (const SchemaCatalogRow*)a;
   const SchemaCatalogRow *rb = (const SchemaCatalogRow*)b;
@@ -964,7 +956,7 @@ static void pruneOrphanSchemaIndexRows(
   *pnRows = nOut;
 }
 
-static void assignCanonicalSchemaRowPgnos(
+static int assignCanonicalSchemaRowPgnos(
   Btree *pBtree,
   struct TableEntry *aTables,
   int nTables,
@@ -973,12 +965,12 @@ static void assignCanonicalSchemaRowPgnos(
 ){
   int nRows;
   int bLive = (aTables==pBtree->cat.a);
-  Pgno iNextPg = 2;
   CatalogPgnoRef *aRef;
   int i, j;
 
   schemaCatalogDedupeTypeName(aRows, pnRows);
   nRows = *pnRows;
+  if( schemaCatalogAssignSlots(aRows, nRows)!=SQLITE_OK ) return SQLITE_NOMEM;
   for(i=0; i<nRows; i++){
     Pgno iTblPg;
     int bPhys = 0;
@@ -1036,12 +1028,13 @@ static void assignCanonicalSchemaRowPgnos(
         reused = aRows[j].newPg;
         break;
       }
-      aRows[i].newPg = reused ? reused : iNextPg++;
+      aRows[i].newPg = reused ? reused : aRows[i].iSlot;
     }else{
       aRows[i].newPg = aRows[i].oldPg;
     }
   }
   sqlite3_free(aRef);
+  return SQLITE_OK;
 }
 
 static int buildSchemaMasterRootAndHashes(
@@ -1162,7 +1155,7 @@ static int buildSchemaMasterRootAndHashes(
         rc = SQLITE_NOMEM;
         goto done;
       }
-      rc = prollyMutMapInsert(&mm, 0, 0, (i64)(i + 1), pRec, nRec);
+      rc = prollyMutMapInsert(&mm, 0, 0, aRows[i].iCanonRowid, pRec, nRec);
       sqlite3_free(pRec);
       if( rc!=SQLITE_OK ) goto done;
     }
@@ -1462,7 +1455,8 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
     if( bPreserveMasterRoot ){
       for(i=0; i<nRows; i++) aRows[i].newPg = aRows[i].oldPg;
     }else{
-      assignCanonicalSchemaRowPgnos(pBtree, aTables, nTables, aRows, &nRows);
+      rc = assignCanonicalSchemaRowPgnos(pBtree, aTables, nTables, aRows, &nRows);
+      if( rc!=SQLITE_OK ) goto cleanup;
     }
     rc = buildSchemaMasterRootAndHashes(pBtree, aTables, nTables, aRows, nRows,
                                         bPreserveMasterRoot, masterFlags,
@@ -1480,9 +1474,6 @@ static int doltliteSerializeCatalogEntriesForBtreeImpl(
 
   if( nMeta>0 ){
     Pgno iNextHidden = 2;
-    for(i=0; i<nRows; i++){
-      if( aRows[i].newPg >= iNextHidden ) iNextHidden = aRows[i].newPg + 1;
-    }
     for(i=0; i<nMeta; i++){
       if( aRowRef
         ? catalogPgnoRefFind(aRowRef, nRows, aMeta[i].iTable)>=0
@@ -1699,15 +1690,13 @@ int serializeCatalogPatchRoots(Btree *pBtree, u8 **ppOut, int *pnOut){
         return SQLITE_NOTFOUND;
       }
       if( bCanCache ){
-        if( pTE==&pBtree->cat.a[i] ){
-          pBtree->aCatalogPatch[i].iTable = (Pgno)e.iTable;
-          pBtree->aCatalogPatch[i].flags = e.flags;
-          pBtree->aCatalogPatch[i].rootOff = (u32)(e.pRoot - (const u8*)buf);
-          pBtree->aCatalogPatch[i].schemaHashOff =
-              (u32)(e.pSchemaHash - (const u8*)buf);
-        }else{
-          bCanCache = 0;
-        }
+        /* The record is in name order; the patch list follows the catalog. */
+        struct BtreeCatalogPatchEntry *pe =
+            &pBtree->aCatalogPatch[pTE - pBtree->cat.a];
+        pe->iTable = (Pgno)e.iTable;
+        pe->flags = e.flags;
+        pe->rootOff = (u32)(e.pRoot - (const u8*)buf);
+        pe->schemaHashOff = (u32)(e.pSchemaHash - (const u8*)buf);
       }
       nPatched++;
     }

@@ -279,14 +279,9 @@ pragma pragma-3.3 class=intentional  # hexio integrity poke → chunk-store fail
 pragma pragma-3.4 class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
 pragma pragma-3.5 class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
 pragma pragma-3.6b class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
-pragma pragma-3.6c class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
 pragma pragma-3.7 class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
-pragma pragma-3.8 class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
-pragma pragma-3.8.1 class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
-pragma pragma-3.8.2 class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
 pragma pragma-3.9a class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
 pragma pragma-3.9b class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
-pragma pragma-3.9c class=intentional  # hexio integrity poke → chunk-store failure text, not Tree/page (architectural)
 pragma pragma-4.6 class=intentional
 pragma pragma-6.2.2 class=intentional
 pragma pragma-6.8 class=intentional
@@ -5305,3 +5300,23 @@ doltlite_cli_sql clisql-misc004-2100 class=unsupported issue=1837  # shared-cach
 doltlite_cli_sql clisql-misc004-2110 class=unsupported issue=1837  # shared-cache table locks
 doltlite_cli_sql clisql-misc005-130 class=intentional  # the hostile virtual sqlite_stat1 is never queried, so the statement succeeds instead of raising the expected error
 doltlite_cli_sql clisql-misc005-220 class=intentional  # sqlite_stat1 is a reserved name in an attached database, so the hostile schema never forms
+
+# A table's or index's number, and the row id of its sqlite_schema row, come
+# from its name, so creating or dropping one rewrites no other row.
+altertab3 altertab3-29.7 class=intentional  # sqlite_schema rows read back by kind then name, not in creation order
+attach3 attach3-1.4 class=intentional  # table numbers come from names; this prints one
+attach3 attach3-2.3 class=intentional  # table numbers come from names; this prints one
+attach3 attach3-3.2 class=intentional  # table numbers come from names; this prints one
+autovacuum autovacuum-2.4.3 class=intentional  # table numbers come from names; this prints one per table
+capi2 capi2-1.4 class=intentional  # prints the row id of a sqlite_schema row, which comes from the name
+capi2 capi2-2.2 class=intentional  # prints the row id of a sqlite_schema row, which comes from the name
+corruptG corruptG-1.3 class=intentional  # hexio_write at a rootpage offset; the chunk store has no page layout
+corruptH corruptH-3.3 class=intentional  # hexio_write at a rootpage offset; the chunk store has no page layout
+enc2 enc2-7.4 class=intentional  # table numbers come from names; this prints one
+io io-6.2.1.3 class=intentional  # hexio zeroes a fixed byte range and expects integrity_check to be served from the page cache; the range holds live chunks
+io io-6.2.2.3 class=intentional  # same fixed byte range
+lock2 lock2-1.9 class=intentional  # table numbers come from names; this prints one
+lock2 lock2-1.10 class=intentional  # table numbers come from names; this prints one
+misc7 misc7-24.1.2 class=intentional  # a root number with no table behind it is refused when the table is opened, as a malformed database, not while the schema loads
+shared shared-1.8.1.4 class=intentional  # table numbers come from names; this prints one
+shared shared-2.8.1.4 class=intentional  # table numbers come from names; this prints one

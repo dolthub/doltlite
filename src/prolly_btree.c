@@ -54,9 +54,6 @@ static i64 prollyBtreeSyntheticPageCount(Btree *p){
     + (i64)chunkStagingRecentCount(&cs->staging);
   if( n < 0 ) n = 0;
   if( n > (i64)0xfffffffe ) n = (i64)0xfffffffe;
-  if( p->aMeta[BTREE_LARGEST_ROOT_PAGE]>(Pgno)n ){
-    n = p->aMeta[BTREE_LARGEST_ROOT_PAGE];
-  }
   return n;
 }
 
@@ -88,9 +85,8 @@ struct TableEntry *catFind(Catalog *cat, Pgno iTable){
 
 struct TableEntry *btreeFindTableSlow(Btree *p, Pgno iTable){
   struct TableEntry *pTE = catFind(&p->cat, iTable);
-  if( iTable < BTREE_FAST_CAT_SLOTS ){
-    p->aFastCatIdx[iTable] = pTE ? (i8)(pTE - p->cat.a) : (i8)-1;
-  }
+  p->aFastCatIdx[BTREE_NUM_SLOT(iTable, BTREE_FAST_CAT_BITS)] =
+      (pTE && pTE - p->cat.a < 0x7fff) ? (i16)(pTE - p->cat.a) : (i16)-1;
   return pTE;
 }
 
@@ -155,8 +151,8 @@ int saveAllCursors(Btree *pBtree, BtShared *pBt, Pgno iRoot,
   assert( pBtree!=0 && pBt!=0 );
   assert( pBtree->pBt==pBt );
   sqlite3BtreeClearSqlRowidCache(pBtree, iRoot);
-  if( iRoot > 0 && iRoot < BTREE_OPEN_CUR_SLOTS ){
-    u32 nOpen = pBtree->aOpenCur[iRoot];
+  if( iRoot > 0 ){
+    u32 nOpen = pBtree->aOpenCur[BTREE_OPEN_CUR_SLOT(iRoot)];
     u32 nSelf = (pExcept && pExcept->pBtree==pBtree
                  && pExcept->pgnoRoot==iRoot
                  && pExcept->countedOpenCurRoot==iRoot) ? 1 : 0;
@@ -973,8 +969,8 @@ static int prollyBtreeCursor(
   pCur->cachedCatIdx = (int)(pTE - p->cat.a);
   pCur->pNext = pBt->pCursor;
   pBt->pCursor = pCur;
-  if( iTable > 0 && iTable < BTREE_OPEN_CUR_SLOTS ){
-    p->aOpenCur[iTable]++;
+  if( iTable > 0 ){
+    p->aOpenCur[BTREE_OPEN_CUR_SLOT(iTable)]++;
     pCur->countedOpenCurRoot = iTable;
   }
 
@@ -1062,9 +1058,9 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
   }
 
   if( pCur->countedOpenCurRoot ){
-    assert( pCur->pBtree && pCur->countedOpenCurRoot < BTREE_OPEN_CUR_SLOTS );
-    assert( pCur->pBtree->aOpenCur[pCur->countedOpenCurRoot] > 0 );
-    pCur->pBtree->aOpenCur[pCur->countedOpenCurRoot]--;
+    assert( pCur->pBtree );
+    assert( pCur->pBtree->aOpenCur[BTREE_OPEN_CUR_SLOT(pCur->countedOpenCurRoot)] > 0 );
+    pCur->pBtree->aOpenCur[BTREE_OPEN_CUR_SLOT(pCur->countedOpenCurRoot)]--;
     pCur->countedOpenCurRoot = 0;
   }
   pCur->cachedCatIdx = -1;

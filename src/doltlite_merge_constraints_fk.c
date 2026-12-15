@@ -452,7 +452,7 @@ static int fkParentExistedInAncestor(
   pA = doltliteFindTableByNameNoCase(aAnc, nAnc, zParentTable);
   pC = doltliteFindTableByNameNoCase(aCur, nCur, zParentTable);
   if( !pA && pC && pC->iTable>1 ){
-    pA = doltliteFindTableByNumber(aAnc, nAnc, pC->iTable);
+    pA = doltliteFindSameObject(aAnc, nAnc, pC);
   }
   if( !pA ){
     *pExisted = 0;

@@ -54,8 +54,10 @@ int doltliteDisjoinCatalogEntries(
   for(i=0; i<nWorking; i++){
     if( aWorking[i].iTable>offset ) offset = aWorking[i].iTable;
   }
+  /* Table numbers are passed around as signed values. */
+  if( offset>0x7fffffff ) return SQLITE_FULL;
   for(i=0; i<nStaged; i++){
-    if( aStaged[i].iTable>0xffffffff-offset ) return SQLITE_FULL;
+    if( aStaged[i].iTable>0x7fffffff-offset ) return SQLITE_FULL;
   }
   master = *pMaster;
   rc = loadSchemaCatalogRows(pBtree, aStaged, nStaged, &aRows, &nRows,
@@ -71,7 +73,7 @@ int doltliteDisjoinCatalogEntries(
     u8 *pRec;
     int nRec;
     if( pg>1 ){
-      if( pg>0xffffffff-offset ){
+      if( pg>0x7fffffff-offset ){
         rc = SQLITE_FULL;
         break;
       }

@@ -72,9 +72,10 @@ CREATE INDEX idx_b_a ON b(a_id);
 CREATE INDEX idx_c_y ON c(y);
 SELECT dolt_gc();" > /dev/null 2>&1
 
-pc=$(dltest_query "$DB" "PRAGMA page_count;" 2>&1 | tr -d '\n')
-max_root=$(dltest_query "$DB" "SELECT max(rootpage) FROM sqlite_master;" 2>&1 | tr -d '\n')
-dltest_assert_int_ge "pc_gc_covers_schema_rootpages" "$pc" "$max_root"
+# A table's number comes from its name and is no bound on the page count,
+# nor the page count on it: the schema loads whatever the count is.
+out=$(dltest_query "$DB" "SELECT ((SELECT max(rootpage) FROM sqlite_master) > (SELECT * FROM pragma_page_count)) || '|' || (SELECT count(*) FROM sqlite_master WHERE rootpage>0) || '|' || (SELECT * FROM pragma_integrity_check);" 2>&1 | tr -d '\n')
+dltest_assert_equal "pc_gc_schema_loads_past_page_count" "$out" "1|$(dltest_query "$DB" "SELECT count(*) FROM sqlite_master WHERE rootpage>0;" 2>&1 | tr -d '\n')|ok"
 db_rm "$DB"
 
 dltest_finish

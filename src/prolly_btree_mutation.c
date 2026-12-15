@@ -480,7 +480,7 @@ int prollyPrepareCursorWrite(BtCursor *pCur){
   }
   if( pBtree->pSqlRowidCache!=0
    || pCur->countedOpenCurRoot!=pCur->pgnoRoot
-   || pBtree->aOpenCur[pCur->pgnoRoot] > 1 ){
+   || pBtree->aOpenCur[BTREE_OPEN_CUR_SLOT(pCur->pgnoRoot)] > 1 ){
     rc = saveAllCursors(pBtree, pCur->pBt, pCur->pgnoRoot, pCur);
     if( rc!=SQLITE_OK ) return rc;
   }

@@ -2773,8 +2773,11 @@ static void run_savepoint_catalog_restore(void){
           strcmp(queryScalarText(db, "SELECT dolt_checkout('main')"), "0")==0);
 
       pBt = db->aDb[0].pBt;
+      zFoundBefore = 0;
       for(i=0; pBt && i<pBt->cat.n; i++){
-        if( pBt->cat.a[i].iTable==2 ) zFoundBefore = pBt->cat.a[i].zName;
+        const char *z = pBt->cat.a[i].zName;
+        if( z && strcmp(z, "t2")==0 ){ zFoundBefore = 0; break; }
+        if( z && strcmp(z, "t1")==0 ) zFoundBefore = z;
       }
       check("zname_before_is_t1",
           zFoundBefore!=0 && strcmp(zFoundBefore, "t1")==0);
@@ -2786,16 +2789,22 @@ static void run_savepoint_catalog_restore(void){
       check("zname_switch_catalog",
           doltliteSwitchCatalog(db, &otherCatHash)==SQLITE_OK);
       sqlite3_mutex_leave(db->mutex);
+      zFoundMid = 0;
       for(i=0; pBt && i<pBt->cat.n; i++){
-        if( pBt->cat.a[i].iTable==2 ) zFoundMid = pBt->cat.a[i].zName;
+        const char *z = pBt->cat.a[i].zName;
+        if( z && strcmp(z, "t1")==0 ){ zFoundMid = 0; break; }
+        if( z && strcmp(z, "t2")==0 ) zFoundMid = z;
       }
       check("zname_mid_is_t2",
           zFoundMid!=0 && strcmp(zFoundMid, "t2")==0);
 
       check("zname_rollback_to", execSql(db, "ROLLBACK TO sp;")==SQLITE_OK);
       check("zname_release_sp", execSql(db, "RELEASE sp;")==SQLITE_OK);
+      zFoundAfter = 0;
       for(i=0; pBt && i<pBt->cat.n; i++){
-        if( pBt->cat.a[i].iTable==2 ) zFoundAfter = pBt->cat.a[i].zName;
+        const char *z = pBt->cat.a[i].zName;
+        if( z && strcmp(z, "t2")==0 ){ zFoundAfter = 0; break; }
+        if( z && strcmp(z, "t1")==0 ) zFoundAfter = z;
       }
       check("zname_after_restored_to_t1",
           zFoundAfter!=0 && strcmp(zFoundAfter, "t1")==0);

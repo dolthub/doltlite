@@ -37,6 +37,8 @@ What version 13 changes from version 12:
 - Integers too large for a double sort exactly in every key position.
 - Chunk boundaries are computed in integer arithmetic, so every platform
   splits the same data the same way.
+- A table's or index's number, and the row id of its `sqlite_schema` row,
+  come from its name, so creating or dropping one changes no other row.
 - Tree nodes use two-byte offset tables, four-byte only for a node over
   64 KiB, and store no table a reader can derive from the node itself.
 - The manifest carries a store id and a flags word, and is always sealed

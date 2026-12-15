@@ -527,10 +527,10 @@ int mergeCatalogPass2(MergeCatalogCtx *c){
     oursEntry = doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, zName);
     if( oursEntry ) continue;
     if( c->bBranchMerge ){
-      struct TableEntry *pOursSame = doltliteFindTableByNumber(
-          c->aOurs, c->nOurs, c->aTheirs[i].iTable);
-      struct TableEntry *pAncSame = doltliteFindTableByNumber(
-          c->aAnc, c->nAnc, c->aTheirs[i].iTable);
+      struct TableEntry *pOursSame = doltliteFindSameObject(
+          c->aOurs, c->nOurs, &c->aTheirs[i]);
+      struct TableEntry *pAncSame = doltliteFindSameObject(
+          c->aAnc, c->nAnc, &c->aTheirs[i]);
       if( pOursSame && pOursSame->zName && zName && pAncSame && pAncSame->zName
        && sqlite3_stricmp(zName, pAncSame->zName)==0 ){
         continue;

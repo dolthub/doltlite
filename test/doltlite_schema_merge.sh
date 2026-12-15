@@ -165,9 +165,8 @@ run_test "drop_vs_modify_later_table_u" "SELECT w FROM u WHERE id=1;" "x" "$DB"
 
 rm -f "$DB"
 
-# Rootpages stay in name order, so a new table can occupy the rootpage of a
-# table the other branch recreated. Pass 1 treats that alias as ours still
-# holding the dropped table. The merge must name the deletion.
+# Ours dropped t; theirs dropped it and created it again with other rows.
+# That is a deletion against a modification, recorded as a schema conflict.
 DB="$DLTEST_TMPDIR/test_drop_recreate_alias.db"; rm -f "$DB"
 echo "CREATE TABLE t(a INTEGER PRIMARY KEY, v TEXT);
 CREATE TABLE keeper(a INTEGER PRIMARY KEY, w TEXT);
@@ -189,8 +188,10 @@ SELECT dolt_commit('-Am','theirs recreates t');
 SELECT dolt_checkout('main');" | $DOLTLITE "$DB" > /dev/null 2>&1
 
 run_test_error_match "drop_recreate_alias_merge" \
-  "SELECT dolt_merge('feat');" \
-  "schema conflict on table 't'.*cannot merge a table deletion with data modification" "$DB"
+  "SELECT dolt_merge('feat');" "conflicts detected" "$DB"
+out=$(printf "BEGIN;\nSELECT dolt_merge('feat');\nSELECT table_name || '|' || description FROM dolt_schema_conflicts;\n" | $DOLTLITE "$DB" 2>/dev/null | tail -1)
+dltest_assert_equal "drop_recreate_alias_names_deletion" "$out" \
+  "t|cannot merge a table deletion with data modification"
 run_test "drop_recreate_alias_head" \
   "SELECT message FROM dolt_log LIMIT 1;" "ours adds s2" "$DB"
 run_test "drop_recreate_alias_tables" \
@@ -1334,7 +1335,7 @@ EOF
 run_test_match "merge_both_indexes_survive_hash" "SELECT dolt_merge('feat');" \
   "^[0-9a-f]{40}$" "$DB"
 run_test "merge_both_indexes_survive" \
-  "SELECT group_concat(name) FROM sqlite_master WHERE type='index' ORDER BY name;" \
+  "SELECT group_concat(name) FROM (SELECT name FROM sqlite_master WHERE type='index' ORDER BY name);" \
   "ix,ix2" "$DB"
 rm -f "$DB"
 

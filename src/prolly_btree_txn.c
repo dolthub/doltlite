@@ -642,7 +642,7 @@ static int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload){
 }
 void commitPhaseTwoAdoptReloadedCatalog(Btree *p, Btree *pReload, int *pbHaveReload){
   int bRemappedSchema = 0;
-  u64 aNewTrusted[BTREE_TRUSTED_CLEAN_WORDS];
+  Pgno aNewTrusted[BTREE_TRUSTED_CLEAN_MAX];
   if( p->db ) sqlite3ExpirePreparedStatements(p->db, 1);
   if( *pbHaveReload ){
     btreeRemapTrustedCleanForReload(p, pReload, aNewTrusted);
@@ -901,11 +901,9 @@ int restoreFromCommitted(Btree *p){
             rc = SQLITE_CORRUPT;
             break;
           }
-          pTE = &p->cat.a[i];
-          if( pTE->iTable!=(Pgno)e.iTable ){
-            rc = SQLITE_NOTFOUND;
-            break;
-          }
+          /* The record is in name order and the catalog in number order. */
+          pTE = catFind(&p->cat, (Pgno)e.iTable);
+          if( !pTE ){ rc = SQLITE_NOTFOUND; break; }
           tableEntryFreePending(pTE);
           pTE->flags = e.flags;
           memcpy(pTE->root.data, e.pRoot, PROLLY_HASH_SIZE);

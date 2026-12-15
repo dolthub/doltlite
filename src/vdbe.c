@@ -9870,6 +9870,10 @@ case OP_ParseSchema: {
     initData.pzErrMsg = &p->zErrMsg;
     initData.mInitFlags = 0;
     initData.mxPage = sqlite3BtreeLastPage(db->aDb[iDb].pBt);
+#ifdef DOLTLITE_PROLLY
+    /* Table numbers come from names, not from a count of pages. */
+    if( sqlite3BtreeIsDoltliteFormat(db->aDb[iDb].pBt) ) initData.mxPage = 0xfffffffe;
+#endif
     zSql = sqlite3MPrintf(db,
        "SELECT*FROM\"%w\".%s WHERE %s ORDER BY rowid",
        db->aDb[iDb].zDbSName, zSchema, pOp->p4.z);

@@ -332,16 +332,27 @@ struct Btree {
 
   Catalog cat;
 
-#define BTREE_FAST_CAT_SLOTS 64
-  i8 aFastCatIdx[BTREE_FAST_CAT_SLOTS];
+/* Table numbers come from names and are spread over the whole range, so
+** the per-table caches below are indexed by a hash of the number. The
+** catalog cache checks the entry it lands on. A cursor count may include
+** another root's cursors, which only costs the slower check. A trusted set
+** holds the number itself, and a table that lands on a taken slot is simply
+** not trusted. */
+#define BTREE_NUM_SLOT(iTable,nBits) \
+    ((int)(((u32)(iTable) * 0x9E3779B1u) >> (32-(nBits))))
+#define BTREE_FAST_CAT_BITS 8
+#define BTREE_FAST_CAT_SLOTS (1<<BTREE_FAST_CAT_BITS)
+  i16 aFastCatIdx[BTREE_FAST_CAT_SLOTS];
 
-#define BTREE_OPEN_CUR_SLOTS 64
+#define BTREE_OPEN_CUR_BITS 8
+#define BTREE_OPEN_CUR_SLOTS (1<<BTREE_OPEN_CUR_BITS)
+#define BTREE_OPEN_CUR_SLOT(iRoot) BTREE_NUM_SLOT(iRoot, BTREE_OPEN_CUR_BITS)
   u32 aOpenCur[BTREE_OPEN_CUR_SLOTS];
 
-#define BTREE_TRUSTED_CLEAN_WORDS 4
-#define BTREE_TRUSTED_CLEAN_MAX   (BTREE_TRUSTED_CLEAN_WORDS * 64)
-  u64 aTrustedClean[BTREE_TRUSTED_CLEAN_WORDS];
-  u64 aTrustedIdxOk[BTREE_TRUSTED_CLEAN_WORDS];
+#define BTREE_TRUSTED_CLEAN_BITS 8
+#define BTREE_TRUSTED_CLEAN_MAX  (1<<BTREE_TRUSTED_CLEAN_BITS)
+  Pgno aTrustedClean[BTREE_TRUSTED_CLEAN_MAX];
+  Pgno aTrustedIdxOk[BTREE_TRUSTED_CLEAN_MAX];
   int iTrustedSchemaCookie;
   int iTrustedSchemaGen;
 
@@ -642,12 +653,10 @@ void catFree(Catalog *cat);
 struct TableEntry *btreeFindTableSlow(Btree *p, Pgno iTable);
 
 static inline struct TableEntry *findTable(Btree *p, Pgno iTable){
-  if( iTable < BTREE_FAST_CAT_SLOTS ){
-    int idx = (int)p->aFastCatIdx[iTable];
-    if( (unsigned)idx < (unsigned)p->cat.n
-     && p->cat.a[idx].iTable == iTable ){
-      return &p->cat.a[idx];
-    }
+  int idx = (int)p->aFastCatIdx[BTREE_NUM_SLOT(iTable, BTREE_FAST_CAT_BITS)];
+  if( (unsigned)idx < (unsigned)p->cat.n
+   && p->cat.a[idx].iTable == iTable ){
+    return &p->cat.a[idx];
   }
   return btreeFindTableSlow(p, iTable);
 }
@@ -667,21 +676,20 @@ static SQLITE_INLINE void btreeClearTrustedClean(Btree *p){
   memset(p->aTrustedClean, 0, sizeof(p->aTrustedClean));
   memset(p->aTrustedIdxOk, 0, sizeof(p->aTrustedIdxOk));
 }
-static SQLITE_INLINE void btreeSetTrustedMaskBit(u64 *aMask, Pgno iTable){
-  if( iTable>=2 && iTable<BTREE_TRUSTED_CLEAN_MAX ){
-    aMask[iTable >> 6] |= ((u64)1 << (iTable & 63));
+static SQLITE_INLINE void btreeSetTrustedMaskBit(Pgno *aSet, Pgno iTable){
+  if( iTable>=2 ){
+    Pgno *p = &aSet[BTREE_NUM_SLOT(iTable, BTREE_TRUSTED_CLEAN_BITS)];
+    if( *p==0 ) *p = iTable;
   }
 }
-static SQLITE_INLINE int btreeTestTrustedMaskBit(const u64 *aMask, Pgno iTable){
-  return iTable>=2 && iTable<BTREE_TRUSTED_CLEAN_MAX
-      && (aMask[iTable >> 6] & ((u64)1 << (iTable & 63)))!=0;
+static SQLITE_INLINE int btreeTestTrustedMaskBit(const Pgno *aSet, Pgno iTable){
+  return iTable>=2
+      && aSet[BTREE_NUM_SLOT(iTable, BTREE_TRUSTED_CLEAN_BITS)]==iTable;
 }
 static SQLITE_INLINE void btreeClearTableTrustedClean(Btree *p, Pgno iTable){
-  if( iTable>=2 && iTable<BTREE_TRUSTED_CLEAN_MAX ){
-    u64 bit = ~((u64)1 << (iTable & 63));
-    p->aTrustedClean[iTable >> 6] &= bit;
-    p->aTrustedIdxOk[iTable >> 6] &= bit;
-  }
+  int i = BTREE_NUM_SLOT(iTable, BTREE_TRUSTED_CLEAN_BITS);
+  if( p->aTrustedClean[i]==iTable ) p->aTrustedClean[i] = 0;
+  if( p->aTrustedIdxOk[i]==iTable ) p->aTrustedIdxOk[i] = 0;
 }
 static inline struct TableEntry *addTable(Btree *p, Pgno iTable, u8 flags){
   int bWasEmpty = (p->cat.n==0);
@@ -745,8 +753,8 @@ static inline void btreeDetachCatalogCursors(Btree *p){
   for(pC = p->pBt ? p->pBt->pCursor : 0; pC; pC = pC->pNext){
     if( pC->pBtree!=p ) continue;
     resetCursorTransientState(pC);
-    if( pC->pgnoRoot > 0 && pC->pgnoRoot < BTREE_OPEN_CUR_SLOTS ){
-      p->aOpenCur[pC->pgnoRoot]++;
+    if( pC->pgnoRoot > 0 ){
+      p->aOpenCur[BTREE_OPEN_CUR_SLOT(pC->pgnoRoot)]++;
       pC->countedOpenCurRoot = pC->pgnoRoot;
     }else{
       pC->countedOpenCurRoot = 0;
@@ -972,6 +980,8 @@ struct SchemaCatalogRow {
   i64 iRowid;
   Pgno oldPg;
   Pgno newPg;
+  Pgno iSlot;
+  i64 iCanonRowid;
   char *zType;
   char *zName;
   char *zTblName;
@@ -979,6 +989,8 @@ struct SchemaCatalogRow {
 };
 
 void freeSchemaCatalogRows(SchemaCatalogRow *aRows, int nRows);
+int schemaTypeRank(const char *zType);
+int schemaCatalogAssignSlots(SchemaCatalogRow *aRows, int nRows);
 int schemaNameIsInternalAutoindex(const char *zName);
 u8 *buildSchemaCatalogRecord(
   const char *zType,
@@ -1109,10 +1121,10 @@ static SQLITE_INLINE int btreeCommitKeepsTrustedClean(const Btree *p){
 }
 
 static SQLITE_INLINE void btreeRemapTrustedCleanForReload(
-  Btree *p, Btree *pReload, u64 *aNewTrusted
+  Btree *p, Btree *pReload, Pgno *aNewTrusted
 ){
   int i;
-  memset(aNewTrusted, 0, BTREE_TRUSTED_CLEAN_WORDS * sizeof(u64));
+  memset(aNewTrusted, 0, BTREE_TRUSTED_CLEAN_MAX * sizeof(Pgno));
   if( !btreeCommitKeepsTrustedClean(p) ) return;
   for(i=0; i<p->cat.n; i++){
     struct TableEntry *pOld = &p->cat.a[i];

@@ -335,26 +335,26 @@ do_test doltlite_recover_pragma_output-7.2 {
     PRAGMA main.page_count;
     PRAGMA temp.page_count;
   }
-} {9 9 0}
+} {10 10 0}
 do_test doltlite_recover_pragma_output-7.3 {
   execsql {pragma PAGE_COUNT}
-} {9}
+} {10}
 do_test doltlite_recover_pragma_output-7.4 {
   execsql {
     BEGIN;
     CREATE TABLE def(a,b,c);
     PRAGMA page_count;
   }
-} {11}
+} {12}
 do_test doltlite_recover_pragma_output-7.4b {
   execsql {pragma PAGE_COUNT}
-} {11}
+} {12}
 do_test doltlite_recover_pragma_output-7.5 {
   execsql {
     ROLLBACK;
     PRAGMA page_count;
   }
-} {9}
+} {10}
 do_test doltlite_recover_pragma_output-7.6 {
   execsql {PRAGMA page_size}
 } {1024}
