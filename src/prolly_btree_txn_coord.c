@@ -129,22 +129,23 @@ void doltliteBtreeReleasePresence(Btree *p){
 #endif
     if( bReleaseOs ) (void)btreePresenceOp(p,DOLTLITE_PRESENCE_RELEASE,p->zPresenceBranch,0);
   }
-  p->pPresenceFile = 0; p->iPresenceOffset = 0;
+  p->pPresenceFile = 0; p->iPresenceOffset = 0; p->bPresenceSynced = 0;
   sqlite3EndBenignMalloc();
   sqlite3_free(p->zPresenceBranch); p->zPresenceBranch = 0;
 }
 
-/* The connection's own branch, as Dolt's "active in another session"
-** sees it: only the main database's checked-out branch counts. */
 void doltliteBtreeSyncPresence(Btree *p){
   const char *zWant;
   ChunkStore *cs;
-  if( !btreeIsProlly(p) || !p->db || p->db->nDb<1 || p->db->aDb[0].pBt!=p ) return;
+  if( !btreeIsProlly(p) || p->bPresenceSynced ) return;
+  if( !p->db || p->db->nDb<1 || p->db->aDb[0].pBt!=p ) return;
   zWant = p->isDetached ? 0 : (p->zBranch ? p->zBranch : "main");
-  if( zWant && p->zPresenceBranch && strcmp(zWant, p->zPresenceBranch)==0 ) return;
-  if( !zWant && !p->zPresenceBranch ) return;
+  if( (zWant && p->zPresenceBranch && strcmp(zWant, p->zPresenceBranch)==0)
+   || (!zWant && !p->zPresenceBranch) ){
+    p->bPresenceSynced = 1; return;
+  }
   doltliteBtreeReleasePresence(p);
-  if( !zWant ) return;
+  if( !zWant ){ p->bPresenceSynced = 1; return; }
   cs = p->pBt->pStore;
   /* A newly opened DB with no file yet cannot hold presence until first write. */
   if( cs && !cs->isMemory && !cs->isBuffer && !cs->noReadLock
@@ -182,6 +183,7 @@ void doltliteBtreeSyncPresence(Btree *p){
       }
     }
   }
+  if( p->zPresenceBranch ) p->bPresenceSynced = 1;
   sqlite3EndBenignMalloc();
 }
 
@@ -776,9 +778,8 @@ static void commandDiscard(Btree *p, BtShared *pBt){
   chunkStoreRollback(pBt->pStore);
   if( p->bCommandBranchSaved ){
     sqlite3_free(p->zBranch);
-    p->zBranch = p->zCommandBranch;
-    p->zCommandBranch = 0;
-    p->bCommandBranchSaved = 0;
+    p->zBranch = p->zCommandBranch; p->bPresenceSynced = 0;
+    p->zCommandBranch = 0; p->bCommandBranchSaved = 0;
     p->nBranchInstall++;
     chunkStoreFollowWorkingSetBasis(pBt->pStore,
                                     p->zBranch ? p->zBranch : "main");
@@ -907,9 +908,8 @@ int btreeCommandRollback(Btree *p, BtShared *pBt, int tripCode){
     if( p->bCommandBranchSaved ){
       sqlite3_free(p->zCommandParkedBranch);
       p->zCommandParkedBranch = p->zBranch;
-      p->zBranch = p->zCommandBranch;
-      p->zCommandBranch = 0;
-      p->bCommandBranchSaved = 0;
+      p->zBranch = p->zCommandBranch; p->bPresenceSynced = 0;
+      p->zCommandBranch = 0; p->bCommandBranchSaved = 0;
       p->nBranchInstall++;
       chunkStoreFollowWorkingSetBasis(pBt->pStore,
                                       p->zBranch ? p->zBranch : "main");

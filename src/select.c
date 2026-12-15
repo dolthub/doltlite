@@ -1662,6 +1662,9 @@ KeyInfo *sqlite3KeyInfoAlloc(sqlite3 *db, int N, int X){
     p->nKeyField = (u16)N;
     p->nAllField = (u16)(N+X);
     p->enc = ENC(db);
+#ifdef DOLTLITE_PROLLY
+    p->dlKeyInfoFlags = 0;
+#endif
     p->db = db;
     p->nRef = 1;
     memset(p->aColl, 0, nExtra);

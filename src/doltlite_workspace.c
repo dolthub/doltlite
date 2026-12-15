@@ -1704,7 +1704,9 @@ static int wsDiscardRow(WorkspaceVtab *p, WorkspaceRow *r, Table *pTab){
   u32 savedDmlFlags = db->mDbFlags & (DBFLAG_InternalDml|DBFLAG_CanonicalInternalDml);
   i64 nChange = db->nChange;
   i64 nTotalChange = db->nTotalChange;
-  i64 lastRowid = db->lastRowid;
+  i64 lastRowid;
+  if( db->nLastRowidSortKey ) doltliteFlushLastRowid(db);
+  lastRowid = db->lastRowid;
 
   if( HasRowid(pTab) ){
     zRowid = pTab->iPKey>=0 ? pTab->aCol[pTab->iPKey].zCnName
@@ -1815,6 +1817,7 @@ static int wsDiscardRow(WorkspaceVtab *p, WorkspaceRow *r, Table *pTab){
   db->nChange = nChange;
   db->nTotalChange = nTotalChange;
   db->lastRowid = lastRowid;
+  db->nLastRowidSortKey = 0;
   sqlite3_free(zSql);
   doltliteRecordInfoClear(&info);
   return rc;

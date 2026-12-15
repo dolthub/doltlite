@@ -3303,6 +3303,9 @@ int sqlite3VdbeFrameRestore(VdbeFrame *pFrame){
   v->apCsr = pFrame->apCsr;
   v->nCursor = pFrame->nCursor;
   v->db->lastRowid = pFrame->lastRowid;
+#ifdef DOLTLITE_PROLLY
+  v->db->nLastRowidSortKey = 0;
+#endif
   v->nChange = pFrame->nChange;
   v->db->nChange = pFrame->nDbChange;
   sqlite3VdbeDeleteAuxData(v->db, &v->pAuxData, -1, 0);
@@ -4103,6 +4106,7 @@ int sqlite3VdbeHalt(Vdbe *p){
     }
 #ifdef DOLTLITE_PROLLY
     if( !p->readOnly
+     && DOLTLITE_UNLIKELY(db->bHasDeferredIdxVerify)
      && (p->rc==SQLITE_OK
          || (!isSpecialError
              && (p->errorAction==OE_Fail

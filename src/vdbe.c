@@ -8175,7 +8175,14 @@ case OP_Insert: {
   assert( (pOp->p5 & OPFLAG_LASTROWID)==0 || (pOp->p5 & OPFLAG_NCHANGE)!=0 );
   if( pOp->p5 & OPFLAG_NCHANGE ){
     p->nChange++;
+#ifdef DOLTLITE_PROLLY
+    if( pOp->p5 & OPFLAG_LASTROWID ){
+      db->lastRowid = x.nKey;
+      db->nLastRowidSortKey = 0;
+    }
+#else
     if( pOp->p5 & OPFLAG_LASTROWID ) db->lastRowid = x.nKey;
+#endif
   }
   assert( (pData->flags & (MEM_Blob|MEM_Str))!=0 || pData->n==0 );
   x.pData = pData->z;
@@ -9118,10 +9125,11 @@ case OP_IdxInsert: {        /* in2 */
     x.nMem = (u16)pOp->p4.i;
   }
   {
+    int bUpdateCb = (pOp->p4type==P4_TABLE && db->xUpdateCallback!=0
+        && (db->mDbFlags & DBFLAG_InternalDml)==0);
+    int bLastRowid = (pOp->p5 & OPFLAG_LASTROWID)!=0;
     int bWantRowid = (pIn2->flags & MEM_Blob)!=0
-      && ( (pOp->p5 & OPFLAG_LASTROWID)!=0
-        || (pOp->p4type==P4_TABLE && db->xUpdateCallback!=0
-            && (db->mDbFlags & DBFLAG_InternalDml)==0) );
+      ? (bUpdateCb ? 1 : (bLastRowid ? 2 : 0)) : 0;
     i64 iRowid = 0;
     int bRowid = 0;
     rc = doltliteBtreeInsertWithRowid(pC->uc.pCursor, &x,
@@ -9135,7 +9143,7 @@ case OP_IdxInsert: {        /* in2 */
     pC->cacheStatus = CACHE_STALE;
     if( rc ) goto abort_due_to_error;
     if( (pIn2->flags & MEM_Blob)!=0 ){
-      if( (pOp->p5 & OPFLAG_LASTROWID)!=0 ){
+      if( bLastRowid && bRowid!=2 ){
         if( !bRowid ){
           rc = doltliteSyntheticRowidFromRecord(
               (const u8*)pIn2->z, pIn2->n, pC->pKeyInfo, &iRowid);
@@ -9143,9 +9151,9 @@ case OP_IdxInsert: {        /* in2 */
           bRowid = 1;
         }
         db->lastRowid = iRowid;
+        db->nLastRowidSortKey = 0;
       }
-      if( pOp->p4type==P4_TABLE && db->xUpdateCallback!=0
-       && (db->mDbFlags & DBFLAG_InternalDml)==0 ){
+      if( bUpdateCb ){
         Table *pTab = pOp->p4.pTab;
         if( pTab && pTab->aCol && VisibleRowid(pTab) && pC->iDb>=0 ){
           if( !bRowid ){
@@ -10384,6 +10392,9 @@ case OP_Program: {        /* jump0 */
 
   p->nFrame++;
   pFrame->pParent = p->pFrame;
+#ifdef DOLTLITE_PROLLY
+  if( DOLTLITE_UNLIKELY(db->nLastRowidSortKey) ) doltliteFlushLastRowid(db);
+#endif
   pFrame->lastRowid = db->lastRowid;
   pFrame->nChange = p->nChange;
   pFrame->nDbChange = p->db->nChange;
@@ -11726,6 +11737,9 @@ case OP_VUpdate: {
     if( rc==SQLITE_OK && pOp->p1 ){
       assert( nArg>1 && apArg[0] && (apArg[0]->flags&MEM_Null) );
       db->lastRowid = rowid;
+#ifdef DOLTLITE_PROLLY
+      db->nLastRowidSortKey = 0;
+#endif
     }
     if( (rc&0xff)==SQLITE_CONSTRAINT && pOp->p4.pVtab->bConstraint ){
       if( pOp->p5==OE_Ignore ){

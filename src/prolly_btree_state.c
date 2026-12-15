@@ -878,9 +878,8 @@ int doltliteBtreeHydrateDeferred(Btree *p){
         sqlite3_free(data);
         if( rc!=SQLITE_OK ) return rc;
       }
-      p->headCommit = commit;
-      p->vc.stagedCatalog = loadedCatHash;
-      p->isDetached = 1;
+      p->headCommit = commit; p->vc.stagedCatalog = loadedCatHash;
+      p->isDetached = 1; p->bPresenceSynced = 0;
     }
   }else if( p->bDeferredDefaultBranch ){
     const char *zDef = chunkStoreGetDefaultBranch(cs);
@@ -891,8 +890,7 @@ int doltliteBtreeHydrateDeferred(Btree *p){
   }
   if( rc!=SQLITE_OK ) return rc;
   if( zPrepared ){
-    zOldBranch = p->zBranch;
-    p->zBranch = zPrepared;
+    zOldBranch = p->zBranch; p->zBranch = zPrepared; p->bPresenceSynced = 0;
   }
 
   if( !p->bDeferredRevision || zPrepared ){
