@@ -1568,10 +1568,11 @@ static int cacheIsWideLeaf(const ProllyCacheEntry *p){
       && p->node.nData>=(i64)p->node.nItems*PROLLY_CACHE_WIDE_VALUE;
 }
 
-SQLITE_NOINLINE void prollyCacheReleaseSlow(
+void prollyCacheRelease(
   ProllyCache *cache, ProllyCacheEntry *entry
 ){
-  assert( entry->nRef==0 );
+  assert( entry->nRef>0 );
+  if( --entry->nRef>0 ) return;
   if( entry->bTransient ){
     cacheEntryFree(entry);
     return;
@@ -1596,9 +1597,12 @@ void prollyCacheStealBegin(ProllyCache *cache, ProllyCacheEntry *pOld){
   assert( prollyCacheCanSteal(cache, pOld) );
   if( cache->bAnyChildWired && pOld->bChildWired ) cacheBumpEvictGen(cache);
   pOld->bChildWired = 0;
-  sqlite3_free(pOld->apChild);
-  pOld->apChild = 0;
-  pOld->childGen = 0;
+  if( pOld->apChild ){
+    pOld->nEntryBytes -= (u32)sqlite3_msize(pOld->apChild);
+    sqlite3_free(pOld->apChild);
+    pOld->apChild = 0;
+    pOld->childGen = 0;
+  }
   if( pOld->bReadAheadUnused && cache->nReadAheadStarved ){
     cache->nReadAheadStarved--;
   }

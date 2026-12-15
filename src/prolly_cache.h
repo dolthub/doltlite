@@ -193,20 +193,7 @@ ProllyCacheEntry *prollyCachePutTransientOwned(
                                       u8 *pData, int nData, int nDataPhys,
                                       int *pRc);
 
-void prollyCacheReleaseSlow(ProllyCache *cache, ProllyCacheEntry *entry);
-static SQLITE_INLINE void prollyCacheRelease(
-  ProllyCache *cache, ProllyCacheEntry *entry
-){
-  assert( entry->nRef>0 );
-  if( --entry->nRef>0 ) return;
-  if( !entry->bTransient
-   && (!entry->bAllowPrefix || entry->bWideFull || entry->node.level!=0
-       || entry->node.nData < (i64)entry->node.nItems * 2048)
-   && cache->nByte<=cache->nMaxByte ){
-    return;
-  }
-  prollyCacheReleaseSlow(cache, entry);
-}
+void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry);
 void prollyCacheReleaseScan(ProllyCache *cache, ProllyCacheEntry *entry);
 i64 prollyCacheCompactBytes(const ProllyNode *pNode);
 
