@@ -1164,11 +1164,25 @@ int doltliteGetReaderColumnNames(
   return columnNamesLoad(db, "main", zTable, ci, 1);
 }
 
+/* Serial type lengths for 1-byte varints (< 128); 0x80 flags reserved
+** serial types 10 and 11 so an 8-byte SWAR batch rejects them in one check. */
+static const u8 aDlSmallSerialLen[128] = {
+   0,  1,  2,  3,  4,  6,  8,  8,  0,  0, 0x80, 0x80, 0,  0,  1,  1,
+   2,  2,  3,  3,  4,  4,  5,  5,  6,  6,  7,  7,  8,  8,  9,  9,
+  10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17,
+  18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25,
+  26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 31, 31, 32, 32, 33, 33,
+  34, 34, 35, 35, 36, 36, 37, 37, 38, 38, 39, 39, 40, 40, 41, 41,
+  42, 42, 43, 43, 44, 44, 45, 45, 46, 46, 47, 47, 48, 48, 49, 49,
+  50, 50, 51, 51, 52, 52, 53, 53, 54, 54, 55, 55, 56, 56, 57, 57
+};
+
 int doltliteParseRecordStrict(
   const u8 *pData,
   int nData,
   DoltliteRecordInfo *pInfo
 ){
+  const u64 kHigh = ((u64)0x80808080U << 32) | 0x80808080U;
   const u8 *p;
   const u8 *pEnd;
   u64 hdrSize;
@@ -1190,31 +1204,157 @@ int doltliteParseRecordStrict(
   p = pData;
   pEnd = pData + nData;
 
-  hdrBytes = dlReadVarint(p, pEnd, &hdrSize);
-  if( hdrBytes<=0 ) return SQLITE_CORRUPT;
+  if( p[0]<0x80 ){
+    hdrSize = p[0];
+    hdrBytes = 1;
+  }else{
+    hdrBytes = dlReadVarint(p, pEnd, &hdrSize);
+    if( hdrBytes<=0 ) return SQLITE_CORRUPT;
+  }
   if( hdrSize < (u64)hdrBytes || hdrSize > (u64)nData ) return SQLITE_CORRUPT;
   p += hdrBytes;
   pHdrEnd = pData + (int)hdrSize;
   off = (int)hdrSize;
 
   while( p < pHdrEnd ){
-    u64 st;
-    int stBytes = dlReadVarint(p, pHdrEnd, &st);
-    int nSerial;
-    if( stBytes<=0 ) goto parse_corrupt;
-    if( st==10 || st==11 || st>(u64)INT_MAX ) goto parse_corrupt;
-    if( nField >= DOLTLITE_MAX_RECORD_FIELDS ) goto parse_corrupt;
-    if( doltliteRecordInfoGrow(pInfo, nField+1)!=SQLITE_OK ){
-      doltliteRecordInfoClear(pInfo);
-      return SQLITE_NOMEM;
+    if( (size_t)(pHdrEnd - p) >= 8 && nField + 8 <= DOLTLITE_MAX_RECORD_FIELDS ){
+      u64 w;
+      memcpy(&w, p, 8);
+      if( (w & kHigh)==0 ){
+        u32 t0 = p[0], t1 = p[1], t2 = p[2], t3 = p[3];
+        u32 t4 = p[4], t5 = p[5], t6 = p[6], t7 = p[7];
+        u32 l0 = aDlSmallSerialLen[t0], l1 = aDlSmallSerialLen[t1];
+        u32 l2 = aDlSmallSerialLen[t2], l3 = aDlSmallSerialLen[t3];
+        u32 l4 = aDlSmallSerialLen[t4], l5 = aDlSmallSerialLen[t5];
+        u32 l6 = aDlSmallSerialLen[t6], l7 = aDlSmallSerialLen[t7];
+        int s01, s23, s45, s67, s03, s07;
+        if( ((l0 | l1 | l2 | l3 | l4 | l5 | l6 | l7) & 0x80U)!=0 ){
+          goto parse_corrupt;
+        }
+        s01 = (int)(l0 + l1);
+        s23 = (int)(l2 + l3);
+        s45 = (int)(l4 + l5);
+        s67 = (int)(l6 + l7);
+        s03 = s01 + s23;
+        s07 = s03 + (s45 + s67);
+        if( s07 > nData - off ) goto parse_corrupt;
+        if( nField + 8 > pInfo->nAlloc ){
+          if( doltliteRecordInfoGrowCopy(pInfo, nField, nField + 8)!=SQLITE_OK ){
+            doltliteRecordInfoClear(pInfo);
+            return SQLITE_NOMEM;
+          }
+        }
+        {
+          int *aType = pInfo->aType + nField;
+          int *aOffset = pInfo->aOffset + nField;
+          int o4 = off + s03;
+          aType[0] = (int)t0; aType[1] = (int)t1;
+          aType[2] = (int)t2; aType[3] = (int)t3;
+          aType[4] = (int)t4; aType[5] = (int)t5;
+          aType[6] = (int)t6; aType[7] = (int)t7;
+          aOffset[0] = off;
+          aOffset[1] = off + (int)l0;
+          aOffset[2] = off + s01;
+          aOffset[3] = off + s01 + (int)l2;
+          aOffset[4] = o4;
+          aOffset[5] = o4 + (int)l4;
+          aOffset[6] = o4 + s45;
+          aOffset[7] = o4 + s45 + (int)l6;
+          off = o4 + (s45 + s67);
+          nField += 8;
+          p += 8;
+          continue;
+        }
+      }
     }
-    p += stBytes;
-    nSerial = dlSerialTypeLen(st);
-    if( nSerial<0 || nSerial>nData-off ) goto parse_corrupt;
-    pInfo->aType[nField] = (int)st;
-    pInfo->aOffset[nField] = off;
-    off += nSerial;
-    nField++;
+    if( (size_t)(pHdrEnd - p) >= 4 && nField + 4 <= DOLTLITE_MAX_RECORD_FIELDS ){
+      u32 w4;
+      memcpy(&w4, p, 4);
+      if( (w4 & 0x80808080U)==0 ){
+        u32 t0 = p[0], t1 = p[1], t2 = p[2], t3 = p[3];
+        u32 l0 = aDlSmallSerialLen[t0], l1 = aDlSmallSerialLen[t1];
+        u32 l2 = aDlSmallSerialLen[t2], l3 = aDlSmallSerialLen[t3];
+        int s01, s03;
+        if( ((l0 | l1 | l2 | l3) & 0x80U)!=0 ){
+          goto parse_corrupt;
+        }
+        s01 = (int)(l0 + l1);
+        s03 = s01 + (int)(l2 + l3);
+        if( s03 > nData - off ) goto parse_corrupt;
+        if( nField + 4 > pInfo->nAlloc ){
+          if( doltliteRecordInfoGrowCopy(pInfo, nField, nField + 4)!=SQLITE_OK ){
+            doltliteRecordInfoClear(pInfo);
+            return SQLITE_NOMEM;
+          }
+        }
+        {
+          int *aType = pInfo->aType + nField;
+          int *aOffset = pInfo->aOffset + nField;
+          aType[0] = (int)t0; aType[1] = (int)t1;
+          aType[2] = (int)t2; aType[3] = (int)t3;
+          aOffset[0] = off;
+          aOffset[1] = off + (int)l0;
+          aOffset[2] = off + s01;
+          aOffset[3] = off + s01 + (int)l2;
+          off += s03;
+          nField += 4;
+          p += 4;
+          continue;
+        }
+      }
+    }
+    if( p[0]<0x80 ){
+      u32 st = p[0];
+      u32 nSerial = aDlSmallSerialLen[st];
+      if( (nSerial & 0x80U)!=0 ) goto parse_corrupt;
+      if( nField >= DOLTLITE_MAX_RECORD_FIELDS ) goto parse_corrupt;
+      if( (int)nSerial > nData - off ) goto parse_corrupt;
+      if( nField + 1 > pInfo->nAlloc ){
+        if( doltliteRecordInfoGrowCopy(pInfo, nField, nField + 1)!=SQLITE_OK ){
+          doltliteRecordInfoClear(pInfo);
+          return SQLITE_NOMEM;
+        }
+      }
+      pInfo->aType[nField] = (int)st;
+      pInfo->aOffset[nField] = off;
+      off += (int)nSerial;
+      nField++;
+      p++;
+    }else if( p[0]>0x80 && (size_t)(pHdrEnd - p)>=2 && p[1]<0x80 ){
+      u32 st = ((u32)(p[0] & 0x7f) << 7) | p[1];
+      int nSerial = (int)((st - 12) >> 1);
+      if( nField >= DOLTLITE_MAX_RECORD_FIELDS ) goto parse_corrupt;
+      if( nSerial > nData - off ) goto parse_corrupt;
+      if( nField + 1 > pInfo->nAlloc ){
+        if( doltliteRecordInfoGrowCopy(pInfo, nField, nField + 1)!=SQLITE_OK ){
+          doltliteRecordInfoClear(pInfo);
+          return SQLITE_NOMEM;
+        }
+      }
+      pInfo->aType[nField] = (int)st;
+      pInfo->aOffset[nField] = off;
+      off += nSerial;
+      nField++;
+      p += 2;
+    }else{
+      u64 st;
+      int stBytes = dlReadVarint(p, pHdrEnd, &st);
+      int nSerial;
+      if( stBytes<=0 ) goto parse_corrupt;
+      if( st==10 || st==11 || st>(u64)INT_MAX ) goto parse_corrupt;
+      if( nField >= DOLTLITE_MAX_RECORD_FIELDS ) goto parse_corrupt;
+      nSerial = dlSerialTypeLen(st);
+      if( nSerial<0 || nSerial>nData-off ) goto parse_corrupt;
+      if( doltliteRecordInfoGrowCopy(pInfo, nField, nField + 1)!=SQLITE_OK ){
+        doltliteRecordInfoClear(pInfo);
+        return SQLITE_NOMEM;
+      }
+      p += stBytes;
+      pInfo->aType[nField] = (int)st;
+      pInfo->aOffset[nField] = off;
+      off += nSerial;
+      nField++;
+    }
   }
   if( p != pHdrEnd ) goto parse_corrupt;
   if( off != nData ) goto parse_corrupt;
