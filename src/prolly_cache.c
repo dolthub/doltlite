@@ -193,6 +193,7 @@ static SQLITE_INLINE void cacheEntryInitHeader(
   pEntry->bTransient = bTransient; pEntry->bAllowPrefix = 0;
   pEntry->bReadAheadUnused = 0; pEntry->bWideFull = 0;
   pEntry->bWideRow = 0; pEntry->bPointInternal = 0; pEntry->bInlineCV = 0;
+  pEntry->bChildWired = 0;
   pEntry->pPacked = 0; pEntry->pBorrow = pBorrow;
   pEntry->iTouch = 0; pEntry->pLruNext = 0; pEntry->pLruPrev = 0;
 }
@@ -388,6 +389,7 @@ void prollyCacheSetChild(
     cache->bAnyChildWired = 1;
   }
   pParent->apChild[slot] = pChild;
+  pChild->bChildWired = 1;
 }
 
 void prollyCacheSetChunkCVs(
@@ -1566,7 +1568,9 @@ static int cacheIsWideLeaf(const ProllyCacheEntry *p){
       && p->node.nData>=(i64)p->node.nItems*PROLLY_CACHE_WIDE_VALUE;
 }
 
-void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry){
+void prollyCacheRelease(
+  ProllyCache *cache, ProllyCacheEntry *entry
+){
   assert( entry->nRef>0 );
   if( --entry->nRef>0 ) return;
   if( entry->bTransient ){
@@ -1591,7 +1595,14 @@ void prollyCacheRelease(ProllyCache *cache, ProllyCacheEntry *entry){
 void prollyCacheStealBegin(ProllyCache *cache, ProllyCacheEntry *pOld){
   i64 nBytes = cacheEntryBytes(pOld);
   assert( prollyCacheCanSteal(cache, pOld) );
-  if( cache->bAnyChildWired ) cacheBumpEvictGen(cache);
+  if( cache->bAnyChildWired && pOld->bChildWired ) cacheBumpEvictGen(cache);
+  pOld->bChildWired = 0;
+  if( pOld->apChild ){
+    pOld->nEntryBytes -= (u32)sqlite3_msize(pOld->apChild);
+    sqlite3_free(pOld->apChild);
+    pOld->apChild = 0;
+    pOld->childGen = 0;
+  }
   if( pOld->bReadAheadUnused && cache->nReadAheadStarved ){
     cache->nReadAheadStarved--;
   }
@@ -1689,7 +1700,8 @@ int prollyCacheRebindBorrowed(
     }
     return 0;
   }
-  if( cache->bAnyChildWired ) cacheBumpEvictGen(cache);
+  if( cache->bAnyChildWired && pOld->bChildWired ) cacheBumpEvictGen(cache);
+  pOld->bChildWired = 0;
   if( pOld->bReadAheadUnused && cache->nReadAheadStarved ){
     cache->nReadAheadStarved--;
   }

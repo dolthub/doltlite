@@ -285,42 +285,13 @@ static int initCursorAtRoot(ProllyCursor *cur, ProllyCacheEntry **ppRoot){
   return SQLITE_OK;
 }
 
-static int descendToChild(ProllyCursor *cur, int childSlot,
-                          int childIdx, ProllyCacheEntry **ppChild){
-  ProllyCacheEntry *pParent = cur->aLevel[cur->iLevel].pEntry;
+static SQLITE_NOINLINE int descendToChildSlow(
+  ProllyCursor *cur, ProllyCacheEntry *pParent, int childSlot,
+  int childIdx, ProllyCacheEntry **ppChild
+){
   ProllyHash childHash;
   ProllyCacheEntry *pChild = 0;
   int rc;
-
-  assert( pParent->node.level>0 );
-  assert( childSlot>=0 && childSlot<(int)pParent->node.nItems );
-  assert( prollyNodeOffset(pParent->node.pValOff, childSlot)
-          == (u32)childSlot * PROLLY_HASH_SIZE );
-
-  if( cur->iLevel+1>=PROLLY_CURSOR_MAX_DEPTH ){
-    prollyCursorReleaseAll(cur);
-    return SQLITE_CORRUPT;
-  }
-
-  if( !cur->pStore->pChunkSource ){
-    pChild = prollyCacheGetChild(cur->pCache, pParent, childSlot,
-                                 cur->bLargeScan, cur->bAllowPrefix);
-    if( pChild ){
-      if( !cur->bLargeScan && pChild->node.level>0 && !pChild->bPointInternal ){
-        prollyCacheNotePointRead(cur->pCache, pChild);
-      }
-      if( cur->bAllowPrefix ) pChild->bAllowPrefix = 1;
-      if( cur->bWriteScan ) pChild->bScanOnly |= PROLLY_CACHE_SCAN_KEEP;
-      cur->iLevel++;
-      cur->aLevel[cur->iLevel].pEntry = pChild;
-      cur->aLevel[cur->iLevel].idx = childIdx;
-      if( cur->iLevel+1 < PROLLY_CURSOR_MAX_DEPTH ){
-        cur->aLevel[cur->iLevel+1].pEntry = 0;
-      }
-      if( ppChild ) *ppChild = pChild;
-      return SQLITE_OK;
-    }
-  }
 
   memcpy(childHash.data,
          pParent->node.pValData + (size_t)childSlot * PROLLY_HASH_SIZE,
@@ -349,6 +320,44 @@ static int descendToChild(ProllyCursor *cur, int childSlot,
   }
   if( ppChild ) *ppChild = pChild;
   return SQLITE_OK;
+}
+
+static SQLITE_INLINE int descendToChild(ProllyCursor *cur, int childSlot,
+                          int childIdx, ProllyCacheEntry **ppChild){
+  ProllyCacheEntry *pParent = cur->aLevel[cur->iLevel].pEntry;
+  ProllyCacheEntry *pChild = 0;
+
+  assert( pParent->node.level>0 );
+  assert( childSlot>=0 && childSlot<(int)pParent->node.nItems );
+  assert( prollyNodeOffset(pParent->node.pValOff, childSlot)
+          == (u32)childSlot * PROLLY_HASH_SIZE );
+
+  if( cur->iLevel+1>=PROLLY_CURSOR_MAX_DEPTH ){
+    prollyCursorReleaseAll(cur);
+    return SQLITE_CORRUPT;
+  }
+
+  if( !cur->pStore->pChunkSource ){
+    pChild = prollyCacheGetChild(cur->pCache, pParent, childSlot,
+                                 cur->bLargeScan, cur->bAllowPrefix);
+    if( pChild ){
+      if( !cur->bLargeScan && pChild->node.level>0 && !pChild->bPointInternal ){
+        prollyCacheNotePointRead(cur->pCache, pChild);
+      }
+      if( cur->bAllowPrefix && !pChild->bAllowPrefix ) pChild->bAllowPrefix = 1;
+      if( cur->bWriteScan ) pChild->bScanOnly |= PROLLY_CACHE_SCAN_KEEP;
+      cur->iLevel++;
+      cur->aLevel[cur->iLevel].pEntry = pChild;
+      cur->aLevel[cur->iLevel].idx = childIdx;
+      if( cur->iLevel+1 < PROLLY_CURSOR_MAX_DEPTH ){
+        cur->aLevel[cur->iLevel+1].pEntry = 0;
+      }
+      if( ppChild ) *ppChild = pChild;
+      return SQLITE_OK;
+    }
+  }
+
+  return descendToChildSlow(cur, pParent, childSlot, childIdx, ppChild);
 }
 
 static int descendToExtremeLeaf(ProllyCursor *cur, int bRight){
