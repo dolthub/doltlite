@@ -397,6 +397,17 @@ static int catalogAddSchemaRows(
   return rc;
 }
 
+/* Whether the catalog holds the entry as the record describes it: a table
+** under that name, or not a table. A commit that changed no schema can
+** write an entry's type and name anew and leave the catalog as it was. */
+static int catalogEntryNamedAs(
+  const struct TableEntry *pTE, const CatalogRawEntry *e
+){
+  if( e->nType!=5 || memcmp(e->pType, "table", 5)!=0 ) return pTE->zName==0;
+  return pTE->zName && (int)strlen(pTE->zName)==e->nName
+      && memcmp(pTE->zName, e->pName, e->nName)==0;
+}
+
 /* The commit record for a transaction whose only schema change is new tables
 ** and indexes: the committed record and schema table with those objects
 ** added, each under the number and row id its name gives it. SQLITE_NOTFOUND
@@ -504,7 +515,8 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
       pTE = findTable(pBtree, (Pgno)e.iTable);
       if( !pTE || pTE->flags!=e.flags
        || (e.iTable!=1 && memcmp(e.pSchemaHash, pTE->schemaHash.data,
-                                 PROLLY_HASH_SIZE)!=0) ){
+                                 PROLLY_HASH_SIZE)!=0)
+       || (e.iTable>1 && !catalogEntryNamedAs(pTE, &e)) ){
         rc = SQLITE_NOTFOUND;
         break;
       }
