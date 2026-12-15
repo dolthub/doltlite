@@ -1418,6 +1418,93 @@ static SQLITE_NOINLINE int doltliteVdbeColumnSortKey(
   return rcSk;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+# define DL_UNLIKELY(x) __builtin_expect((x)!=0, 0)
+#else
+# define DL_UNLIKELY(x) (x)
+#endif
+
+/* Speculatively finish header parsing on rows accessed for multiple columns.
+** Stops without error on any invalid or 3+-byte serial type so corrupt trailing
+** columns stay invisible unless actually requested. */
+static SQLITE_NOINLINE void doltliteVdbeColumnHeaderSpeculate(
+  VdbeCursor *pC,
+  u32 offset32
+){
+  const u8 * const aLen = sqlite3SmallTypeSizes;
+  const u64 kHigh = ((u64)0x80808080U << 32) | 0x80808080U;
+  const u8 * const zData = pC->aRow;
+  u32 * const aType = pC->aType;
+  u32 * const aOffset = pC->aOffset;
+  const u8 *zHdr = zData + pC->iHdrOffset;
+  const u8 * const zEndHdr = zData + aOffset[0];
+  int i = pC->nHdrParsed;
+  int nLimit = (int)pC->nField;
+  u32 paySize = pC->payloadSize;
+  u64 offset64 = offset32;
+
+  while( i < nLimit && zHdr < zEndHdr ){
+    size_t nRem = (size_t)(zEndHdr - zHdr);
+    if( i + 8 <= nLimit && nRem >= 8 ){
+      u64 w;
+      memcpy(&w, zHdr, 8);
+      if( (w & kHigh)==0 ){
+        u32 t0 = zHdr[0], t1 = zHdr[1], t2 = zHdr[2], t3 = zHdr[3];
+        u32 t4 = zHdr[4], t5 = zHdr[5], t6 = zHdr[6], t7 = zHdr[7];
+        u32 l0 = aLen[t0], l1 = aLen[t1], l2 = aLen[t2], l3 = aLen[t3];
+        u32 l4 = aLen[t4], l5 = aLen[t5], l6 = aLen[t6], l7 = aLen[t7];
+        u32 s01 = l0 + l1, s23 = l2 + l3, s45 = l4 + l5, s67 = l6 + l7;
+        u32 s03 = s01 + s23;
+        u64 newOff = offset64 + (s03 + (s45 + s67));
+        if( newOff > paySize || (nRem==8 && newOff!=paySize) ) break;
+        {
+          u64 o3 = offset64 + s03;
+          aType[i]   = t0; aType[i+1] = t1; aType[i+2] = t2; aType[i+3] = t3;
+          aType[i+4] = t4; aType[i+5] = t5; aType[i+6] = t6; aType[i+7] = t7;
+          aOffset[i+1] = (u32)(offset64 + l0);
+          aOffset[i+2] = (u32)(offset64 + s01);
+          aOffset[i+3] = (u32)(offset64 + s01 + l2);
+          aOffset[i+4] = (u32)o3;
+          aOffset[i+5] = (u32)(o3 + l4);
+          aOffset[i+6] = (u32)(o3 + s45);
+          aOffset[i+7] = (u32)(o3 + s45 + l6);
+          aOffset[i+8] = (u32)newOff;
+        }
+        offset64 = newOff;
+        zHdr += 8;
+        i += 8;
+        continue;
+      }
+    }
+    {
+      u32 ts = zHdr[0];
+      u64 newOff;
+      if( ts<0x80 ){
+        newOff = offset64 + aLen[ts];
+        if( newOff > paySize || (nRem==1 && newOff!=paySize) ) break;
+        aType[i] = ts;
+        aOffset[i+1] = (u32)newOff;
+        offset64 = newOff;
+        zHdr++;
+        i++;
+      }else if( ts>0x80 && nRem>=2 && zHdr[1]<0x80 ){
+        ts = ((ts & 0x7f) << 7) | zHdr[1];
+        newOff = offset64 + ((ts - 12) >> 1);
+        if( newOff > paySize || (nRem==2 && newOff!=paySize) ) break;
+        aType[i] = ts;
+        aOffset[i+1] = (u32)newOff;
+        offset64 = newOff;
+        zHdr += 2;
+        i++;
+      }else{
+        break;
+      }
+    }
+  }
+  pC->nHdrParsed = (u16)i;
+  pC->iHdrOffset = (u32)(zHdr - zData);
+}
+
 static SQLITE_NOINLINE int doltliteVdbeIdxKeyCompareProlly(
   BtCursor *pCur,
   UnpackedRecord *pIdxKey,
@@ -4805,13 +4892,72 @@ op_column_restart:
  
       /* Fill in pC->aType[i] and aOffset[i] values through the p2-th field. */
     op_column_read_header:
+#ifdef DOLTLITE_PROLLY
+      {
+      int bMultiCol = (pC->nHdrParsed > 0);
       i = pC->nHdrParsed;
       offset64 = aOffset[i];
       zHdr = zData + pC->iHdrOffset;
       zEndHdr = zData + aOffset[0];
       testcase( zHdr>=zEndHdr );
+      if( DL_UNLIKELY((u32)i + 3 <= p2 && zHdr < zEndHdr
+       && (size_t)(zEndHdr - zHdr) >= 4) ){
+      op_column_swar_loop:
+        while( (u32)i + 7 <= p2 && (size_t)(zEndHdr - zHdr) >= 8 ){
+          u64 w;
+          memcpy(&w, zHdr, 8);
+          if( (w & (((u64)0x80808080U << 32) | 0x80808080U))!=0 ) break;
+          {
+            u32 t0 = zHdr[0], t1 = zHdr[1], t2 = zHdr[2], t3 = zHdr[3];
+            u32 t4 = zHdr[4], t5 = zHdr[5], t6 = zHdr[6], t7 = zHdr[7];
+            u32 l0 = sqlite3SmallTypeSizes[t0], l1 = sqlite3SmallTypeSizes[t1];
+            u32 l2 = sqlite3SmallTypeSizes[t2], l3 = sqlite3SmallTypeSizes[t3];
+            u32 l4 = sqlite3SmallTypeSizes[t4], l5 = sqlite3SmallTypeSizes[t5];
+            u32 l6 = sqlite3SmallTypeSizes[t6], l7 = sqlite3SmallTypeSizes[t7];
+            u32 s01 = l0 + l1, s23 = l2 + l3, s45 = l4 + l5, s67 = l6 + l7;
+            u32 s03 = s01 + s23;
+            u64 o3 = offset64 + s03;
+            pC->aType[i]   = t0; pC->aType[i+1] = t1;
+            pC->aType[i+2] = t2; pC->aType[i+3] = t3;
+            pC->aType[i+4] = t4; pC->aType[i+5] = t5;
+            pC->aType[i+6] = t6; pC->aType[i+7] = t7;
+            aOffset[i+1] = (u32)(offset64 + l0);
+            aOffset[i+2] = (u32)(offset64 + s01);
+            aOffset[i+3] = (u32)(offset64 + s01 + l2);
+            aOffset[i+4] = (u32)o3;
+            aOffset[i+5] = (u32)(o3 + l4);
+            aOffset[i+6] = (u32)(o3 + s45);
+            aOffset[i+7] = (u32)(o3 + s45 + l6);
+            offset64 = o3 + (s45 + s67);
+            aOffset[i+8] = (u32)offset64;
+            t = t7;
+            zHdr += 8;
+            i += 8;
+          }
+        }
+        if( (u32)i + 3 <= p2 && (size_t)(zEndHdr - zHdr) >= 4 ){
+          u32 w4;
+          memcpy(&w4, zHdr, 4);
+          if( (w4 & 0x80808080U)==0 ){
+            u32 t0 = zHdr[0], t1 = zHdr[1], t2 = zHdr[2], t3 = zHdr[3];
+            u32 l0 = sqlite3SmallTypeSizes[t0], l1 = sqlite3SmallTypeSizes[t1];
+            u32 l2 = sqlite3SmallTypeSizes[t2], l3 = sqlite3SmallTypeSizes[t3];
+            u32 s01 = l0 + l1, s23 = l2 + l3;
+            pC->aType[i]   = t0; pC->aType[i+1] = t1;
+            pC->aType[i+2] = t2; pC->aType[i+3] = t3;
+            aOffset[i+1] = (u32)(offset64 + l0);
+            aOffset[i+2] = (u32)(offset64 + s01);
+            aOffset[i+3] = (u32)(offset64 + s01 + l2);
+            offset64 += s01 + s23;
+            aOffset[i+4] = (u32)offset64;
+            t = t3;
+            zHdr += 4;
+            i += 4;
+          }
+        }
+        if( (u32)i > p2 || zHdr >= zEndHdr ) goto op_column_hdr_check;
+      }
       do{
-#ifdef DOLTLITE_PROLLY
         if( (pC->aType[i] = t = zHdr[0])<0x80 ){
           zHdr++;
           offset64 += sqlite3VdbeOneByteSerialTypeLen(t);
@@ -4820,12 +4966,50 @@ op_column_restart:
           pC->aType[i] = t;
           zHdr += 2;
           offset64 += (t - 12) >> 1;
+          aOffset[++i] = (u32)(offset64 & 0xffffffff);
+          if( (u32)i > p2 || zHdr >= zEndHdr ) break;
+          if( DL_UNLIKELY((u32)i + 3 <= p2 && (size_t)(zEndHdr - zHdr) >= 4) ){
+            goto op_column_swar_loop;
+          }
+          continue;
         }else{
-          zHdr += sqlite3GetVarint32(zHdr, &t);
+          u32 tSlow;
+          zHdr += sqlite3GetVarint32(zHdr, &tSlow);
+          t = tSlow;
           pC->aType[i] = t;
           offset64 += sqlite3VdbeSerialTypeLen(t);
         }
+        aOffset[++i] = (u32)(offset64 & 0xffffffff);
+      }while( (u32)i<=p2 && zHdr<zEndHdr );
+
+    op_column_hdr_check:
+      if( (zHdr>=zEndHdr && (zHdr>zEndHdr || offset64!=pC->payloadSize))
+       || (offset64 > pC->payloadSize)
+      ){
+        if( aOffset[0]==0 ){
+          i = 0;
+          zHdr = zEndHdr;
+        }else{
+          if( pC->aRow==0 ) sqlite3VdbeMemRelease(&sMem);
+          goto op_column_corrupt;
+        }
+      }
+
+      pC->nHdrParsed = i;
+      pC->iHdrOffset = (u32)(zHdr - zData);
+      if( pC->aRow==0 ){
+        sqlite3VdbeMemRelease(&sMem);
+      }else if( DL_UNLIKELY(bMultiCol && i<(int)pC->nField && zHdr<zEndHdr) ){
+        doltliteVdbeColumnHeaderSpeculate(pC, (u32)offset64);
+      }
+      }
 #else
+      i = pC->nHdrParsed;
+      offset64 = aOffset[i];
+      zHdr = zData + pC->iHdrOffset;
+      zEndHdr = zData + aOffset[0];
+      testcase( zHdr>=zEndHdr );
+      do{
         if( (pC->aType[i] = t = zHdr[0])<0x80 ){
           zHdr++;
           offset64 += sqlite3VdbeOneByteSerialTypeLen(t);
@@ -4834,7 +5018,6 @@ op_column_restart:
           pC->aType[i] = t;
           offset64 += sqlite3VdbeSerialTypeLen(t);
         }
-#endif
         aOffset[++i] = (u32)(offset64 & 0xffffffff);
       }while( (u32)i<=p2 && zHdr<zEndHdr );
 
@@ -4858,6 +5041,7 @@ op_column_restart:
       pC->nHdrParsed = i;
       pC->iHdrOffset = (u32)(zHdr - zData);
       if( pC->aRow==0 ) sqlite3VdbeMemRelease(&sMem);
+#endif
     }else{
       t = 0;
     }

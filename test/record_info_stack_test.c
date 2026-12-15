@@ -389,6 +389,237 @@ static void test_schema_loader_wide_record_no_leak(void){
   sqlite3_close(db);
 }
 
+static void test_swar_record_header_edge_cases(void){
+  DoltliteRecordInfo info = {0};
+  int pos, stBad, nCols;
+
+  /* Reserved serial types 10 and 11 at every lane of 8-byte and 4-byte SWAR. */
+  for(nCols=4; nCols<=12; nCols+=4){
+    for(pos=0; pos<nCols; pos++){
+      for(stBad=10; stBad<=11; stBad++){
+        u8 *pBuf = (u8*)sqlite3_malloc(1 + nCols);
+        int rc;
+        check("swar_reserved_alloc", pBuf!=0);
+        if( !pBuf ) continue;
+        pBuf[0] = (u8)(1 + nCols);
+        memset(pBuf + 1, 8, (size_t)nCols);
+        pBuf[1 + pos] = (u8)stBad;
+        rc = doltliteParseRecordStrict(pBuf, 1 + nCols, &info);
+        check("swar_rejects_reserved_type",
+              rc==SQLITE_CORRUPT && info.nField==0);
+        doltliteRecordInfoClear(&info);
+        sqlite3_free(pBuf);
+      }
+    }
+  }
+
+  /* Exact-sized heap buffers (zero trailing slop) across all header widths,
+  ** mixed 1-byte, 2-byte, 3-byte, and redundant varints, plus truncation. */
+  {
+    int widths[] = { 1, 3, 4, 5, 7, 8, 9, 12, 15, 16, 31, 32, 33, 40, 72, 96 };
+    int w;
+    for(w=0; w<(int)(sizeof(widths)/sizeof(widths[0])); w++){
+      int nf = widths[w];
+      DoltliteSerialValue *aVal = (DoltliteSerialValue*)calloc(
+          (size_t)nf, sizeof(DoltliteSerialValue));
+      char bigTxt[9000];
+      char medTxt[100];
+      u8 *pRec = 0;
+      int nRec = 0;
+      int k, ok = 1;
+      memset(bigTxt, 'B', sizeof(bigTxt));
+      memset(medTxt, 'M', sizeof(medTxt));
+      check("swar_exact_alloc_vals", aVal!=0);
+      if( !aVal ) continue;
+      for(k=0; k<nf; k++){
+        int m = k % 11;
+        if( m==0 ){ aVal[k].eType = SQLITE_NULL; }
+        else if( m==1 ){ aVal[k].eType = SQLITE_INTEGER; aVal[k].i = 0; }
+        else if( m==2 ){ aVal[k].eType = SQLITE_INTEGER; aVal[k].i = 1; }
+        else if( m==3 ){ aVal[k].eType = SQLITE_INTEGER; aVal[k].i = -42; }
+        else if( m==4 ){ aVal[k].eType = SQLITE_INTEGER; aVal[k].i = 123456; }
+        else if( m==5 ){ aVal[k].eType = SQLITE_FLOAT; aVal[k].r = 3.25; }
+        else if( m==6 ){ aVal[k].eType = SQLITE_TEXT; aVal[k].p = "short"; aVal[k].n = 5; }
+        else if( m==7 ){ aVal[k].eType = SQLITE_BLOB; aVal[k].p = "\xaa\xbb"; aVal[k].n = 2; }
+        else if( m==8 ){ aVal[k].eType = SQLITE_TEXT; aVal[k].p = medTxt; aVal[k].n = 90; }
+        else if( m==9 && k==nf-1 ){ aVal[k].eType = SQLITE_TEXT; aVal[k].p = bigTxt; aVal[k].n = 8500; }
+        else{ aVal[k].eType = SQLITE_INTEGER; aVal[k].i = 1000000000000LL + k; }
+      }
+      pRec = doltliteBuildRecord(aVal, nf, &nRec);
+      check("swar_build_mixed", pRec!=0 && nRec>0);
+      if( pRec ){
+        /* Copy into an exact-sized buffer so ASan catches any 1-byte overread. */
+        u8 *pExact = (u8*)sqlite3_malloc(nRec);
+        check("swar_exact_buf", pExact!=0);
+        if( pExact ){
+          int rc;
+          memcpy(pExact, pRec, (size_t)nRec);
+          rc = doltliteParseRecordStrict(pExact, nRec, &info);
+          if( rc!=SQLITE_OK || info.nField!=nf ){
+            ok = 0;
+          }else{
+            for(k=0; k<nf; k++){
+              DoltliteSerialValue got;
+              if( doltliteSerialValueFromField(pExact, nRec, &info, k, &got)!=SQLITE_OK
+               || !doltliteSerialValuesEqual(&aVal[k], &got) ){
+                ok = 0;
+                break;
+              }
+            }
+          }
+          check("swar_exact_parse_roundtrip", ok);
+          doltliteRecordInfoClear(&info);
+
+          if( nRec>1 ){
+            u8 *pTrunc = (u8*)sqlite3_malloc(nRec - 1);
+            if( pTrunc ){
+              memcpy(pTrunc, pRec, (size_t)(nRec - 1));
+              check("swar_rejects_truncated",
+                    doltliteParseRecordStrict(pTrunc, nRec - 1, &info)==SQLITE_CORRUPT);
+              doltliteRecordInfoClear(&info);
+              sqlite3_free(pTrunc);
+            }
+          }
+          {
+            u8 *pExtra = (u8*)sqlite3_malloc(nRec + 1);
+            if( pExtra ){
+              memcpy(pExtra, pRec, (size_t)nRec);
+              pExtra[nRec] = 0;
+              check("swar_rejects_trailing_garbage",
+                    doltliteParseRecordStrict(pExtra, nRec + 1, &info)==SQLITE_CORRUPT);
+              doltliteRecordInfoClear(&info);
+              sqlite3_free(pExtra);
+            }
+          }
+          sqlite3_free(pExact);
+        }
+        sqlite3_free(pRec);
+      }
+      free(aVal);
+    }
+  }
+
+  /* Redundant 2-byte varint 0x80 0x01 (serial type 1 = 1-byte int) inside header. */
+  {
+    u8 rec[13] = { 12, 8, 8, 8, 8, 8, 8, 8, 8, 0x80, 0x01, 8, 0x2a };
+    int rc = doltliteParseRecordStrict(rec, (int)sizeof(rec), &info);
+    check("swar_redundant_varint",
+          rc==SQLITE_OK && info.nField==10
+          && info.aType[8]==1 && info.aOffset[8]==12
+          && dlRecordIntField(rec, (int)sizeof(rec), &info, 8)==42);
+    doltliteRecordInfoClear(&info);
+  }
+
+  /* End-to-end SQL OP_Column SWAR + speculative parse-ahead + ADD COLUMN + dolt_diff
+  ** on an 80-column table (>64 columns) with mixed 1B/2B/3B varint serial types. */
+  {
+    sqlite3 *db = 0;
+    sqlite3_stmt *stmt = 0;
+    char zSql[8192];
+    int nSql = 0;
+    int k, rc;
+
+    check("swar_sql_open", sqlite3_open(":memory:", &db)==SQLITE_OK);
+    if( db ){
+      nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql,
+                       "CREATE TABLE w80(id INTEGER PRIMARY KEY");
+      for(k=1; k<80; k++){
+        nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql,
+                         ", c%d", k);
+      }
+      nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql, ");");
+      check("swar_sql_create_w80",
+            sqlite3_exec(db, zSql, 0, 0, 0)==SQLITE_OK);
+
+      nSql = 0;
+      nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql,
+                       "INSERT INTO w80 VALUES(1");
+      for(k=1; k<80; k++){
+        if( k==10 || k==45 ){
+          nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql,
+                           ", zeroblob(100)");
+        }else if( k==30 ){
+          nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql,
+                           ", printf('%%09000d', %d)", k);
+        }else if( k%13==0 ){
+          nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql, ", NULL");
+        }else if( k%7==0 ){
+          nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql, ", %d.5", k);
+        }else{
+          nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql, ", %d", k * 10);
+        }
+      }
+      nSql += snprintf(zSql+nSql, sizeof(zSql)-(size_t)nSql, ");");
+      check("swar_sql_insert_w80",
+            sqlite3_exec(db, zSql, 0, 0, 0)==SQLITE_OK);
+
+      check("swar_sql_commit_1",
+            sqlite3_exec(db, "SELECT dolt_commit('-A','-m','c1');", 0, 0, 0)==SQLITE_OK);
+      check("swar_sql_update_w80",
+            sqlite3_exec(db, "UPDATE w80 SET c79 = 9999 WHERE id = 1;", 0, 0, 0)==SQLITE_OK);
+      check("swar_sql_commit_2",
+            sqlite3_exec(db, "SELECT dolt_commit('-A','-m','c2');", 0, 0, 0)==SQLITE_OK);
+
+      /* Late-column read + ascending multi-column read + 2B/3B varint columns. */
+      rc = sqlite3_prepare_v2(db,
+          "SELECT c1, c5, length(c10), c13, c14, length(c30), length(c45), c65, c76, c78, c79 FROM w80;",
+          -1, &stmt, 0);
+      check("swar_sql_prep_multi", rc==SQLITE_OK && stmt!=0);
+      if( stmt ){
+        check("swar_sql_step_multi", sqlite3_step(stmt)==SQLITE_ROW);
+        check("swar_sql_multi_vals",
+              sqlite3_column_int(stmt, 0)==10
+              && sqlite3_column_int(stmt, 1)==50
+              && sqlite3_column_int(stmt, 2)==100
+              && sqlite3_column_type(stmt, 3)==SQLITE_NULL
+              && sqlite3_column_double(stmt, 4)==14.5
+              && sqlite3_column_int(stmt, 5)==9000
+              && sqlite3_column_int(stmt, 6)==100
+              && sqlite3_column_type(stmt, 7)==SQLITE_NULL
+              && sqlite3_column_int(stmt, 8)==760
+              && sqlite3_column_type(stmt, 9)==SQLITE_NULL
+              && sqlite3_column_int(stmt, 10)==9999);
+        sqlite3_finalize(stmt);
+      }
+
+      /* ALTER TABLE ADD COLUMN: record has fewer fields than cursor nField. */
+      check("swar_sql_alter_1",
+            sqlite3_exec(db, "ALTER TABLE w80 ADD COLUMN c80 INT DEFAULT 777;", 0, 0, 0)==SQLITE_OK);
+      check("swar_sql_alter_2",
+            sqlite3_exec(db, "ALTER TABLE w80 ADD COLUMN c81 TEXT;", 0, 0, 0)==SQLITE_OK);
+      rc = sqlite3_prepare_v2(db,
+          "SELECT c1, c79, c80, c81 FROM w80;", -1, &stmt, 0);
+      check("swar_sql_prep_alter", rc==SQLITE_OK && stmt!=0);
+      if( stmt ){
+        check("swar_sql_step_alter", sqlite3_step(stmt)==SQLITE_ROW);
+        check("swar_sql_alter_vals",
+              sqlite3_column_int(stmt, 0)==10
+              && sqlite3_column_int(stmt, 1)==9999
+              && sqlite3_column_int(stmt, 2)==777
+              && sqlite3_column_type(stmt, 3)==SQLITE_NULL);
+        sqlite3_finalize(stmt);
+      }
+
+      /* dolt_diff_w80 exercises doltliteParseRecordStrict on 80-col rows. */
+      rc = sqlite3_prepare_v2(db,
+          "SELECT from_c79, to_c79, length(to_c30) FROM dolt_diff_w80 "
+          "WHERE to_commit!='WORKING' AND diff_type='modified';",
+          -1, &stmt, 0);
+      check("swar_sql_prep_diff", rc==SQLITE_OK && stmt!=0);
+      if( stmt ){
+        check("swar_sql_step_diff", sqlite3_step(stmt)==SQLITE_ROW);
+        check("swar_sql_diff_vals",
+              sqlite3_column_int(stmt, 0)==790
+              && sqlite3_column_int(stmt, 1)==9999
+              && sqlite3_column_int(stmt, 2)==9000);
+        sqlite3_finalize(stmt);
+      }
+
+      sqlite3_close(db);
+    }
+  }
+}
+
 int main(void){
   DoltliteRecordInfo info = {0};
   u8 rec[512];
@@ -418,6 +649,7 @@ int main(void){
   test_build_index_entry_wide_header();
   test_record_int_field_signed();
   test_schema_loader_wide_record_no_leak();
+  test_swar_record_header_edge_cases();
 
   return dlTestSummary();
 }
