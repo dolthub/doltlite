@@ -28,7 +28,8 @@ def main():
     def request(method, endpoint, body=b''):
         conn = http.client.HTTPConnection(remote.hostname, remote.port, timeout=60)
         try:
-            conn.request(method, remote.path + '/' + endpoint, body)
+            conn.request(method, remote.path + '/' + endpoint, body,
+                         {'X-Doltlite-Format-Version': '13'})
             response = conn.getresponse()
             return response.status, response.read()
         finally:
