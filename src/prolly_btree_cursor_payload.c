@@ -838,7 +838,10 @@ static SQLITE_NOINLINE const void *prollyBtCursorPayloadFetchSlow(
     }
     /* Never fall through to pCur->pCur: BOTH landings hold a stale tree row. */
     if( pAmt ) *pAmt = 0;
-    return e ? (const void*)"" : 0;
+    {
+      static const u8 aEmptySlop[PROLLY_NODE_BUFFER_SLOP + 1] = {0};
+      return e ? (const void*)aEmptySlop : 0;
+    }
   }
   {
     ProllyOverflowRef ref;

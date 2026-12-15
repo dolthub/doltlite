@@ -288,6 +288,7 @@ int sqlite3BtreeProllyCachedIndexKeyCompare(
 int sqlite3BtreeProllyIndexRowid(BtCursor*, i64*);
 #ifndef DOLTLITE_ORIG_BACKUP
 int sqlite3BtreeProllyCountEqPrefixInLeaf(BtCursor*, i64*, int*);
+int sqlite3BtreeProllySeekAndCountEq(BtCursor*, UnpackedRecord*, i64*, int*);
 #endif
 void sqlite3BtreeProllyClearCompareKey(BtCursor*);
 int sqlite3BtreeIncrblobCursorReseek(BtCursor*);

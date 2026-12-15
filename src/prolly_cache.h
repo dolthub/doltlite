@@ -36,6 +36,7 @@ struct ProllyCacheEntry {
   u8 bWideRow : 1;
   u8 bPointInternal : 1;
   u8 bInlineCV : 1;
+  u8 bChildWired : 1;
   u32 iTouch;
   ProllyNode node;
   u8 *pPacked;

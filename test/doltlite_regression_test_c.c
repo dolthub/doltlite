@@ -8733,7 +8733,7 @@ static void run_sortkey_large_record_header(void){
     sqlite3_snprintf(sizeof(zCheck), zCheck, "%s_decode_ok", aCasesLocal[i].zName);
     check(zCheck, rc==SQLITE_OK);
     sqlite3_snprintf(sizeof(zCheck), zCheck, "%s_output_len", aCasesLocal[i].zName);
-    check(zCheck, nRec==expectedHdr && nAlloc==expectedHdr);
+    check(zCheck, nRec==expectedHdr && nAlloc>=expectedHdr + 8);
 
     if( rc==SQLITE_OK && pRec && nRec==expectedHdr ){
       nHdrVarint = dlReadVarint(pRec, pRec + nRec, &decodedHdr);

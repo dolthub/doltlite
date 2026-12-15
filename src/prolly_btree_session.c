@@ -47,6 +47,7 @@ void doltliteBtreeInstallBackupBranch(Btree *p, char *zPrepared){
   if( !p || !zPrepared ) return;
   sqlite3_free(p->zBranch);
   p->zBranch = zPrepared;
+  p->bPresenceSynced = 0;
 }
 
 int doltliteIsDetached(sqlite3 *db){
@@ -56,7 +57,7 @@ int doltliteIsDetached(sqlite3 *db){
 
 void doltliteSetSessionDetached(sqlite3 *db, int isDetached){
   Btree *p = sessionMainBtree(db);
-  if( p ) p->isDetached = isDetached!=0;
+  if( p ){ p->isDetached = isDetached!=0; p->bPresenceSynced = 0; }
 }
 
 void doltliteFreeSessionIdentity(Btree *p){
@@ -112,6 +113,7 @@ void doltliteInstallPreparedSessionBranch(
     sqlite3_free(p->zBranch);
   }
   p->zBranch = zPrepared;
+  p->bPresenceSynced = 0;
   chunkStoreFollowWorkingSetBasis(p->pBt->pStore, zPrepared);
 }
 

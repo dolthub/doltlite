@@ -46,9 +46,10 @@ static SQLITE_NOINLINE u8 *arenaAllocSlow(ProllyMutMap *mm, int n){
   ProllyMutMapBlock *b = mm->pArena;
   int nSize;
   if( n > MUTMAP_ARENA_MAX/4 ){
-    ProllyMutMapBlock *pBig = sqlite3_malloc64(sizeof(*pBig) + (u64)n);
+    ProllyMutMapBlock *pBig = sqlite3_malloc64(sizeof(*pBig) + (u64)n + PROLLY_NODE_BUFFER_SLOP);
     if( !pBig ) return 0;
     pBig->nSize = pBig->nUsed = n; pBig->pNext = mm->pBigArena; mm->pBigArena = pBig;
+    memset((u8*)&pBig[1] + n, 0, PROLLY_NODE_BUFFER_SLOP);
     return (u8*)&pBig[1];
   }
   if( !b ) nSize = MUTMAP_ARENA_MIN;
@@ -57,18 +58,19 @@ static SQLITE_NOINLINE u8 *arenaAllocSlow(ProllyMutMap *mm, int n){
   while( n > nSize/4 && nSize < MUTMAP_ARENA_MAX ){
     nSize = nSize >= MUTMAP_ARENA_MAX/2 ? MUTMAP_ARENA_MAX : nSize * 2;
   }
-  b = sqlite3_malloc64(sizeof(*b) + (u64)nSize);
+  b = sqlite3_malloc64(sizeof(*b) + (u64)nSize + PROLLY_NODE_BUFFER_SLOP);
   if( !b ) return 0;
   b->pNext = mm->pArena; b->nSize = nSize; b->nUsed = n; mm->pArena = b;
+  memset((u8*)&b[1] + n, 0, PROLLY_NODE_BUFFER_SLOP);
   return (u8*)&b[1];
 }
 
 static SQLITE_INLINE u8 *arenaAlloc(ProllyMutMap *mm, int n){
   ProllyMutMapBlock *b = mm->pArena;
   if( b ){
-    if( b->nSize - b->nUsed >= n ){ u8 *p = (u8*)&b[1] + b->nUsed; b->nUsed += n; return p; }
+    if( b->nSize - b->nUsed >= n ){ u8 *p = (u8*)&b[1] + b->nUsed; b->nUsed += n; memset(p + n, 0, PROLLY_NODE_BUFFER_SLOP); return p; }
   }else if( MUTMAP_INLINE_ARENA - mm->nInlineArenaUsed >= n ){
-    u8 *p = mm->aInlineArena + mm->nInlineArenaUsed; mm->nInlineArenaUsed += n; return p;
+    u8 *p = mm->aInlineArena + mm->nInlineArenaUsed; mm->nInlineArenaUsed += n; memset(p + n, 0, PROLLY_NODE_BUFFER_SLOP); return p;
   }
   return arenaAllocSlow(mm, n);
 }
@@ -117,12 +119,16 @@ static SQLITE_INLINE ProllyMutMapEntry *lastOrderedEntry(ProllyMutMap *mm){
 }
 
 static SQLITE_INLINE int compareEntryToKey(
-  ProllyMutMap *mm, const ProllyMutMapEntry *e,
-  const u8 *pKey, int nKey, u64 keyPrefix
+  ProllyMutMap *mm, const ProllyMutMapEntry *e, const u8 *pKey, int nKey, u64 keyPrefix
 ){
   if( e->keyPrefix != keyPrefix ) return e->keyPrefix < keyPrefix ? -1 : 1;
   if( mm->isIntKey ) return 0;
-  if( e->nKey >= 8 && nKey >= 8 ) return prollyKeyCmp(e->pKey + 8, e->nKey - 8, pKey + 8, nKey - 8);
+  if( e->nKey >= 8 && nKey >= 8 ){
+    const u8 *pA = e->pKey + 8, *pB = pKey + 8; int nA = e->nKey - 8, nB = nKey - 8;
+    while( nA >= 8 && nB >= 8 ){ u64 wA = sortKeyLoadBE64(pA), wB = sortKeyLoadBE64(pB); if( wA != wB ) return wA < wB ? -1 : 1; pA += 8; pB += 8; nA -= 8; nB -= 8; }
+    while( nA > 0 && nB > 0 ){ if( *pA != *pB ) return *pA < *pB ? -1 : 1; pA++; pB++; nA--; nB--; }
+    return nA - nB;
+  }
   return prollyKeyCmp(e->pKey, e->nKey, pKey, nKey);
 }
 
@@ -494,7 +500,7 @@ static SQLITE_INLINE void mutMapSubBytes(ProllyMutMap *mm, i64 n){
   mm->nBytes = n>=mm->nBytes ? 0 : mm->nBytes - n;
 }
 
-static int copyEntryData(
+static SQLITE_INLINE int copyEntryData(
   ProllyMutMap *mm, ProllyMutMapEntry *e,
   const u8 *pKey, int nKey, u64 keyPrefix, const u8 *pVal, int nVal
 ){
@@ -521,8 +527,9 @@ static int copyEntryData(
   }
   if( valLen > 0 ){
     if( valLen > MUTMAP_ARENA_MAX/4 ){
-      if( !(e->pVal = (u8*)sqlite3_malloc64((u64)valLen)) ){ e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM; }
+      if( !(e->pVal = (u8*)sqlite3_malloc64((u64)valLen + PROLLY_NODE_BUFFER_SLOP)) ){ e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM; }
       e->bValHeap = 1; mm->bHasValHeap = 1;
+      memset(e->pVal + valLen, 0, PROLLY_NODE_BUFFER_SLOP);
     }else if( !(e->pVal = arenaAlloc(mm, valLen)) ){
       e->pKey = 0; e->nKey = 0; return SQLITE_NOMEM;
     }
@@ -540,13 +547,12 @@ static int replaceEntryValue(ProllyMutMap *mm, ProllyMutMapEntry *e, const u8 *p
     mutMapSubBytes(mm, oldVal); return SQLITE_OK;
   }
   if( e->nValAlloc < nVal ){
-    u8 *pNew = (u8*)sqlite3_realloc64(e->bValHeap ? e->pVal : 0, (u64)nVal);
+    u8 *pNew = (u8*)sqlite3_realloc64(e->bValHeap ? e->pVal : 0, (u64)nVal + PROLLY_NODE_BUFFER_SLOP);
     if( !pNew ) return SQLITE_NOMEM;
     e->pVal = pNew; e->nValAlloc = nVal; e->bValHeap = 1; mm->bHasValHeap = 1;
   }
-  if( e->pVal != pVal ){
-    memmove(e->pVal, pVal, (size_t)nVal);
-  }
+  if( e->pVal != pVal ) memmove(e->pVal, pVal, (size_t)nVal);
+  if( e->bValHeap ) memset(e->pVal + nVal, 0, PROLLY_NODE_BUFFER_SLOP);
   e->nVal = nVal; e->nZeroTail = 0;
   if( nVal >= oldVal ) mm->nBytes += (i64)(nVal - oldVal); else mutMapSubBytes(mm, oldVal - nVal);
   return SQLITE_OK;
@@ -967,7 +973,7 @@ static SQLITE_INLINE void updateAppendSorted(ProllyMutMap *mm, int phys){
   if( mm->keepSorted || !mm->appendSorted || phys<=0 ) return;
   pPrev = &mm->aEntries[phys - 1]; pNew = &mm->aEntries[phys];
   if( pPrev->keyPrefix != pNew->keyPrefix ){ if( pPrev->keyPrefix > pNew->keyPrefix ) mm->appendSorted = 0; return; }
-  if( !mm->isIntKey && prollyKeyCmp(pPrev->pKey, pPrev->nKey, pNew->pKey, pNew->nKey) > 0 ) mm->appendSorted = 0;
+  if( !mm->isIntKey && compareEntryToKey(mm, pPrev, pNew->pKey, pNew->nKey, pNew->keyPrefix) > 0 ) mm->appendSorted = 0;
 }
 
 static SQLITE_INLINE int initAppendedEntry(
@@ -1062,10 +1068,11 @@ static int appendUndoRec(ProllyMutMap *mm, int idx, int *pbTransferred){
       e->pVal = 0; e->nVal = 0; e->nValAlloc = 0; e->bValHeap = 0;
       if( pbTransferred ) *pbTransferred = 1;
     }else{
-      rec->prevVal = (u8*)sqlite3_malloc64((u64)e->nVal);
+      rec->prevVal = (u8*)sqlite3_malloc64((u64)e->nVal + PROLLY_NODE_BUFFER_SLOP);
       if( !rec->prevVal ) return SQLITE_NOMEM;
       mm->nBytes += e->nVal;
       memcpy(rec->prevVal, e->pVal, (size_t)e->nVal);
+      memset(rec->prevVal + e->nVal, 0, PROLLY_NODE_BUFFER_SLOP);
     }
   }else{
     rec->prevVal = 0; rec->nPrevVal = 0;
@@ -1172,6 +1179,20 @@ static int deleteExistingEntry(ProllyMutMap *mm, int phys){
   return SQLITE_OK;
 }
 
+static SQLITE_INLINE int mutMapAppendSortedFast(
+  ProllyMutMap *mm, const u8 *pKey, int nKey, u64 keyPrefix,
+  const u8 *pVal, int nVal, ProllyMutMapEntry **ppEntry
+){
+  ProllyMutMapEntry *e; int phys = mm->nEntries, rc;
+  assert( phys < mm->nAlloc );
+  e = &mm->aEntries[phys];
+  if( (rc = initAppendedEntry(mm, e, pKey, nKey, keyPrefix, pVal, nVal, PROLLY_EDIT_INSERT, 0))!=SQLITE_OK ) return rc;
+  mm->nBytes += (i64)e->nKey + (i64)e->nVal + (i64)sizeof(*e);
+  mm->iLastOrderIdx = phys + 1; mm->orderIdentity = 0; mm->nEntries = phys + 1; mm->nInserts++;
+  mm->nPrefixMiss = 0; mm->seekMissKind = 0; mm->probeMissKind = 0; mm->generation++;
+  if( ppEntry ) *ppEntry = e;
+  return SQLITE_OK;
+}
 static int mutMapInsertCore(
   ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey,
   const u8 *pVal, int nVal, i64 nZeroTail, int bTryAppendEnd, ProllyMutMapEntry **ppEntry
@@ -1180,6 +1201,11 @@ static int mutMapInsertCore(
   u32 keyHash = 0; u64 keyPrefix;
   if( ppEntry ) *ppEntry = 0;
   keyPrefix = prepKeyPrefix(mm, &pKey, &nKey, intKey);
+  if( !mm->keepSorted && mm->orderDirty && mm->nHashAlloc==0 && mm->nPrefixHashField==0
+   && mm->appendSorted && nZeroTail==0 && mm->nEntries < mm->nAlloc
+   && (mm->nEntries==0 || compareEntryToKey(mm, &mm->aEntries[mm->nEntries-1], pKey, nKey, keyPrefix)<0) ){
+    return mutMapAppendSortedFast(mm, pKey, nKey, keyPrefix, pVal, nVal, ppEntry);
+  }
   if( !mm->isIntKey && !mm->keepSorted && mm->orderDirty
    && mm->nPrefixHashField>0 && mm->nInserts==mm->nEntries
    && prefixMatchesCachedMiss(mm, pKey, nKey) ){
@@ -1198,7 +1224,6 @@ static int mutMapInsertCore(
   if( rc==SQLITE_OK && ppEntry ) *ppEntry = &mm->aEntries[mm->nEntries-1];
   return rc;
 }
-
 int prollyMutMapInsert(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, const u8 *pVal, int nVal){
   return prollyMutMapInsertGetEntry(mm, pKey, nKey, intKey, pVal, nVal, 0);
 }
@@ -1207,7 +1232,6 @@ int prollyMutMapInsertGetEntry(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 i
   prollyStatAdd(mm->pStats, nPendingInsert, 1);
   return mutMapInsertCore(mm, pKey, nKey, intKey, pVal, nVal, 0, 1, ppEntry);
 }
-
 static int mutMapAppendAbsentHint(
   ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, const u8 *pVal, int nVal, u8 op,
   u32 keyHash, int hashSlot, u32 hashGen, ProllyMutMapEntry **ppEntry
@@ -1216,26 +1240,22 @@ static int mutMapAppendAbsentHint(
   u64 keyPrefix;
   if( ppEntry ) *ppEntry = 0;
   keyPrefix = prepKeyPrefix(mm, &pKey, &nKey, intKey);
-  if( hashSlot>=0 && mm->nHashAlloc>0 && mm->hashGen==hashGen
-   && hashSlot<mm->nHashAlloc && mm->aHash[hashSlot]==0 ){
+  if( hashSlot>=0 && mm->nHashAlloc>0 && mm->hashGen==hashGen && hashSlot<mm->nHashAlloc && mm->aHash[hashSlot]==0 ){
     bHasHash = 1; useSlot = hashSlot;
   }
   if( mm->keepSorted || !mm->orderDirty ){
     if( !mm->keepSorted && mm->nHashAlloc>0 && !bHasHash ){
       int phys = -1;
-      rc = findPhysLazy(mm, pKey, nKey, keyPrefix, &phys, &keyHash, &bHasHash, &useSlot);
-      if( rc!=SQLITE_OK ) return rc;
+      if( (rc = findPhysLazy(mm, pKey, nKey, keyPrefix, &phys, &keyHash, &bHasHash, &useSlot))!=SQLITE_OK ) return rc;
       if( phys >= 0 ){
         rc = op==PROLLY_EDIT_INSERT ? replaceExistingEntry(mm, phys, pVal, nVal, 0) : deleteExistingEntry(mm, phys);
         if( rc==SQLITE_OK && ppEntry ) *ppEntry = &mm->aEntries[phys];
         return rc;
       }
     }
-    if( !mm->keepSorted && mutMapShouldDropPreferSorted(mm, 0, 1) ){
-      mutMapDropPreferSorted(mm);
-    }else if( mm->nEntries==0 ){
-      idx = 0;
-    }else if( compareEntryToKey(mm, lastOrderedEntry(mm), pKey, nKey, keyPrefix)<0 ){
+    if( !mm->keepSorted && mutMapShouldDropPreferSorted(mm, 0, 1) ){ mutMapDropPreferSorted(mm); }
+    else if( mm->nEntries==0 ){ idx = 0; }
+    else if( compareEntryToKey(mm, lastOrderedEntry(mm), pKey, nKey, keyPrefix)<0 ){
       idx = mm->nEntries;
       if( !mm->orderIdentity && mm->nOrderBlocks > 0 ){ blk = mm->nOrderBlocks - 1; blkPos = mm->aOrder[blk].nCount; }
     }else{
@@ -1253,11 +1273,18 @@ static int mutMapAppendAbsentHint(
   if( rc==SQLITE_OK && ppEntry ) *ppEntry = &mm->aEntries[mm->nEntries-1];
   return rc;
 }
-
 int prollyMutMapInsertAbsentGetEntryHint(
   ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, const u8 *pVal, int nVal,
   u32 keyHash, int hashSlot, u32 hashGen, ProllyMutMapEntry **ppEntry
 ){
+  if( !mm->keepSorted && mm->orderDirty && mm->nHashAlloc==0 && mm->nPrefixHashField==0
+   && mm->appendSorted && mm->nEntries < mm->nAlloc ){
+    const u8 *pK = pKey; int nK = nKey;
+    u64 keyPrefix = prepKeyPrefix(mm, &pK, &nK, intKey);
+    if( mm->nEntries==0 || compareEntryToKey(mm, &mm->aEntries[mm->nEntries-1], pK, nK, keyPrefix)<0 ){
+      return mutMapAppendSortedFast(mm, pK, nK, keyPrefix, pVal, nVal, ppEntry);
+    }
+  }
   return mutMapAppendAbsentHint(mm, pKey, nKey, intKey, pVal, nVal, PROLLY_EDIT_INSERT, keyHash, hashSlot, hashGen, ppEntry);
 }
 
@@ -1332,11 +1359,7 @@ int prollyMutMapDeleteGetEntry(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 i
   keyPrefix = prepKeyPrefix(mm, &pKey, &nKey, intKey);
   rc = mutMapFindForWrite(mm, pKey, nKey, keyPrefix, 0, &idx, &blk, &blkPos, &phys, &keyHash, &bHasHash, &hashSlot);
   if( rc!=SQLITE_OK ) return rc;
-  if( phys >= 0 ){
-    rc = deleteExistingEntry(mm, phys);
-    if( rc==SQLITE_OK ) *ppEntry = &mm->aEntries[phys];
-    return rc;
-  }
+  if( phys >= 0 ){ rc = deleteExistingEntry(mm, phys); if( rc==SQLITE_OK ) *ppEntry = &mm->aEntries[phys]; return rc; }
   rc = appendEntry(mm, pKey, nKey, keyPrefix, keyHash, bHasHash, hashSlot, 0, 0, idx, blk, blkPos, PROLLY_EDIT_DELETE, 0);
   if( rc==SQLITE_OK ) *ppEntry = &mm->aEntries[mm->nEntries-1];
   return rc;
@@ -1344,10 +1367,8 @@ int prollyMutMapDeleteGetEntry(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 i
 int prollyMutMapDeleteAbsentEntryHint(ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, u32 keyHash, int hashSlot, u32 hashGen, ProllyMutMapEntry **ppEntry){
   return mutMapAppendAbsentHint(mm, pKey, nKey, intKey, 0, 0, PROLLY_EDIT_DELETE, keyHash, hashSlot, hashGen, ppEntry);
 }
-
 int prollyMutMapAppendAbsentUnhashed(
-  ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey,
-  const u8 *pVal, int nVal, u8 op, ProllyMutMapEntry **ppEntry
+  ProllyMutMap *mm, const u8 *pKey, int nKey, i64 intKey, const u8 *pVal, int nVal, u8 op, ProllyMutMapEntry **ppEntry
 ){
   ProllyMutMapEntry *e; u64 keyPrefix; int phys, rc;
   if( ppEntry ) *ppEntry = 0;
@@ -1366,7 +1387,6 @@ int prollyMutMapAppendAbsentUnhashed(
   if( ppEntry ) *ppEntry = e;
   return SQLITE_OK;
 }
-
 int prollyMutMapReserve(ProllyMutMap *mm, int nTarget, int bReserveHash){
   i64 nNew;
   if( !mm || mm->keepSorted || (!mm->orderDirty && !mm->orderIdentity) ) return SQLITE_OK;
@@ -1374,11 +1394,7 @@ int prollyMutMapReserve(ProllyMutMap *mm, int nTarget, int bReserveHash){
   if( nNew > (i64)0x7fffffff / (i64)sizeof(ProllyMutMapEntry) || nNew > MUTMAP_MAX_HASH_ENTRIES ) return SQLITE_OK;
   if( nNew > mm->nAlloc ){
     ProllyMutMapEntry *aNew;
-    if( mm->aKeyHash ){
-      u32 *aKh = sqlite3_realloc64(mm->aKeyHash, (u64)nNew * sizeof(u32));
-      if( !aKh ) return SQLITE_OK;
-      mm->aKeyHash = aKh;
-    }
+    if( mm->aKeyHash ){ u32 *aKh = sqlite3_realloc64(mm->aKeyHash, (u64)nNew * sizeof(u32)); if( !aKh ) return SQLITE_OK; mm->aKeyHash = aKh; }
     aNew = mm->aEntries==mm->aInlineEntries
          ? sqlite3_malloc64((u64)nNew * sizeof(ProllyMutMapEntry))
          : sqlite3_realloc64(mm->aEntries, (u64)nNew * sizeof(ProllyMutMapEntry));
@@ -1400,30 +1416,22 @@ int prollyMutMapReserve(ProllyMutMap *mm, int nTarget, int bReserveHash){
   }
   return SQLITE_OK;
 }
-
 int prollyMutMapDeleteEntry(ProllyMutMap *mm, ProllyMutMapEntry *e){
   int phys;
   if( !mm || !e ) return SQLITE_MISUSE;
   phys = (int)(e - mm->aEntries);
-  if( phys<0 || phys>=mm->nEntries ) return SQLITE_CORRUPT_BKPT;
-  return deleteExistingEntry(mm, phys);
+  return (phys<0 || phys>=mm->nEntries) ? SQLITE_CORRUPT_BKPT : deleteExistingEntry(mm, phys);
 }
 void prollyMutMapNoteInTree(ProllyMutMap *mm, ProllyMutMapEntry *e, const ProllyHash *pRoot){
   if( !mm->bInTreeRoot || prollyHashCompare(&mm->inTreeRoot, pRoot)!=0 ){
     int i;
     for(i=0; i<mm->nEntries; i++) mm->aEntries[i].bInTree = 0;
-    memcpy(&mm->inTreeRoot, pRoot, sizeof(ProllyHash));
-    mm->bInTreeRoot = 1;
+    memcpy(&mm->inTreeRoot, pRoot, sizeof(ProllyHash)); mm->bInTreeRoot = 1;
   }
   if( e->op==PROLLY_EDIT_DELETE ) e->bInTree = 1;
 }
-int prollyMutMapInTreeRootIs(const ProllyMutMap *mm, const ProllyHash *pRoot){
-  return mm->bInTreeRoot && prollyHashCompare(&mm->inTreeRoot, pRoot)==0;
-}
-void prollyMutMapPushSavepoint(ProllyMutMap *mm, int level){
-  if( mm ) mm->currentSavepointLevel = level;
-}
-
+int prollyMutMapInTreeRootIs(const ProllyMutMap *mm, const ProllyHash *pRoot){ return mm->bInTreeRoot && prollyHashCompare(&mm->inTreeRoot, pRoot)==0; }
+void prollyMutMapPushSavepoint(ProllyMutMap *mm, int level){ if( mm ) mm->currentSavepointLevel = level; }
 int prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level){
   int i;
   if( !mm ) return SQLITE_OK;
@@ -1512,22 +1520,15 @@ int prollyMutMapRollbackToSavepoint(ProllyMutMap *mm, int level){
 static void mutMapFreeUndo(ProllyMutMap *mm){
   int i;
   for(i=0; i<mm->nUndo; i++){
-    if( mm->aUndo[i].prevVal ){
-      mutMapSubBytes(mm, mm->aUndo[i].nPrevVal);
-      sqlite3_free(mm->aUndo[i].prevVal); mm->aUndo[i].prevVal = 0;
-    }
+    if( mm->aUndo[i].prevVal ){ mutMapSubBytes(mm, mm->aUndo[i].nPrevVal); sqlite3_free(mm->aUndo[i].prevVal); mm->aUndo[i].prevVal = 0; }
   }
   mm->nUndo = 0;
 }
-
 void prollyMutMapReleaseSavepoint(ProllyMutMap *mm, int level){
-  int i, target;
+  int i, target = level - 1;
   if( !mm ) return;
-  target = level - 1;
-  /* levelBase shortcut is only safe with no nested edits. */
   if( level==1 && target==0 && mm->currentSavepointLevel<=1 ){
-    mutMapFreeUndo(mm); mm->levelBase++; mm->currentSavepointLevel = 0;
-    return;
+    mutMapFreeUndo(mm); mm->levelBase++; mm->currentSavepointLevel = 0; return;
   }
   if( target == 0 ) mutMapFreeUndo(mm);
   else for(i=0; i<mm->nUndo; i++) if( mm->aUndo[i].level >= level ) mm->aUndo[i].level = target;
@@ -1583,9 +1584,9 @@ static SQLITE_INLINE int mutMapFindInline(
     }
     if( mm->nEntries <= MUTMAP_HASH_MIN_ENTRIES ){
       int phys = findPhysLinear(mm, pKey, nKey, keyPrefix);
-      *ppEntry = phys >= 0 ? &mm->aEntries[phys] : 0;
-      return SQLITE_OK;
+      *ppEntry = phys >= 0 ? &mm->aEntries[phys] : 0; return SQLITE_OK;
     }
+    if( mm->appendSorted && compareEntryToKey(mm, &mm->aEntries[mm->nEntries-1], pKey, nKey, keyPrefix)<0 ) return SQLITE_OK;
   }
   return mutMapFindSlow(mm, pKey, nKey, keyPrefix, ppEntry, pKeyHash, pHashSlot, pHashGen);
 }

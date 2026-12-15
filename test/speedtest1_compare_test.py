@@ -132,7 +132,7 @@ class Speedtest1CompareTest(unittest.TestCase):
             ],
         )
         for cmd in calls:
-            self.assertEqual(cmd[1:], ["--memdb", "--size", "100"])
+            self.assertEqual(cmd[1:], ["--memdb", "--size", "100", "--cachesize", "16384"])
         # Medians of scales [1, 3, 2] and [2, 3, 1] are both 2.
         self.assertEqual(memdb["testset_medians"]["main"], (304_000, 304_000))
         self.assertEqual(memdb["total_median"], (1_240_000, 1_240_000))
@@ -146,7 +146,9 @@ class Speedtest1CompareTest(unittest.TestCase):
         # Every WAL run gets its own fresh temp directory path.
         self.assertEqual(len(set(wal_paths)), 6)
         for cmd in calls:
-            self.assertEqual(cmd[1:5], ["--journal", "wal", "--size", "50"])
+            self.assertEqual(
+                cmd[1:-1], ["--journal", "wal", "--size", "50", "--cachesize", "16384"]
+            )
         self.assertEqual(wal["mode"], "wal")
 
     def test_measure_mode_raises_on_nonzero_exit(self):

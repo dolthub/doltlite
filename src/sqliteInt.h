@@ -1800,6 +1800,9 @@ struct sqlite3 {
   u8 bVcReopenedTxn;
   u8 bVcNestedCommand;
   u8 mDoltlitePending;
+  u8 bHasDeferredIdxVerify;
+  u8 nLastRowidSortKey;
+  u8 aLastRowidSortKey[64];
 #endif
   int nVdbeExec;                /* Number of nested calls to VdbeExec() */
   int nVDestroy;                /* Number of active OP_VDestroy operations */
@@ -2792,6 +2795,9 @@ struct FKey {
 struct KeyInfo {
   u32 nRef;           /* Number of references to this KeyInfo object */
   u8 enc;             /* Text encoding - one of the SQLITE_UTF* values */
+#ifdef DOLTLITE_PROLLY
+  u8 dlKeyInfoFlags;
+#endif
   u16 nKeyField;      /* Number of key columns in the index */
   u16 nAllField;      /* Total columns, including key plus others */
   sqlite3 *db;        /* The database connection */
@@ -5653,6 +5659,7 @@ void doltliteBtreeInheritReadonly(Btree*, Btree*);
 const char *doltliteStoreSiblingBranch(sqlite3*, const char*, int);
 int doltliteStoreDirtyBranches(sqlite3*, Btree**);
 void doltliteBtreeSyncPresence(Btree*);
+void doltliteFlushLastRowid(sqlite3*);
 int doltliteBranchInUseElsewhere(sqlite3*, const char*, int*);
 typedef struct DoltliteNonlocal DoltliteNonlocal;
 DoltliteNoRules *doltliteNonlocalNoRules(sqlite3*);

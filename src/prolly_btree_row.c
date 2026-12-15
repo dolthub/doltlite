@@ -22,16 +22,17 @@ int cacheCursorPayloadCopy(BtCursor *pCur, const u8 *pData, int nData){
   u8 *pCopy = 0;
   if( nData>0 && nData<=PROLLY_NODE_VALUE_PREFIX ){
     pCopy = pCur->pReconPayload;
-    if( pCur->nReconPayloadAlloc<nData ){
-      pCopy = sqlite3_malloc(PROLLY_NODE_VALUE_PREFIX);
+    if( pCur->nReconPayloadAlloc < nData + PROLLY_NODE_BUFFER_SLOP ){
+      pCopy = sqlite3_malloc(PROLLY_NODE_VALUE_PREFIX + PROLLY_NODE_BUFFER_SLOP);
       if( !pCopy ) return SQLITE_NOMEM;
     }
     memmove(pCopy, pData, nData);
+    memset(pCopy + nData, 0, PROLLY_NODE_BUFFER_SLOP);
     CLEAR_CACHED_PAYLOAD(pCur);
     if( pCopy!=pCur->pReconPayload ){
       sqlite3_free(pCur->pReconPayload);
       pCur->pReconPayload = pCopy;
-      pCur->nReconPayloadAlloc = PROLLY_NODE_VALUE_PREFIX;
+      pCur->nReconPayloadAlloc = PROLLY_NODE_VALUE_PREFIX + PROLLY_NODE_BUFFER_SLOP;
     }
     pCur->pCachedPayload = pCopy;
     pCur->nCachedPayload = nData;
@@ -39,9 +40,11 @@ int cacheCursorPayloadCopy(BtCursor *pCur, const u8 *pData, int nData){
     return SQLITE_OK;
   }
   if( nData > 0 ){
-    pCopy = sqlite3_malloc(nData);
+    if( nData > 0x7fffffff - PROLLY_NODE_BUFFER_SLOP ) return SQLITE_TOOBIG;
+    pCopy = sqlite3_malloc(nData + PROLLY_NODE_BUFFER_SLOP);
     if( !pCopy ) return SQLITE_NOMEM;
     memcpy(pCopy, pData, nData);
+    memset(pCopy + nData, 0, PROLLY_NODE_BUFFER_SLOP);
   }
   CLEAR_CACHED_PAYLOAD(pCur);
   pCur->pCachedPayload = pCopy;
@@ -55,15 +58,15 @@ int cacheCursorPayloadZeroTail(BtCursor *pCur, const u8 *pData,
   i64 nTotal64 = (i64)nData + nZeroTail;
   int nTotal;
   u8 *pCopy;
-  if( nTotal64 > 0x7fffffff ) return SQLITE_TOOBIG;
+  if( nTotal64 > 0x7fffffff - PROLLY_NODE_BUFFER_SLOP ) return SQLITE_TOOBIG;
   nTotal = (int)nTotal64;
   if( nTotal<=0 ) return cacheCursorPayloadCopy(pCur, pData, nData);
-  pCopy = sqlite3_malloc(nTotal);
+  pCopy = sqlite3_malloc(nTotal + PROLLY_NODE_BUFFER_SLOP);
   if( !pCopy ) return SQLITE_NOMEM;
   if( nData > 0 ){
     memcpy(pCopy, pData, nData);
   }
-  memset(pCopy + nData, 0, (size_t)(nTotal - nData));
+  memset(pCopy + nData, 0, (size_t)(nTotal - nData) + PROLLY_NODE_BUFFER_SLOP);
   CLEAR_CACHED_PAYLOAD(pCur);
   pCur->pCachedPayload = pCopy;
   pCur->nCachedPayload = nTotal;
@@ -557,17 +560,6 @@ static int rebuildTrimmedRecord(
   return SQLITE_OK;
 }
 
-/* Fast rejection for records whose final serial type cannot be 0 (NULL).
-** Any valid SQLite varint encoding 0 ends in byte 0x00, so a non-zero last
-** byte of a 1-byte-sized header guarantees no trailing NULL to trim. */
-static SQLITE_INLINE int recordMayEndInNull(const u8 *pIn, int nIn){
-  if( pIn && nIn>=2 && pIn[0]<0x80 && pIn[0]>=2 && pIn[0]<=nIn
-   && pIn[pIn[0]-1]!=0 ){
-    return 0;
-  }
-  return 1;
-}
-
 /* An integer has more than one encoding: 0 and 1 are a serial type of their
 ** own or a one-byte value, as the record's writer chose. */
 static int recordFieldInt(u32 st, const u8 *p, i64 *pValue){
@@ -960,24 +952,29 @@ int btreeCanonicalizeIntKeyInsert(
   return rc;
 }
 
+/* Whether storing this clustered row could drop fields from its end. A
+** column default is dropped as a NULL is, so the last type rules the trim
+** out only when the last column has none. */
+int btreeBlobRowMayTrim(BtCursor *pCur, const u8 *pRec, int nRec){
+  Table *pTab;
+  Index *pPk;
+  Column *pLast = 0;
+  if( recordMayEndInNull(pRec, nRec) ) return 1;
+  if( !cursorCanonicalRowWrite(pCur) ) return 0;
+  pTab = cursorRowTable(pCur);
+  if( !pTab || (pPk = sqlite3PrimaryKeyIndex(pTab))==0 ) return 0;
+  return !recordFieldColumn(pTab, 0, pPk->nColumn-1, &pLast)
+      || pLast->iDflt!=0;
+}
+
 int btreeCanonicalizeBlobKeyInsert(
-  BtCursor *pCur,
-  const u8 *pSortKey,
-  int nSortKey,
-  int sameKey,
-  int isIndex,
-  int nKeyField,
-  int flags,
-  int seekResult,
-  int *pStorePayload,
-  int *pbKeyOnly,
-  const u8 **ppStoredPayload,
-  int *pnStoredPayload,
-  u8 **ppKeep,
-  u8 **ppCanon
+  BtCursor *pCur, const u8 *pSortKey, int nSortKey,
+  int sameKey, int isIndex, int nKeyField, int flags, int seekResult,
+  int *pStorePayload, int *pbKeyOnly,
+  const u8 **ppStoredPayload, int *pnStoredPayload,
+  u8 **ppKeep, u8 **ppCanon
 ){
-  int rc = SQLITE_OK;
-  int nSchemaField = 0;
+  int rc = SQLITE_OK, nSchemaField = 0;
   Table *pTab = 0;
   ProllyAbsentNullCtx absentCtx = {0, 0, 0};
 
@@ -1016,20 +1013,19 @@ int btreeCanonicalizeBlobKeyInsert(
         if( *pbKeyOnly ){
           DoltliteRecordInfo ri;
           doltliteRecordInfoInit(&ri);
-          *pbKeyOnly = doltliteParseRecordStrict(pRec, nRec, &ri)==SQLITE_OK
+          *pbKeyOnly = doltliteParseRecordStrict(*ppStoredPayload, *pnStoredPayload, &ri)==SQLITE_OK
                     && ri.nField<=nKeyField;
           doltliteRecordInfoClear(&ri);
         }
+      }else{
+        *pbKeyOnly = 0;
       }
-    }else{
-      *pbKeyOnly = 0;
     }
   }else{
     *pbKeyOnly = 0;
   }
 
-  if( *pStorePayload && !(flags & BTREE_REWRITE)
-   && cursorCanonicalRowWrite(pCur) ){
+  if( !(flags & BTREE_REWRITE) ){
     int baseCheckMode = *pbKeyOnly ? 2 : (seekResult==0);
     if( sameKey
      || ((baseCheckMode || (pCur->pMutMap && pCur->pMutMap->bHasDelete))

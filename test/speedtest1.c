@@ -1597,7 +1597,7 @@ void testset_star(void){
 ** The same database has no data, so the performance of sqlite3_step() is
 ** not significant to this testset.
 */
-static void testset_app(void){
+static void testset_app(int cacheSize){
   int i, n;
   speedtest1_begin_test(100, "Generate a Fossil-like database schema");
   speedtest1_exec(
@@ -1970,6 +1970,9 @@ static void testset_app(void){
         fatal_error("Cannot open database file: %s\n", g.zDbName);
       }
       g.db = dbAux;
+      if( cacheSize ){
+        speedtest1_exec("PRAGMA cache_size=%d", cacheSize);
+      }
     }
     speedtest1_exec(
       "SELECT name FROM pragma_table_list /*scan*/"
@@ -3419,7 +3422,7 @@ int main(int argc, char **argv){
     }else if( strcmp(zThisTest,"star")==0 ){
       testset_star();
     }else if( strcmp(zThisTest,"app")==0 ){
-      testset_app();
+      testset_app(cacheSize);
     }else if( strcmp(zThisTest,"fp")==0 ){
       testset_fp();
     }else if( strcmp(zThisTest,"json")==0 ){

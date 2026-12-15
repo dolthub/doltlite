@@ -26,15 +26,6 @@ int applyMutMapToTableRoot(BtShared *pBt, struct TableEntry *pTE, ProllyMutMap *
   return SQLITE_OK;
 }
 
-void clearMergeCursorState(BtCursor *pCur){
-  pCur->mmIdx = -1; pCur->mmPhysIdx = -1;
-  pCur->mmActive = 0; pCur->mmPhysActive = 0;
-  pCur->mmExactMiss = 0; pCur->mmMissHashSlot = -1;
-  pCur->deferredTreeSeek = 0; pCur->deferredMergedSeek = 0;
-  pCur->mergeSrc = MERGE_SRC_TREE; pCur->mergeStepDir = 0;
-  pCur->curFlags &= ~BTCF_AtLast;
-}
-
 int currentMutMapEntry(BtCursor *pCur, ProllyMutMapEntry **ppEntry){
   assert( pCur!=0 && pCur->mmActive && pCur->pMutMap!=0 );
   if( pCur->mmPhysActive ){
@@ -520,7 +511,7 @@ static int cursorMatchesExactMiss(
 }
 
 static int btCursorInsertIntKey(
-  BtCursor *pCur, const BtreePayload *pPayload, int flags,
+  BtCursor *pCur, const BtreePayload *pPayload, int flags, int bDeferredSeek,
   u8 **ppKeep, u8 **ppCanon,
   const u8 **ppInsertedPayload, int *pnInsertedPayload,
   ProllyMutMapEntry **ppInsertedEntry, int *pInsertedOrderIdx
@@ -542,9 +533,8 @@ static int btCursorInsertIntKey(
   if( cursorCanonicalRowWrite(pCur) ){
     int sameKey = 0;
     if( pPayload->nZero==0 && !(flags & BTREE_REWRITE)
-     && pCur->eState==CURSOR_VALID && !pCur->deferredMergedSeek ){
-      i64 curKey = 0;
-      int hasKey = 0;
+     && pCur->eState==CURSOR_VALID && !bDeferredSeek ){
+      i64 curKey = 0; int hasKey = 0;
       rc = cursorCurrentIntKey(pCur, &curKey, &hasKey);
       if( rc!=SQLITE_OK ) return rc;
       sameKey = hasKey && curKey==pPayload->nKey;
@@ -603,8 +593,7 @@ static int btCursorInsertBlobKey(
   BtCursor *pCur, const BtreePayload *pPayload, int flags, int seekResult,
   u8 *aLocalSortKey, int nLocalCap, u8 **ppKeep, u8 **ppCanon,
   const u8 **ppSortKey, int *pnSortKey,
-  ProllyMutMapEntry **ppInsertedEntry, int *pInsertedOrderIdx,
-  i64 *pRowid, int *pbHasRowid
+  ProllyMutMapEntry **ppInsertedEntry, int *pInsertedOrderIdx
 ){
   int nKeyField = 0, splitKey = 0, storePayload = 0, isIndex = 0, bKeyOnly = 0, nOffField = 0;
   u16 aOff[9];
@@ -709,10 +698,19 @@ static int btCursorInsertBlobKey(
       }
     }
     if( rc==SQLITE_OK && storePayload ){
-      rc = btreeCanonicalizeBlobKeyInsert(
-          pCur, pSortKey, nSortKey, sameKey, isIndex, nKeyField,
-          flags, seekResult, &storePayload, &bKeyOnly,
-          &pStoredPayload, &nStoredPayload, ppKeep, ppCanon);
+      if( !isIndex && !sameKey
+       && !btreeBlobRowMayTrim(pCur, pStoredPayload, nStoredPayload)
+       && (!bKeyOnly || recordHasMoreFields(pStoredPayload, nStoredPayload, nKeyField))
+       && ((flags & BTREE_REWRITE) || !pCur->pMutMap
+           || (seekResult!=0 && !pCur->pMutMap->bHasDelete)
+           || prollyHashIsEmpty(&pCur->pCur.root)) ){
+        bKeyOnly = 0;
+      }else{
+        rc = btreeCanonicalizeBlobKeyInsert(
+            pCur, pSortKey, nSortKey, sameKey, isIndex, nKeyField,
+            flags, seekResult, &storePayload, &bKeyOnly,
+            &pStoredPayload, &nStoredPayload, ppKeep, ppCanon);
+      }
     }
   }
   if( rc==SQLITE_OK ){
@@ -749,48 +747,25 @@ static int btCursorInsertBlobKey(
     rc = doltliteBtreeNocaseNulInsert(
         pCur, (const u8*)pPayload->pKey, (int)pPayload->nKey);
   }
-  if( rc==SQLITE_OK && pRowid && pbHasRowid && !isIndex && pCur->pKeyInfo
-   && nSortKey>0
-   && (pCur->pKeyInfo->nKeyField!=1
-       || (pSortKey[0]!=SORTKEY_NUM && pSortKey[0]!=(u8)~SORTKEY_NUM)) ){
-    u64 h = ((u64)prollyXXH32(pSortKey, nSortKey, 0)<<32)
-          | (u64)prollyXXH32(pSortKey, nSortKey, 0x9e3779b9U);
-    h &= ((u64)1<<63)-1;
-    *pRowid = h ? (i64)h : 1;
-    *pbHasRowid = 1;
-  }
-  *ppSortKey = pSortKey;
-  *pnSortKey = nSortKey;
+  *ppSortKey = pSortKey; *pnSortKey = nSortKey;
   return rc;
 }
 
 static void bindCursorToInsertedMutEntry(
-  BtCursor *pCur,
-  ProllyMutMapEntry *pEntry,
-  int bTreeMatches,
-  int insertedOrderIdx
+  BtCursor *pCur, ProllyMutMapEntry *pEntry, int bTreeMatches, int insertedOrderIdx
 ){
   ProllyMutMap *pMap = pCur->pMutMap;
   int phys = (int)(pEntry - pMap->aEntries);
   if( insertedOrderIdx >= 0 && !pMap->orderDirty ){
-    pCur->mmIdx = insertedOrderIdx;
-    pCur->mmPhysIdx = -1;
-    pCur->mmPhysActive = 0;
+    pCur->mmIdx = insertedOrderIdx; pCur->mmPhysIdx = -1; pCur->mmPhysActive = 0;
   }else if( !pMap->keepSorted && pMap->appendSorted && phys==pMap->nEntries-1 ){
-    pCur->mmIdx = phys;
-    pCur->mmPhysIdx = -1;
-    pCur->mmPhysActive = 0;
+    pCur->mmIdx = phys; pCur->mmPhysIdx = -1; pCur->mmPhysActive = 0;
   }else{
-    pCur->mmIdx = -1;
-    pCur->mmPhysIdx = phys;
-    pCur->mmPhysActive = 1;
+    pCur->mmIdx = -1; pCur->mmPhysIdx = phys; pCur->mmPhysActive = 1;
   }
-  pCur->mmActive = 1;
-  pCur->mergeSrc = bTreeMatches ? MERGE_SRC_BOTH : MERGE_SRC_MUT;
-  pCur->deferredTreeSeek = bTreeMatches ? 0 : 1;
-  pCur->mergeStepDir = 0;
-  pCur->curFlags &= ~BTCF_AtLast;
-  pCur->eState = CURSOR_VALID;
+  pCur->mmActive = 1; pCur->mergeSrc = bTreeMatches ? MERGE_SRC_BOTH : MERGE_SRC_MUT;
+  pCur->deferredTreeSeek = bTreeMatches ? 0 : 1; pCur->mergeStepDir = 0;
+  pCur->curFlags &= ~BTCF_AtLast; pCur->eState = CURSOR_VALID;
 }
 
 static int btCursorFinishDeferredInsert(
@@ -869,11 +844,43 @@ static int btCursorFinishDeferredInsert(
   return SQLITE_OK;
 }
 
+static void finishBlobInsertRowid(
+  BtCursor *pCur, const u8 *pSortKey, int nSortKey,
+  int bWantRowid, i64 *pRowid, int *pbHasRowid
+){
+  u64 h;
+  if( !bWantRowid || !pRowid || !pbHasRowid || pCur->curIntKey
+   || !pCur->pKeyInfo || !pCur->isTableRoot || nSortKey<=0
+   || (pCur->pKeyInfo->nKeyField==1
+       && (pSortKey[0]==SORTKEY_NUM || pSortKey[0]==(u8)~SORTKEY_NUM)) ) return;
+  if( bWantRowid==2 && pCur->pBtree->db
+   && nSortKey<=(int)sizeof(pCur->pBtree->db->aLastRowidSortKey) ){
+    sqlite3 *db = pCur->pBtree->db;
+    memcpy(db->aLastRowidSortKey, pSortKey, (size_t)nSortKey);
+    db->nLastRowidSortKey = (u8)nSortKey; *pbHasRowid = 2;
+    return;
+  }
+  h = ((u64)prollyXXH32Inline(pSortKey, nSortKey, 0)<<32)
+    | (u64)prollyXXH32Inline(pSortKey, nSortKey, 0x9e3779b9U);
+  h &= ((u64)1<<63)-1;
+  *pRowid = h ? (i64)h : 1; *pbHasRowid = 1;
+}
+
+void doltliteFlushLastRowid(sqlite3 *db){
+  int n = (int)db->nLastRowidSortKey;
+  if( n>0 ){
+    u64 h = ((u64)prollyXXH32Inline(db->aLastRowidSortKey, n, 0)<<32)
+          | (u64)prollyXXH32Inline(db->aLastRowidSortKey, n, 0x9e3779b9U);
+    h &= ((u64)1<<63)-1;
+    db->lastRowid = h ? (i64)h : 1; db->nLastRowidSortKey = 0;
+  }
+}
+
 static int btCursorInsertImpl(
   BtCursor *pCur, const BtreePayload *pPayload, int flags, int seekResult,
-  u8 **ppKeep, u8 **ppCanon, i64 *pRowid, int *pbHasRowid
+  u8 **ppKeep, u8 **ppCanon, int bWantRowid, i64 *pRowid, int *pbHasRowid
 ){
-  int rc;
+  int rc, bDeferredSeek = pCur->deferredMergedSeek;
   const u8 *pInsertedPayload = 0;
   int nInsertedPayload = 0, insertedOrderIdx = -1;
   ProllyMutMapEntry *pInsertedEntry = 0;
@@ -901,7 +908,8 @@ static int btCursorInsertImpl(
     if( pPayload->pKey!=0 || pCur->pKeyInfo!=0 ){
       return SQLITE_CORRUPT_PGNO(pCur->pgnoRoot);
     }
-    rc = btCursorInsertIntKey(pCur, pPayload, flags, ppKeep, ppCanon,
+    rc = btCursorInsertIntKey(pCur, pPayload, flags, bDeferredSeek,
+                              ppKeep, ppCanon,
                               &pInsertedPayload, &nInsertedPayload,
                               &pInsertedEntry, &insertedOrderIdx);
     if( rc==SQLITE_OK && !(flags & BTREE_ISUPDATE)
@@ -923,18 +931,21 @@ static int btCursorInsertImpl(
     rc = btCursorInsertBlobKey(pCur, pPayload, flags, seekResult,
                                aLocalSortKey, (int)sizeof(aLocalSortKey),
                                ppKeep, ppCanon, &pSortKey, &nSortKey,
-                               &pInsertedEntry, &insertedOrderIdx,
-                               pRowid, pbHasRowid);
+                               &pInsertedEntry, &insertedOrderIdx);
   }
   if( rc!=SQLITE_OK ){
     return rc;
   }
 
   if( pCur->pgnoRoot > 1 && !mutMapShouldDrain(pCur) ){
-    return btCursorFinishDeferredInsert(pCur, pPayload, flags,
-                                        pInsertedPayload, nInsertedPayload,
-                                        pSortKey, nSortKey, pInsertedEntry,
-                                        insertedOrderIdx);
+    rc = btCursorFinishDeferredInsert(pCur, pPayload, flags,
+                                      pInsertedPayload, nInsertedPayload,
+                                      pSortKey, nSortKey, pInsertedEntry,
+                                      insertedOrderIdx);
+    if( rc==SQLITE_OK && bWantRowid ){
+      finishBlobInsertRowid(pCur, pSortKey, nSortKey, bWantRowid, pRowid, pbHasRowid);
+    }
+    return rc;
   }
 
   CLEAR_CACHED_PAYLOAD(pCur);
@@ -955,7 +966,12 @@ static int btCursorInsertImpl(
     int res = 0;
     /* The tree holds sort keys; the payload is the record it came from. */
     rc = prollyCursorSeekBlob(&pCur->pCur, pSortKey, nSortKey, &res);
-    if( rc==SQLITE_OK ) pCur->eState = CURSOR_VALID;
+    if( rc==SQLITE_OK ){
+      pCur->eState = CURSOR_VALID;
+      if( bWantRowid ){
+        finishBlobInsertRowid(pCur, pSortKey, nSortKey, bWantRowid, pRowid, pbHasRowid);
+      }
+    }
   }
 
   return rc;
@@ -1125,6 +1141,7 @@ static int prollyBtCursorInsertWithRowid(
   const BtreePayload *pPayload,
   int flags,
   int seekResult,
+  int bWantRowid,
   i64 *pRowid,
   int *pbHasRowid
 ){
@@ -1136,7 +1153,7 @@ static int prollyBtCursorInsertWithRowid(
   }
   pCur->pBtree->bTxnWrote = 1;
   rc = btCursorInsertImpl(pCur, pPayload, flags, seekResult,
-                          &pKeep, &pCanon, pRowid, pbHasRowid);
+                          &pKeep, &pCanon, bWantRowid, pRowid, pbHasRowid);
   sqlite3_free(pKeep);
   sqlite3_free(pCanon);
   return rc;
@@ -1148,7 +1165,7 @@ int prollyBtCursorInsert(
   int flags,
   int seekResult
 ){
-  return prollyBtCursorInsertWithRowid(pCur, pPayload, flags, seekResult, 0, 0);
+  return prollyBtCursorInsertWithRowid(pCur, pPayload, flags, seekResult, 0, 0, 0);
 }
 
 int doltliteBtreeInsertWithRowid(
@@ -1169,6 +1186,7 @@ int doltliteBtreeInsertWithRowid(
   }
   return btreeReadResult(pCur->pBtree,
       prollyBtCursorInsertWithRowid(pCur, pPayload, flags, seekResult,
+                                    bWantRowid,
                                     bWantRowid ? pRowid : 0,
                                     bWantRowid ? pbHasRowid : 0));
 }

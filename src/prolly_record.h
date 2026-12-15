@@ -104,7 +104,11 @@ static inline void doltliteRecordInfoClear(DoltliteRecordInfo *p){
   doltliteRecordInfoInit(p);
 }
 
-static inline int doltliteRecordInfoGrow(DoltliteRecordInfo *p, int nNeed){
+static inline int doltliteRecordInfoGrowCopy(
+  DoltliteRecordInfo *p,
+  int nCopy,
+  int nNeed
+){
   int *aMem;
   int nAlloc;
   if( nNeed<=p->nAlloc ) return SQLITE_OK;
@@ -114,8 +118,10 @@ static inline int doltliteRecordInfoGrow(DoltliteRecordInfo *p, int nNeed){
   if( nNeed>nAlloc ) return SQLITE_NOMEM;
   aMem = sqlite3_malloc64((sqlite3_uint64)nAlloc * sizeof(int) * 2);
   if( !aMem ) return SQLITE_NOMEM;
-  memcpy(aMem, p->aType, (size_t)(nNeed-1) * sizeof(int));
-  memcpy(aMem + nAlloc, p->aOffset, (size_t)(nNeed-1) * sizeof(int));
+  if( nCopy>0 ){
+    memcpy(aMem, p->aType, (size_t)nCopy * sizeof(int));
+    memcpy(aMem + nAlloc, p->aOffset, (size_t)nCopy * sizeof(int));
+  }
   if( p->aType!=p->aTypeSpace ) sqlite3_free(p->aType);
   p->aType = aMem;
   p->aOffset = aMem + nAlloc;

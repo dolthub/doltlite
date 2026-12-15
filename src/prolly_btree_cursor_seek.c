@@ -10,15 +10,6 @@ static SQLITE_INLINE int cursorHasHintInline(const BtCursor *pCur, unsigned int 
   return (pCur->hints & mask) != 0;
 }
 
-static SQLITE_INLINE void cursorClearMergeStateInline(BtCursor *pCur){
-  if( pCur->mmIdx!=-1 || pCur->mmPhysIdx!=-1 || pCur->mmActive
-   || pCur->mmPhysActive || pCur->mmExactMiss || pCur->deferredTreeSeek
-   || pCur->deferredMergedSeek || pCur->mergeStepDir
-   || pCur->mergeSrc!=MERGE_SRC_TREE || (pCur->curFlags & BTCF_AtLast)!=0 ){
-    clearMergeCursorState(pCur);
-  }
-}
-
 /* Cache the current tree payload after CLEAR_CACHED_PAYLOAD(pCur). */
 static SQLITE_INLINE void cacheCurrentTreePayloadInline(BtCursor *pCur){
   ProllyCursorLevel *pLevel = &pCur->pCur.aLevel[pCur->pCur.iLevel];
@@ -118,7 +109,7 @@ static int tableMovetoSingleLeafInt(BtCursor *pCur, i64 intKey, int *pRes){
   pCur->nSeek++;
   if( pCur->pBtree ) pCur->pBtree->nSeek++;
   if( pCur->pBt ) prollyStatAdd(&pCur->pBt->stats, nSeek, 1);
-  cursorClearMergeStateInline(pCur);
+  clearMergeCursorState(pCur);
   if( pCur->cachedPayloadOwned || pCur->pCachedFrom ){ CLEAR_CACHED_PAYLOAD(pCur); }
   else { pCur->pCachedPayload = 0; pCur->nCachedPayload = 0; }
   CLEAR_CACHED_SEEK_KEY(pCur); CLEAR_CACHED_COMPARE_KEY(pCur);
@@ -165,7 +156,7 @@ int prollyBtCursorTableMoveto(BtCursor *pCur, i64 intKey, int bias, int *pRes){
   pCur->nSeek++;
   if( pCur->pBtree ) pCur->pBtree->nSeek++;
   if( pCur->pBt ) prollyStatAdd(&pCur->pBt->stats, nSeek, 1);
-  cursorClearMergeStateInline(pCur);
+  clearMergeCursorState(pCur);
   CLEAR_CACHED_PAYLOAD(pCur);
   CLEAR_CACHED_SEEK_KEY(pCur);
   CLEAR_CACHED_COMPARE_KEY(pCur);
@@ -928,7 +919,7 @@ int prollyCursorSkipDeleteOnlyTree(BtCursor *pCur, int dir){
 ** and the pending map; CURSOR_INVALID when there is none. */
 static int seekMergedLowerBound(BtCursor *pCur, const u8 *pKey, int nKey){
   int rc, res = 0;
-  cursorClearMergeStateInline(pCur);
+  clearMergeCursorState(pCur);
   CLEAR_CACHED_PAYLOAD(pCur);
   rc = prollyCursorSeekBlob(&pCur->pCur, pKey, nKey, &res);
   if( rc!=SQLITE_OK ) return rc;
@@ -991,7 +982,7 @@ static int positionBeforeBound(
       rc = doltliteBtreeVerifyCursorIdxDeletes(pCur);
       if( rc!=SQLITE_OK ) return rc;
     }
-    cursorClearMergeStateInline(pCur);
+    clearMergeCursorState(pCur);
     CLEAR_CACHED_PAYLOAD(pCur);
     if( pBound ){
       rc = prollyCursorSeekBlob(&pCur->pCur, pBound, nBound, &res);
@@ -1137,7 +1128,7 @@ static int indexMovetoPrepare(BtCursor *pCur, int bFlushScanDeletes, struct Tabl
   }
   if( pCur->pBtree ) pCur->pBtree->nSeek++;
   if( pCur->pBt ) prollyStatAdd(&pCur->pBt->stats, nSeek, 1);
-  cursorClearMergeStateInline(pCur); CLEAR_CACHED_PAYLOAD(pCur);
+  clearMergeCursorState(pCur); CLEAR_CACHED_PAYLOAD(pCur);
   CLEAR_CACHED_SEEK_KEY(pCur); CLEAR_CACHED_COMPARE_KEY(pCur);
   pTE = syncCursorRootAndMutMap(pCur);
   if( ppTE ) *ppTE = pTE;
@@ -1151,7 +1142,7 @@ static int indexMovetoTryExactTree(
 ){
   int rc;
   *pDone = 0;
-  if( exactOnly && (isDeleted
+  if( exactOnly && (isDeleted || prollyHashIsEmpty(&pCur->pCur.root)
       || (bCheckAboveRoot && keyAboveLoadedRoot(pCur, pSortKey, nSortKey))) ){
     if( !isDeleted ) prollyRecordTableProbeMissBlob(pCur, pTE, pSortKey, nSortKey);
     pCur->eState = CURSOR_INVALID; *pRes = -1; *pDone = 1;
@@ -1419,7 +1410,7 @@ static int indexMovetoSingleLeafInt1(BtCursor *pCur, UnpackedRecord *pIdxKey, in
   }
   if( pCur->pBtree ) pCur->pBtree->nSeek++;
   if( pCur->pBt ) prollyStatAdd(&pCur->pBt->stats, nSeek, 1);
-  cursorClearMergeStateInline(pCur);
+  clearMergeCursorState(pCur);
   if( pCur->cachedPayloadOwned || pCur->pCachedFrom ){ CLEAR_CACHED_PAYLOAD(pCur); }
   else { pCur->pCachedPayload = 0; pCur->nCachedPayload = 0; }
   pCur->nCompareSortKey = 0; pCur->nCompareKeyField = 0;

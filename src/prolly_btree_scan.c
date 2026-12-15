@@ -788,6 +788,98 @@ done:
   return btreeReadResult(pCur->pBtree, rc);
 }
 
+static SQLITE_INLINE int countLeafEqNum9(
+  const ProllyNode *pNode, int startIdx, u64 targetU64, int bCheckBoundary
+){
+  int nItems = pNode->nItems, idx = startIdx;
+  if( (pNode->auxFlags & PROLLY_NODE_AUX_FIRST_BYTE)!=0
+   && pNode->firstKeyByte==SORTKEY_NUM && pNode->minKeyLen>=9 ){
+    const u8 *pKeyData = pNode->pKeyData;
+    if( pNode->fixedKeyLen>=9 ){
+      size_t stride = (size_t)pNode->fixedKeyLen;
+      const u8 *pK = pKeyData + (size_t)idx * stride;
+      while( idx<nItems && prollyLoadBE64(pK + 1)==targetU64 ){
+        if( bCheckBoundary && stride>9 && !sortKeyByteStartsField(pK[9]) ) break;
+        idx++; pK += stride;
+      }
+      return idx;
+    }
+    {
+      const u8 *pKeyOff = pNode->pKeyOff;
+      const int ow = PROLLY_OFFW(pNode->flags);
+      while( idx<nItems ){
+        u32 o0 = prollyNodeOffset(pKeyOff, idx, ow);
+        const u8 *pK = pKeyData + o0;
+        if( prollyLoadBE64(pK + 1)!=targetU64 ) break;
+        if( bCheckBoundary ){
+          u32 o1 = prollyNodeOffset(pKeyOff, idx + 1, ow);
+          if( (int)(o1 - o0)>9 && !sortKeyByteStartsField(pK[9]) ) break;
+        }
+        idx++;
+      }
+      return idx;
+    }
+  }
+  while( idx<nItems ){
+    const u8 *pSK; int nSK;
+    prollyBtreeNodeKeyInline(pNode, idx, &pSK, &nSK);
+    if( nSK<9 || pSK[0]!=SORTKEY_NUM || prollyLoadBE64(pSK + 1)!=targetU64
+     || (nSK>9 && !sortKeyByteStartsField(pSK[9])) ) break;
+    idx++;
+  }
+  return idx;
+}
+
+static SQLITE_NOINLINE void pinSeekAndCountLeafEnd(
+  BtCursor *pCur, struct TableEntry *pTE,
+  ProllyCacheEntry **apPath, const int *aSlot,
+  int depth, int nItems, const u8 *aKey
+){
+  ProllyCursor *pProllyCur = &pCur->pCur;
+  ProllyCache *pCache = pProllyCur->pCache;
+  ProllyCacheEntry *pRoot = apPath[0];
+  int k, oldLevel = pProllyCur->iLevel;
+  for(k = 1; k <= depth; k++) apPath[k]->nRef++;
+  for(k = 1; k <= oldLevel; k++){
+    if( pProllyCur->aLevel[k].pEntry ){
+      prollyCacheRelease(pCache, pProllyCur->aLevel[k].pEntry);
+      pProllyCur->aLevel[k].pEntry = 0; pProllyCur->aLevel[k].idx = 0;
+    }
+  }
+  if( pRoot->node.level>0 && !pRoot->bPointInternal && !pRoot->bTransient ){
+    prollyCacheNotePointRead(pCache, pRoot);
+  }
+  for(k = 0; k < depth; k++){
+    ProllyCacheEntry *pChild = apPath[k + 1];
+    pProllyCur->aLevel[k].idx = aSlot[k];
+    if( pChild->node.level>0 && !pChild->bPointInternal && !pChild->bTransient ){
+      prollyCacheNotePointRead(pCache, pChild);
+    }
+    if( pProllyCur->bAllowPrefix && !pChild->bAllowPrefix ) pChild->bAllowPrefix = 1;
+    if( pProllyCur->bWriteScan ) pChild->bScanOnly |= PROLLY_CACHE_SCAN_KEEP;
+    pProllyCur->aLevel[k + 1].pEntry = pChild;
+    pProllyCur->aLevel[k + 1].idx = 0;
+  }
+  if( depth + 1 < PROLLY_CURSOR_MAX_DEPTH ) pProllyCur->aLevel[depth + 1].pEntry = 0;
+  pProllyCur->iLevel = depth;
+  pProllyCur->aLevel[depth].idx = nItems - 1;
+  pCur->pCachedPayload = 0; pCur->nCachedPayload = 0;
+  pCur->nCompareSortKey = 0; pCur->nCompareKeyField = 0;
+  pCur->compareKeyInBuf = 0; pCur->eqSeekMatch = 0; pCur->pSkCacheKey = 0;
+  pProllyCur->root = pTE->root;
+  pCur->pMutMap = (ProllyMutMap*)pTE->pPending;
+  pProllyCur->nAdvance = 0; pProllyCur->bLargeScan = 0;
+  pProllyCur->bDropScan = 0; pProllyCur->bScanFromStart = 0;
+  pProllyCur->eState = PROLLY_CURSOR_VALID; pCur->eState = CURSOR_VALID;
+  if( !pCur->pSeekSortKey ){
+    pCur->pSeekSortKey = pCur->aSeekSortKey;
+    pCur->nSeekSortKeyAlloc = sizeof(pCur->aSeekSortKey);
+  }
+  memcpy(pCur->pSeekSortKey, aKey, 9);
+  pCur->nSeekSortKey = 9; pCur->nSeekKeyField = 1;
+  pCur->nEqProbeSortKey = 9; pCur->nEqProbeKeyField = 1;
+}
+
 int sqlite3BtreeProllyCountEqPrefixInLeaf(
   BtCursor *pCur,
   i64 *pnCount,
@@ -797,62 +889,45 @@ int sqlite3BtreeProllyCountEqPrefixInLeaf(
   ProllyCursorLevel *pLevel;
   const ProllyNode *pNode;
   const u8 *pProbe;
-  int nProbe;
-  int startIdx;
-  int idx;
-  int nItems;
+  int nProbe, startIdx, idx, nItems;
 
   *pnCount = 0;
   *pbDone = 0;
-
-  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->curIntKey ){
-    return SQLITE_NOTFOUND;
-  }
-  if( pCur->eState!=CURSOR_VALID
-   || pCur->mmActive
-   || pCur->pBtree->bHasDeferredVerify
-   || (pCur->hints & BTREE_SEEK_EQ)==0
-   || pCur->nEqProbeSortKey<=0
-   || pCur->pSeekSortKey==0
-   || pCur->pKeyInfo==0
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->curIntKey ) return SQLITE_NOTFOUND;
+  if( pCur->eState!=CURSOR_VALID || pCur->mmActive
+   || pCur->pBtree->bHasDeferredVerify || (pCur->hints & BTREE_SEEK_EQ)==0
+   || pCur->nEqProbeSortKey<=0 || pCur->pSeekSortKey==0 || pCur->pKeyInfo==0
    || pCur->pCachedKeyInfo!=pCur->pKeyInfo
    || (pCur->keyInfoFlags & CUR_KI_ALL_BINARY_ASC)==0
-   || (pCur->isTableRoot
-       && pCur->nEqProbeKeyField>(int)pCur->pKeyInfo->nKeyField)
-   || pCur->pCur.eState!=PROLLY_CURSOR_VALID
-  ){
+   || (pCur->isTableRoot && pCur->nEqProbeKeyField>(int)pCur->pKeyInfo->nKeyField)
+   || pCur->pCur.eState!=PROLLY_CURSOR_VALID ){
     return SQLITE_NOTFOUND;
   }
   pTE = cursorTableEntry(pCur);
   if( (pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap))
-   || (pTE && pTE->pPending
-       && !prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending))
+   || (pTE && pTE->pPending && !prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending))
    || !(pLevel = &pCur->pCur.aLevel[pCur->pCur.iLevel])->pEntry
    || pLevel->pEntry->node.level!=0
-   || pLevel->idx<0
-   || pLevel->idx>=pLevel->pEntry->node.nItems
-  ){
+   || pLevel->idx<0 || pLevel->idx>=pLevel->pEntry->node.nItems ){
     return SQLITE_NOTFOUND;
   }
   pNode = &pLevel->pEntry->node;
   nItems = pNode->nItems;
   startIdx = pLevel->idx;
-
   pProbe = pCur->pSeekSortKey;
   nProbe = pCur->nEqProbeSortKey;
 
-  idx = startIdx;
-  while( idx<nItems ){
-    const u8 *pSK;
-    int nSK;
-    prollyBtreeNodeKeyInline(pNode, idx, &pSK, &nSK);
-    if( nSK<nProbe || !prollyBytesEqFast(pSK, pProbe, nProbe) ){
-      break;
+  if( nProbe==9 && pProbe[0]==SORTKEY_NUM ){
+    idx = countLeafEqNum9(pNode, startIdx, prollyLoadBE64(pProbe + 1), 1);
+  }else{
+    idx = startIdx;
+    while( idx<nItems ){
+      const u8 *pSK; int nSK;
+      prollyBtreeNodeKeyInline(pNode, idx, &pSK, &nSK);
+      if( nSK<nProbe || !prollyBytesEqFast(pSK, pProbe, nProbe) ) break;
+      if( nSK>nProbe && !sortKeyByteStartsField(pSK[nProbe]) ) break;
+      idx++;
     }
-    if( nSK>nProbe && !sortKeyByteStartsField(pSK[nProbe]) ){
-      break;
-    }
-    idx++;
   }
 
   *pnCount = (i64)(idx - startIdx);
@@ -860,17 +935,136 @@ int sqlite3BtreeProllyCountEqPrefixInLeaf(
     *pbDone = 1;
     if( idx!=startIdx ){
       pLevel->idx = idx;
-      CLEAR_CACHED_PAYLOAD(pCur);
-      CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
+      CLEAR_CACHED_PAYLOAD(pCur); CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
     }
   }else{
     *pbDone = 0;
     if( nItems - 1 != startIdx ){
       pLevel->idx = nItems - 1;
-      CLEAR_CACHED_PAYLOAD(pCur);
-      CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
+      CLEAR_CACHED_PAYLOAD(pCur); CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
     }
   }
+  return SQLITE_OK;
+}
+
+int sqlite3BtreeProllySeekAndCountEq(
+  BtCursor *pCur, UnpackedRecord *pIdxKey, i64 *pnCount, int *pbDone
+){
+  struct TableEntry *pTE;
+  ProllyCursor *pProllyCur;
+  ProllyCache *pCache;
+  ProllyStats *pStats;
+  ProllyCacheEntry *pRoot, *pEntry;
+  ProllyCacheEntry *apPath[PROLLY_CURSOR_MAX_DEPTH];
+  int aSlot[PROLLY_CURSOR_MAX_DEPTH];
+  const ProllyNode *pNode;
+  double d;
+  u64 targetU64;
+  u8 aKey[9];
+  u32 evictGen;
+  int depth = 0, nItems, leafIdx, leafRes, idx;
+
+  *pnCount = 0;
+  *pbDone = 0;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->curIntKey
+   || pCur->isTableRoot || pCur->eState==CURSOR_FAULT
+   || pCur->mmActive || pCur->cachedPayloadOwned || pCur->pCachedFrom
+   || pCur->pBtree->bHasDeferredVerify || (pCur->hints & BTREE_SEEK_EQ)==0
+   || !pIdxKey || pIdxKey->nField!=1
+   || !pCur->pKeyInfo || pCur->pCachedKeyInfo!=pCur->pKeyInfo
+   || (pCur->keyInfoFlags & CUR_KI_ALL_BINARY_ASC)==0
+   || (pIdxKey->aMem[0].flags
+       & (MEM_Int|MEM_Null|MEM_Real|MEM_IntReal|MEM_Str|MEM_Blob|MEM_Zero))!=MEM_Int
+   || pIdxKey->aMem[0].u.i<=-9007199254740992LL
+   || pIdxKey->aMem[0].u.i>=9007199254740992LL ){
+    return SQLITE_NOTFOUND;
+  }
+
+  pProllyCur = &pCur->pCur;
+  pCache = pProllyCur->pCache;
+  if( pProllyCur->pStore->pChunkSource || !pCache
+   || prollyCacheUnderPressure(pCache) ){
+    return SQLITE_NOTFOUND;
+  }
+
+  PROLLY_ASSERT_CURSOR_OWNED(pCur);
+  pTE = cursorTableEntry(pCur);
+  if( !pTE
+   || (pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap))
+   || (pTE->pPending && !prollyMutMapIsEmpty((ProllyMutMap*)pTE->pPending)) ){
+    return SQLITE_NOTFOUND;
+  }
+  pRoot = pProllyCur->aLevel[0].pEntry;
+  if( !pRoot || prollyHashCompare(&pTE->root, &pRoot->hash)!=0 ){
+    return SQLITE_NOTFOUND;
+  }
+
+  d = (double)pIdxKey->aMem[0].u.i;
+  memcpy(&targetU64, &d, 8);
+  targetU64 = (targetU64 & ((u64)1 << 63)) ? ~targetU64 : (targetU64 ^ ((u64)1 << 63));
+  aKey[0] = SORTKEY_NUM;
+  sortKeyStoreBE64(aKey + 1, targetU64);
+
+  pStats = pCache->pStats;
+  evictGen = pCache->evictGen;
+  pEntry = pRoot;
+  apPath[0] = pRoot;
+
+  while( pEntry->node.level>0 ){
+    int searchRes;
+    int slot = prollyNodeSearchBlob(&pEntry->node, aKey, 9, &searchRes, pStats);
+    ProllyCacheEntry *pChild;
+    if( searchRes>0 && slot<pEntry->node.nItems-1 ) slot++;
+    if( pEntry->childGen!=evictGen ) return SQLITE_NOTFOUND;
+    pChild = pEntry->apChild[slot];
+    if( !pChild || !pChild->pData
+     || (pChild->node.nValuePrefix && !pProllyCur->bAllowPrefix)
+     || pChild->bReadAheadUnused
+     || (pChild->bScanOnly & (PROLLY_CACHE_SCAN_ONLY|PROLLY_CACHE_SCAN_DROP))
+     || depth + 1 >= PROLLY_CURSOR_MAX_DEPTH ){
+      return SQLITE_NOTFOUND;
+    }
+    aSlot[depth++] = slot;
+    apPath[depth] = pChild;
+    pEntry = pChild;
+  }
+  if( pEntry->node.nItems==0 ) return SQLITE_NOTFOUND;
+
+  if( pCur->pBtree ) pCur->pBtree->nSeek++;
+  if( pCur->pBt ) prollyStatAdd(&pCur->pBt->stats, nSeek, 1);
+  if( pCache->nScanHold ){
+    pCache->nScanHold = pCache->nScanHold>(u32)depth
+                      ? pCache->nScanHold - (u32)depth : 0;
+  }
+  prollyStatAdd(pStats, nCacheHit, (u64)depth);
+
+  pNode = &pEntry->node;
+  nItems = pNode->nItems;
+  leafIdx = prollyNodeSearchBlob(pNode, aKey, 9, &leafRes, pStats);
+  idx = (leafRes>0 || leafIdx>=nItems)
+      ? leafIdx : countLeafEqNum9(pNode, leafIdx, targetU64, 0);
+
+  if( idx==leafIdx || idx<nItems ){
+    if( pProllyCur->iLevel>0 ){
+      int k;
+      for(k = 1; k <= pProllyCur->iLevel; k++){
+        if( pProllyCur->aLevel[k].pEntry ){
+          prollyCacheRelease(pCache, pProllyCur->aLevel[k].pEntry);
+          pProllyCur->aLevel[k].pEntry = 0; pProllyCur->aLevel[k].idx = 0;
+        }
+      }
+      pProllyCur->iLevel = 0;
+    }
+    *pnCount = (i64)(idx - leafIdx);
+    *pbDone = 1;
+    pProllyCur->eState = PROLLY_CURSOR_INVALID;
+    pCur->eState = CURSOR_INVALID;
+    pCur->pCachedPayload = 0; pCur->nCachedPayload = 0; pCur->pSkCacheKey = 0;
+    return SQLITE_OK;
+  }
+  pinSeekAndCountLeafEnd(pCur, pTE, apPath, aSlot, depth, nItems, aKey);
+  *pnCount = (i64)(nItems - leafIdx);
+  *pbDone = 0;
   return SQLITE_OK;
 }
 

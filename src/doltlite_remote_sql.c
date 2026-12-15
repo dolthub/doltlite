@@ -556,6 +556,7 @@ static int remoteSqlSelectLazyRevision(
     if( rc!=SQLITE_OK ) return rc;
     pBtree->headCommit = commitHash;
     pBtree->isDetached = 0;
+    pBtree->bPresenceSynced = 0;
     pBtree->bDeferredOpen = 1;
     if( db ) db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
     return SQLITE_OK;
@@ -576,6 +577,7 @@ static int remoteSqlSelectLazyRevision(
   sqlite3_free(pBtree->zRebaseReturnBranch);
   pBtree->zRebaseReturnBranch = 0;
   pBtree->isDetached = 1;
+  pBtree->bPresenceSynced = 0;
   pBtree->bDeferredOpen = 0;
   pBtree->bCatalogDropped = 0;
   btreeStoreCommittedFromCurrent(pBtree, &catalogHash);
