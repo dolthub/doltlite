@@ -603,13 +603,18 @@ static void commitPhaseTwoAdoptAddedCatalog(
 ){
   Pgno aNewTrusted[BTREE_TRUSTED_CLEAN_MAX];
   u32 aMeta[16];
-  u32 cookie = catalogRecordCookie(pRec, nRec, pHash);
+  u64 sum = p->catalogAddedCookieSum;
+  u32 cookie = p->bCatalogAddedCookieSum
+      ? catalogCookieOfSum(pRec, sum)
+      : catalogRecordCookie(pRec, nRec, pHash, &sum);
   int bRemappedSchema;
   sqlite3ExpirePreparedStatements(p->db, 1);
   btreeRemapTrustedCleanForReload(p, 0, aNewTrusted);
   commitPhaseTwoRemapReaders(p, 0);
   bRemappedSchema = catalogAddedRemapSchema(p, cookie);
   catalogAddedRenumber(p);
+  p->catalogCookieSum = sum;
+  p->catalogCookieSumHash = *pHash;
   memcpy(p->aTrustedClean, aNewTrusted, sizeof(p->aTrustedClean));
   memset(aMeta, 0, sizeof(aMeta));
   aMeta[BTREE_FILE_FORMAT] = 4;

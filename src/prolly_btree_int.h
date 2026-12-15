@@ -483,6 +483,14 @@ struct Btree {
   ProllyHash canonCatalogHash;
   u8 eCatalogSerialize;
   struct CatalogAdded *aCatalogAdded;
+  int *aCatalogHint;
+  /* The cookie sum of the record at catalogCookieSumHash, and of the record
+  ** being committed when the writer could derive it. */
+  u64 catalogCookieSum;
+  ProllyHash catalogCookieSumHash;
+  u64 catalogAddedCookieSum;
+  u8 bCatalogAddedCookieSum;
+  int nCatalogHint;
   int nCatalogAdded;
   ProllyHash catalogAddedMaster;
   ProllyHash catalogAddedMasterSchema;
@@ -1016,7 +1024,9 @@ void catalogAddedRenumber(Btree*);
 #ifdef DOLTLITE_PROLLY_CHECK
 void catalogAddedAdoptCheck(Btree*, const u8*, int, int);
 #endif
-u32 catalogRecordCookie(const u8*, int, const ProllyHash*);
+u32 catalogRecordCookie(const u8*, int, const ProllyHash*, u64*);
+u64 catalogEntryCookie(const u8*, const CatalogRawEntry*);
+u32 catalogCookieOfSum(const u8*, u64);
 u64 catalogMintIdent(const struct TableEntry *aTables, int nTables,
                      const char *zName);
 int serializeCatalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut);

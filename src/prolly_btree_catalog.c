@@ -332,33 +332,53 @@ static void catCookieFeed(
   else{ memcpy(aBuf, pIn, (size_t)nIn); *pnBuf = nIn; }
 }
 
-/* The schema cookie of a well-formed record, kept under pHash when given. */
-u32 catalogRecordCookie(const u8 *data, int nData, const ProllyHash *pHash){
+/* An entry's part of the schema cookie. The parts are summed, so the cookie
+** of a record that gained entries follows from the sum it had. */
+u64 catalogEntryCookie(const u8 *pStart, const CatalogRawEntry *e){
   blake3_hasher h;
-  u8 aBuf[CAT_COOKIE_BUF_SZ], aHdr[5];
-  ProllyHash out;
-  const u8 *q;
-  int nBuf = 0, nTables = 0, i;
-  u32 cookie = 0;
-  if( pHash && catCookieCacheLookup(pHash, &cookie) ) return cookie;
-  catalogParseHeader(data, nData, &nTables, &q);
-  aHdr[0] = data[0];
-  putU32LE(aHdr + 1, (u32)nTables);
+  u8 aBuf[CAT_COOKIE_BUF_SZ], aOut[8];
+  int nBuf = 0;
   blake3_hasher_init(&h);
-  catCookieFeed(&h, aBuf, &nBuf, aHdr, 5);
+  catCookieFeed(&h, aBuf, &nBuf, pStart, 5);
+  if( e->iTable<=1 ) catCookieFeed(&h, aBuf, &nBuf, e->pRoot, PROLLY_HASH_SIZE);
+  catCookieFeed(&h, aBuf, &nBuf, e->pSchemaHash, PROLLY_HASH_SIZE);
+  catCookieFeed(&h, aBuf, &nBuf, e->pStrSection, e->nStrSection);
+  if( nBuf>0 ) blake3_hasher_update(&h, aBuf, (size_t)nBuf);
+  blake3_hasher_finalize(&h, aOut, 8);
+  return ((u64)prollyBtreeGetU32LE(aOut+4)<<32) | prollyBtreeGetU32LE(aOut);
+}
+
+u32 catalogCookieOfSum(const u8 *data, u64 sum){
+  blake3_hasher h;
+  u8 a[13], aOut[4];
+  int i;
+  memcpy(a, data, 5);
+  for(i=0; i<8; i++) a[5+i] = (u8)(sum>>(8*i));
+  blake3_hasher_init(&h);
+  blake3_hasher_update(&h, a, sizeof(a));
+  blake3_hasher_finalize(&h, aOut, 4);
+  return prollyBtreeGetU32LE(aOut) | 1;
+}
+
+/* The schema cookie of a well-formed record, and the sum it is made from. */
+u32 catalogRecordCookie(
+  const u8 *data, int nData, const ProllyHash *pHash, u64 *pSum
+){
+  const u8 *q;
+  int nTables = 0, i;
+  u64 sum = 0;
+  u32 cookie = 0;
+  if( !pSum && pHash && catCookieCacheLookup(pHash, &cookie) ) return cookie;
+  catalogParseHeader(data, nData, &nTables, &q);
   for(i=0; i<nTables; i++){
     CatalogRawEntry e;
     const u8 *pStart = q;
     catalogReadEntry(&q, data+nData, &e);
-    catCookieFeed(&h, aBuf, &nBuf, pStart, 5);
-    if( e.iTable<=1 ) catCookieFeed(&h, aBuf, &nBuf, e.pRoot, PROLLY_HASH_SIZE);
-    catCookieFeed(&h, aBuf, &nBuf, e.pSchemaHash, PROLLY_HASH_SIZE);
-    catCookieFeed(&h, aBuf, &nBuf, e.pStrSection, e.nStrSection);
+    sum += catalogEntryCookie(pStart, &e);
   }
-  if( nBuf>0 ) blake3_hasher_update(&h, aBuf, (size_t)nBuf);
-  blake3_hasher_finalize(&h, out.data, PROLLY_HASH_SIZE);
-  cookie = prollyBtreeGetU32LE(out.data) | 1;
+  cookie = catalogCookieOfSum(data, sum);
   if( pHash ) catCookieCacheStore(pHash, cookie);
+  if( pSum ) *pSum = sum;
   return cookie;
 }
 
@@ -497,7 +517,7 @@ static int deserializeCatalogEx(
   if( !bSorted && catSortAndDedup(&catNew)!=SQLITE_OK ){
     catFree(&catNew); return SQLITE_NOMEM;
   }
-  aMetaNew[BTREE_SCHEMA_VERSION] = catalogRecordCookie(data, nData, pKnownHash);
+  aMetaNew[BTREE_SCHEMA_VERSION] = catalogRecordCookie(data, nData, pKnownHash, 0);
   if( catNew.n!=nTables ) bCanonicalV5 = 0;
   {
     Pgno maxCatalogTable = catNew.n>0 ? catNew.a[catNew.n-1].iTable : 0;

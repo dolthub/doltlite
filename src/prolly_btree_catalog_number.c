@@ -155,10 +155,25 @@ struct CatalogAdded {
 
 void btreeClearCatalogAdded(Btree *p){
   int i;
+  p->bCatalogAddedCookieSum = 0;
   for(i=0; i<p->nCatalogAdded; i++) sqlite3_free(p->aCatalogAdded[i].zName);
   sqlite3_free(p->aCatalogAdded);
   p->aCatalogAdded = 0;
   p->nCatalogAdded = 0;
+}
+
+/* The catalog entry of the record's i-th entry. The last record written
+** left where each one was, which the objects it added moved by a place. */
+static struct TableEntry *catalogHintFind(Btree *p, int i, Pgno iTable){
+  if( i<p->nCatalogHint ){
+    int h = p->aCatalogHint[i], d;
+    for(d=-2; d<=2; d++){
+      if( h+d>=0 && h+d<p->cat.n && p->cat.a[h+d].iTable==iTable ){
+        return &p->cat.a[h+d];
+      }
+    }
+  }
+  return findTable(p, iTable);
 }
 
 /* Keeps what the commit needs to adopt the record in place, and takes the
@@ -242,6 +257,13 @@ static int catalogAddCmp(const void *a, const void *b){
   int c = strcmp(pa->zType, pb->zType);
   if( c==0 ) c = strcmp(pa->zTblName, pb->zTblName);
   return c ? c : strcmp(pa->zName, pb->zName);
+}
+
+static u64 catalogWrittenCookie(const u8 *pStart, const u8 *pEnd){
+  CatalogRawEntry e;
+  const u8 *q = pStart;
+  catalogReadEntry(&q, pEnd, &e);
+  return catalogEntryCookie(pStart, &e);
 }
 
 static u8 *catalogAddWrite(u8 *q, const CatalogAdd *p, u64 iIdent){
@@ -427,6 +449,8 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
   const u8 *q, *pEnd;
   u8 *buf = 0, *w;
   int nAdd = 0, nEntry = 0, nOld = 0, nBuf, i, j, rc, bIter = 0;
+  int *aHint = 0, nHint = 0;
+  u64 cookieSum = pBtree->catalogCookieSum;
 
   if( !pBtree->bSchemaChangedTxn || pBtree->bCatalogDropped
    || pBtree->bForceCatalogReload || pBtree->bTxnCheckout
@@ -500,6 +524,9 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
     }
   }
   catalogParseHeader(pBtree->pCatalogCache, pBtree->nCatalogCache, &nOld, &q);
+  sqlite3BeginBenignMalloc();
+  aHint = sqlite3_malloc64(sizeof(int)*(u64)(nOld + nEntry));
+  sqlite3EndBenignMalloc();
   memcpy(buf, pBtree->pCatalogCache, CAT_HEADER_SIZE_V5);
   PROLLY_PUT_U32(buf + 1, (u32)(nOld + nEntry));
   PROLLY_PUT_U32(buf + CAT_HEADER_SIZE_V3, pBtree->aMeta[BTREE_USER_VERSION]);
@@ -512,7 +539,7 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
     struct TableEntry *pTE = 0;
     if( i<nOld ){
       catalogReadEntry(&q, pEnd, &e);
-      pTE = findTable(pBtree, (Pgno)e.iTable);
+      pTE = catalogHintFind(pBtree, i, (Pgno)e.iTable);
       if( !pTE || pTE->flags!=e.flags
        || (e.iTable!=1 && memcmp(e.pSchemaHash, pTE->schemaHash.data,
                                  PROLLY_HASH_SIZE)!=0)
@@ -523,22 +550,36 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
     }
     for(j=0; j<nAdd; j++){
       CatalogAdd *p = &aAdd[j];
+      const u8 *pNew = w;
       if( !p->pTE || p->bWritten ) continue;
       if( i<nOld && catalogEntryBeforeAdd(&e, p) ) break;
       w = catalogAddWrite(w, p, p->pTE->iIdent);
       p->bWritten = 1;
+      cookieSum += catalogWrittenCookie(pNew, w);
+      if( aHint ) aHint[nHint++] = (int)(p->pTE - pBtree->cat.a);
     }
     if( i<nOld ){
+      const u8 *pRoot = e.iTable==1 ? master.root.data : pTE->root.data;
+      if( aHint ) aHint[nHint++] = (int)(pTE - pBtree->cat.a);
       memcpy(w, pStart, q - pStart);
-      memcpy(w + (e.pRoot - pStart),
-             e.iTable==1 ? master.root.data : pTE->root.data,
-             PROLLY_HASH_SIZE);
+      memcpy(w + (e.pRoot - pStart), pRoot, PROLLY_HASH_SIZE);
+      if( e.iTable<=1 && memcmp(e.pRoot, pRoot, PROLLY_HASH_SIZE)!=0 ){
+        cookieSum -= catalogEntryCookie(pStart, &e);
+        cookieSum += catalogWrittenCookie(w, w + (q - pStart));
+      }
       w += q - pStart;
     }
   }
   if( rc==SQLITE_OK && (q!=pEnd || (int)(w - buf)!=nBuf) ) rc = SQLITE_NOTFOUND;
   if( rc==SQLITE_OK ) rc = catalogAddedRemember(pBtree, aAdd, nAdd, &master);
   if( rc!=SQLITE_OK ) goto added_done;
+  sqlite3_free(pBtree->aCatalogHint);
+  pBtree->aCatalogHint = aHint;
+  pBtree->nCatalogHint = nHint;
+  aHint = 0;
+  pBtree->catalogAddedCookieSum = cookieSum;
+  pBtree->bCatalogAddedCookieSum = prollyHashCompare(
+      &pBtree->catalogCookieSumHash, &pBtree->committedCatalogHash)==0;
 
   for(i=0; i<pBtree->cat.n; i++){
     pBtree->cat.a[i].iCommitTable = pBtree->cat.a[i].iTable;
@@ -560,6 +601,7 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
 
 added_done:
   if( bIter ) prollyDiffIterClose(&it);
+  sqlite3_free(aHint);
   sqlite3_free(buf);
   catalogAddFree(aAdd, nAdd);
   return rc;
@@ -704,6 +746,7 @@ void catalogAddedRenumber(Btree *p){
 #ifdef DOLTLITE_PROLLY_CHECK
 void catalogAddedAdoptCheck(Btree *p, const u8 *pRec, int nRec, int bSchema){
   Btree tmp;
+  const char *zWhat = "count or meta values";
   int i, bOk;
   memset(&tmp, 0, sizeof(tmp));
   memcpy(tmp.aMeta, p->aMeta, sizeof(tmp.aMeta));
@@ -715,6 +758,7 @@ void catalogAddedAdoptCheck(Btree *p, const u8 *pRec, int nRec, int bSchema){
      && memcmp(tmp.aMeta, p->aMeta, sizeof(tmp.aMeta))==0;
   for(i=0; bOk && i<tmp.cat.n; i++){
     struct TableEntry *a = &tmp.cat.a[i], *b = &p->cat.a[i];
+    zWhat = "an entry";
     bOk = a->iTable==b->iTable && a->flags==b->flags && a->iIdent==b->iIdent
        && prollyHashCompare(&a->root, &b->root)==0
        && prollyHashCompare(&a->schemaHash, &b->schemaHash)==0
@@ -725,6 +769,7 @@ void catalogAddedAdoptCheck(Btree *p, const u8 *pRec, int nRec, int bSchema){
   if( bOk && bSchema ){
     Schema *pSchema = p->db->aDb[0].pSchema;
     HashElem *pE;
+    zWhat = "a number in the parsed schema";
     for(pE=sqliteHashFirst(&pSchema->tblHash); bOk && pE; pE=sqliteHashNext(pE)){
       Table *pTab = (Table*)sqliteHashData(pE);
       bOk = !IsOrdinaryTable(pTab) || pTab->tnum<2 || findTable(p, pTab->tnum)!=0;
@@ -737,7 +782,7 @@ void catalogAddedAdoptCheck(Btree *p, const u8 *pRec, int nRec, int bSchema){
   catFree(&tmp.cat);
   if( !bOk ){
     fprintf(stderr, "doltlite: catalog adopted in place differs from the one "
-                    "loaded from its record\n");
+                    "loaded from its record: %s\n", zWhat);
     abort();
   }
 }

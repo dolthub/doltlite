@@ -15,6 +15,9 @@ void btreeClearCatalogCache(Btree *p){
   p->nCatalogPatch = 0;
   memset(&p->catalogCacheHash, 0, sizeof(p->catalogCacheHash));
   btreeClearCatalogAdded(p);
+  sqlite3_free(p->aCatalogHint);
+  p->aCatalogHint = 0;
+  p->nCatalogHint = 0;
 }
 
 /* Pending edits drain into the tree once they hold this much memory, not
