@@ -205,6 +205,19 @@ jobs:
         src_lib="$tmp/doltlite-lib-${TARGET}-${V12_VER}/libdoltlite${LIB_EXT}"
         test -f "$src_lib"
         cp "$src_lib" "build/libdoltlite-v12${LIB_EXT}"
+        # Rewrite the embedded SONAME / install_name so glibc/dyld never
+        # conflate libdoltlite-v12 with the current format's libdoltlite.
+        if [ "$RUNNER_OS" = Linux ]; then
+          if ! command -v patchelf >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq patchelf
+          fi
+          patchelf --set-soname libdoltlite-v12.so build/libdoltlite-v12.so
+          readelf -d build/libdoltlite-v12.so | grep -q 'SONAME.*\[libdoltlite-v12\.so\]'
+        elif [ "$RUNNER_OS" = macOS ]; then
+          install_name_tool -id libdoltlite-v12.dylib build/libdoltlite-v12.dylib
+          codesign -s - --force build/libdoltlite-v12.dylib
+        fi
 
     - name: Stage checked CLI
       shell: bash
@@ -300,7 +313,6 @@ jobs:
         cp src/doltlite_remotesrv.h "${DIR}/doltlite_remotesrv.h" 2>/dev/null || true
         cp build/libdoltlite${{ matrix.static_ext }} "${DIR}/" 2>/dev/null || true
         cp build/libdoltlite${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
-        cp build/libdoltlite-v12${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
         if [ "$RUNNER_OS" = Linux ]; then
           cp -P build/libdoltlite.so.0 "${DIR}/"
           zip -yr "${DIR}.zip" "${DIR}"
@@ -396,14 +408,30 @@ jobs:
         find artifacts -type f | sort
         ls -la artifacts/dist/ 2>/dev/null || true
 
-    - name: Install .deb packages
+    - name: Install runtime .deb packages and smoke-test doltlite-migrate (without -dev)
       run: |
-        # Install in dependency order: libdoltlite0 (runtime), then
-        # libdoltlite-dev (headers), then doltlite (CLI). Each depends
-        # on the previous via `Depends:` in the .deb metadata.
+        # Install runtime packages first (no libdoltlite-dev) to prove
+        # doltlite-migrate resolves /usr/libexec/doltlite/libdoltlite-v12.so
+        # and /usr/lib/<multiarch>/libdoltlite.so.0 cleanly without DT_SONAME
+        # collision or unversioned libdoltlite.so symlink.
         sudo dpkg -i artifacts/dist/libdoltlite0_*.deb
-        sudo dpkg -i artifacts/dist/libdoltlite-dev_*.deb
         sudo dpkg -i artifacts/dist/doltlite_*.deb
+        test -f /usr/libexec/doltlite/libdoltlite-v12.so
+        readelf -d /usr/libexec/doltlite/libdoltlite-v12.so | grep -q 'SONAME.*\[libdoltlite-v12\.so\]'
+        python3 - <<'PY'
+        import ctypes, os
+        lib = ctypes.CDLL('/usr/libexec/doltlite/libdoltlite-v12.so')
+        db = ctypes.c_void_p()
+        assert lib.sqlite3_open(b'/tmp/deb-smoke-v12.db', ctypes.byref(db)) == 0
+        sql = b"CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'from-v12'); SELECT dolt_commit('-Am','init');"
+        assert lib.sqlite3_exec(db, sql, None, None, None) == 0
+        assert lib.sqlite3_close(db) == 0
+        PY
+        /usr/bin/doltlite-migrate --verify all --quiet /tmp/deb-smoke-v12.db /tmp/deb-smoke-v13.db
+        got=$(/usr/bin/doltlite /tmp/deb-smoke-v13.db 'SELECT id, v FROM t;')
+        test "$got" = "1|from-v12"
+        rm -f /tmp/deb-smoke-v12.db /tmp/deb-smoke-v13.db /tmp/deb-smoke-v13.db.commit-map.tsv
+        sudo dpkg -i artifacts/dist/libdoltlite-dev_*.deb
         # If any deps are missing, apt-get -f install would fix them;
         # surface that as a failure instead so we notice.
         dpkg -l | grep -E '^ii\s+(doltlite|libdoltlite)' || (echo "package not installed cleanly" && exit 1)

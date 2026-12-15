@@ -34,7 +34,7 @@ contents:
     file_info:
       mode: 0755
   - src: build/libdoltlite-v12.so
-    dst: /usr/lib/${DEB_HOST_MULTIARCH}/libdoltlite-v12.so
+    dst: /usr/libexec/doltlite/libdoltlite-v12.so
     file_info:
       mode: 0755
   - src: LICENSE.md

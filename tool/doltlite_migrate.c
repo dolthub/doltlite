@@ -16,6 +16,12 @@
 */
 
 #if !defined(_WIN32)
+# if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#  define _DARWIN_C_SOURCE 1
+# endif
+# ifndef _XOPEN_SOURCE
+#  define _XOPEN_SOURCE 700
+# endif
 # ifndef _POSIX_C_SOURCE
 #  define _POSIX_C_SOURCE 200809L
 # endif
@@ -130,6 +136,7 @@ struct TagEntry {
   Bytes hash;
   Bytes tagger;
   Bytes email;
+  sqlite3_int64 timestamp;
   Bytes message;
 };
 
@@ -168,6 +175,8 @@ struct CommitGraph {
   CommitNode *a;
   int n;
   int cap;
+  int *aHash;   /* open-addressed hash table: slot -> index in a[], or -1 */
+  int nHash;    /* power-of-two capacity of aHash */
   int *aOrder;
   int nOrder;
 };
@@ -408,9 +417,54 @@ static void schemaListFree(SchemaList *list){
 
 /* ---------- OS / Path / Dynamic Library Helpers ---------- */
 
+#if defined(_WIN32)
+static wchar_t *utf8ToWide(const char *zUtf8){
+  int n;
+  wchar_t *w;
+  if( !zUtf8 ) return 0;
+  n = MultiByteToWideChar(CP_UTF8, 0, zUtf8, -1, NULL, 0);
+  if( n <= 0 ) return 0;
+  w = (wchar_t*)xmalloc((size_t)n * sizeof(wchar_t));
+  if( MultiByteToWideChar(CP_UTF8, 0, zUtf8, -1, w, n) <= 0 ){
+    free(w);
+    return 0;
+  }
+  return w;
+}
+
+static char *wideToUtf8(const wchar_t *wStr){
+  int n;
+  char *z;
+  if( !wStr ) return 0;
+  n = WideCharToMultiByte(CP_UTF8, 0, wStr, -1, NULL, 0, NULL, NULL);
+  if( n <= 0 ) return 0;
+  z = (char*)xmalloc((size_t)n);
+  if( WideCharToMultiByte(CP_UTF8, 0, wStr, -1, z, n, NULL, NULL) <= 0 ){
+    free(z);
+    return 0;
+  }
+  return z;
+}
+#endif
+
+static FILE *osFopen(const char *zPath, const char *zMode){
+#if defined(_WIN32)
+  wchar_t *wPath = utf8ToWide(zPath);
+  wchar_t *wMode = utf8ToWide(zMode);
+  FILE *fp = (wPath && wMode) ? _wfopen(wPath, wMode) : 0;
+  free(wPath);
+  free(wMode);
+  return fp;
+#else
+  return fopen(zPath, zMode);
+#endif
+}
+
 static int fileExists(const char *zPath){
 #if defined(_WIN32)
-  DWORD attr = GetFileAttributesA(zPath);
+  wchar_t *wPath = utf8ToWide(zPath);
+  DWORD attr = wPath ? GetFileAttributesW(wPath) : INVALID_FILE_ATTRIBUTES;
+  free(wPath);
   return attr != INVALID_FILE_ATTRIBUTES;
 #else
   struct stat st;
@@ -419,7 +473,33 @@ static int fileExists(const char *zPath){
 }
 
 static void removeFileIfExists(const char *zPath){
-  if( zPath && zPath[0] ) (void)remove(zPath);
+  if( !zPath || !zPath[0] ) return;
+#if defined(_WIN32)
+  {
+    wchar_t *wPath = utf8ToWide(zPath);
+    if( wPath ){
+      (void)_wremove(wPath);
+      free(wPath);
+    }
+  }
+#else
+  (void)remove(zPath);
+#endif
+}
+
+static void removeDirIfEmpty(const char *zDir){
+  if( !zDir || !zDir[0] ) return;
+#if defined(_WIN32)
+  {
+    wchar_t *wDir = utf8ToWide(zDir);
+    if( wDir ){
+      (void)_wrmdir(wDir);
+      free(wDir);
+    }
+  }
+#else
+  (void)rmdir(zDir);
+#endif
 }
 
 static void getExecutableDir(const char *argv0, char *zOut, size_t nOut){
@@ -428,13 +508,27 @@ static void getExecutableDir(const char *argv0, char *zOut, size_t nOut){
   aBuf[0] = '\0';
 #if defined(_WIN32)
   {
-    DWORD n = GetModuleFileNameA(NULL, aBuf, (DWORD)sizeof(aBuf));
-    if( n == 0 || n >= sizeof(aBuf) ) aBuf[0] = '\0';
+    wchar_t wBuf[4096];
+    DWORD n = GetModuleFileNameW(NULL, wBuf, (DWORD)(sizeof(wBuf)/sizeof(wBuf[0])));
+    if( n > 0 && n < (DWORD)(sizeof(wBuf)/sizeof(wBuf[0])) ){
+      char *zUtf8 = wideToUtf8(wBuf);
+      if( zUtf8 ){
+        snprintf(aBuf, sizeof(aBuf), "%s", zUtf8);
+        free(zUtf8);
+      }
+    }
   }
 #elif defined(__APPLE__)
   {
     uint32_t sz = (uint32_t)sizeof(aBuf);
-    if( _NSGetExecutablePath(aBuf, &sz) != 0 ) aBuf[0] = '\0';
+    if( _NSGetExecutablePath(aBuf, &sz) == 0 ){
+      char aReal[4096];
+      if( realpath(aBuf, aReal) ){
+        snprintf(aBuf, sizeof(aBuf), "%s", aReal);
+      }
+    }else{
+      aBuf[0] = '\0';
+    }
   }
 #else
   {
@@ -464,7 +558,9 @@ static void getExecutableDir(const char *argv0, char *zOut, size_t nOut){
 
 static void *osDlOpen(const char *zPath, char *zErr, size_t nErr){
 #if defined(_WIN32)
-  HMODULE h = LoadLibraryA(zPath);
+  wchar_t *wPath = utf8ToWide(zPath);
+  HMODULE h = wPath ? LoadLibraryW(wPath) : NULL;
+  free(wPath);
   if( !h ){
     snprintf(zErr, nErr, "LoadLibrary(%s) failed (error %lu)",
              zPath, (unsigned long)GetLastError());
@@ -616,12 +712,16 @@ static int resolveOldLib(
 
   aSearched[0] = '\0';
   for(i = 0; i < nNames; i++){
-    const char *aDirs[6];
+    const char *aDirs[9];
     int nDirs = 0;
     int j;
     aDirs[nDirs++] = zExeDir;
-    aDirs[nDirs++] = zParentLib;
     aDirs[nDirs++] = zParentLibexec;
+    aDirs[nDirs++] = zParentLib;
+#if !defined(_WIN32)
+    aDirs[nDirs++] = "/usr/libexec/doltlite";
+    aDirs[nDirs++] = "/usr/local/libexec/doltlite";
+#endif
 #if !defined(_WIN32) && !defined(__APPLE__)
     aDirs[nDirs++] = "/usr/lib/x86_64-linux-gnu";
     aDirs[nDirs++] = "/usr/lib/aarch64-linux-gnu";
@@ -680,21 +780,24 @@ static int resolveNewLib(
   free(zParent);
 
   for(i = 0; i < nNames; i++){
-    char *zCand1 = joinPath(zExeDir, aNames[i]);
-    if( fileExists(zCand1) ){
-      rc = engineLoad(pOut, zCand1);
-      free(zCand1);
-      goto done;
-    }
-    free(zCand1);
-    {
-      char *zCand2 = joinPath(zParentLib, aNames[i]);
-      if( fileExists(zCand2) ){
-        rc = engineLoad(pOut, zCand2);
-        free(zCand2);
+    const char *aDirs[6];
+    int nDirs = 0;
+    int j;
+    aDirs[nDirs++] = zExeDir;
+    aDirs[nDirs++] = zParentLib;
+#if !defined(_WIN32) && !defined(__APPLE__)
+    aDirs[nDirs++] = "/usr/lib/x86_64-linux-gnu";
+    aDirs[nDirs++] = "/usr/lib/aarch64-linux-gnu";
+    aDirs[nDirs++] = "/usr/local/lib";
+#endif
+    for(j = 0; j < nDirs; j++){
+      char *zCand = joinPath(aDirs[j], aNames[i]);
+      if( fileExists(zCand) ){
+        rc = engineLoad(pOut, zCand);
+        free(zCand);
         goto done;
       }
-      free(zCand2);
+      free(zCand);
     }
   }
   for(i = 0; i < nNames; i++){
@@ -717,7 +820,7 @@ static int readFileFormatVersion(const char *zPath, int *pVersion){
   unsigned char aHdr[8];
   uint32_t ver;
 
-  fp = fopen(zPath, "rb");
+  fp = osFopen(zPath, "rb");
   if( !fp ){
     setErr("cannot open '%s': %s", zPath, strerror(errno));
     return -1;
@@ -930,10 +1033,40 @@ static int execSingleBound2(
 
 /* ---------- Commit Graph & Deterministic Topological Sort ---------- */
 
-static int graphFind(const CommitGraph *g, const Bytes *hash){
+static uint64_t hashBytesFnv1a(const Bytes *b){
+  uint64_t h = 14695981039346656037ULL;
   int i;
+  for(i = 0; i < b->n; i++){
+    h ^= (unsigned char)b->p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static void graphRehash(CommitGraph *g, int newCap){
+  int *aNew = (int*)xmalloc((size_t)newCap * sizeof(int));
+  int mask = newCap - 1;
+  int i;
+  for(i = 0; i < newCap; i++) aNew[i] = -1;
   for(i = 0; i < g->n; i++){
-    if( bytesEq(&g->a[i].hash, hash) ) return i;
+    int slot = (int)(hashBytesFnv1a(&g->a[i].hash) & (uint64_t)mask);
+    while( aNew[slot] >= 0 ) slot = (slot + 1) & mask;
+    aNew[slot] = i;
+  }
+  free(g->aHash);
+  g->aHash = aNew;
+  g->nHash = newCap;
+}
+
+static int graphFind(const CommitGraph *g, const Bytes *hash){
+  int mask, slot;
+  if( g->nHash == 0 ) return -1;
+  mask = g->nHash - 1;
+  slot = (int)(hashBytesFnv1a(hash) & (uint64_t)mask);
+  while( g->aHash[slot] >= 0 ){
+    int idx = g->aHash[slot];
+    if( bytesEq(&g->a[idx].hash, hash) ) return idx;
+    slot = (slot + 1) & mask;
   }
   return -1;
 }
@@ -948,6 +1081,14 @@ static int graphGetOrAdd(CommitGraph *g, const Bytes *hash){
   idx = g->n++;
   memset(&g->a[idx], 0, sizeof(CommitNode));
   g->a[idx].hash = bytesDup(hash->p, hash->n);
+  if( g->n * 2 >= g->nHash ){
+    graphRehash(g, g->nHash ? g->nHash * 2 : 128);
+  }else{
+    int mask = g->nHash - 1;
+    int slot = (int)(hashBytesFnv1a(&g->a[idx].hash) & (uint64_t)mask);
+    while( g->aHash[slot] >= 0 ) slot = (slot + 1) & mask;
+    g->aHash[slot] = idx;
+  }
   return idx;
 }
 
@@ -968,6 +1109,7 @@ static void graphFree(CommitGraph *g){
     free(g->a[i].aParent);
   }
   free(g->a);
+  free(g->aHash);
   free(g->aOrder);
   memset(g, 0, sizeof(*g));
 }
@@ -1289,10 +1431,13 @@ static int replayStatements(
   int rc = 0;
   if( stmts->n == 0 ) return 0;
 
-  /* Triggers off during patch replay: the patch already holds rows written
-  ** by the original triggers. */
+  /* Triggers and CHECK constraints off during patch replay: the patch already
+  ** holds rows written by original triggers and may contain historical rows
+  ** committed with constraint violations or ignore_check_constraints=ON. */
   (void)newEng->db_config(newDb, SQLITE_DBCONFIG_ENABLE_TRIGGER, 0, (int*)0);
+  (void)newEng->exec(newDb, "PRAGMA ignore_check_constraints = ON;", 0, 0, 0);
   if( execSimple(newEng, newDb, "BEGIN;") != 0 ){
+    (void)newEng->exec(newDb, "PRAGMA ignore_check_constraints = OFF;", 0, 0, 0);
     (void)newEng->db_config(newDb, SQLITE_DBCONFIG_ENABLE_TRIGGER, 1, (int*)0);
     return -1;
   }
@@ -1309,6 +1454,7 @@ static int replayStatements(
       rc = -1;
     }
   }
+  (void)newEng->exec(newDb, "PRAGMA ignore_check_constraints = OFF;", 0, 0, 0);
   (void)newEng->db_config(newDb, SQLITE_DBCONFIG_ENABLE_TRIGGER, 1, (int*)0);
   return rc;
 }
@@ -1395,13 +1541,47 @@ static char *quoteIdent(const Bytes *name){
   return zOut;
 }
 
+static int loadVisibleTableColumns(
+  const EngineApi *eng,
+  sqlite3 *db,
+  const Bytes *tableName,
+  BytesList *pOut
+){
+  sqlite3_stmt *pStmt = 0;
+  int rc;
+  memset(pOut, 0, sizeof(*pOut));
+  /* pragma_table_xinfo includes normal (hidden=0) and generated (hidden=2,3)
+  ** columns matching SELECT *, while excluding hidden virtual-table columns
+  ** (hidden=1). */
+  rc = eng->prepare_v2(
+      db,
+      "SELECT name FROM pragma_table_xinfo(?) WHERE hidden IN (0, 2, 3) ORDER BY cid",
+      -1, &pStmt, 0);
+  if( rc != SQLITE_OK ){
+    setErr("pragma_table_xinfo failed on '%s': %s", tableName->p, eng->errmsg(db));
+    return -1;
+  }
+  eng->bind_text(pStmt, 1, tableName->p, tableName->n, SQLITE_TRANSIENT);
+  while( (rc = eng->step(pStmt)) == SQLITE_ROW ){
+    bytesListPush(pOut, colBytes(eng, pStmt, 0));
+  }
+  eng->finalize(pStmt);
+  if( rc != SQLITE_DONE ){
+    setErr("pragma_table_xinfo step failed on '%s': %s", tableName->p, eng->errmsg(db));
+    bytesListFree(pOut);
+    return -1;
+  }
+  return 0;
+}
+
 static int compareTableRows(
   const EngineApi *oldEng, sqlite3 *oldDb,
   const EngineApi *newEng, sqlite3 *newDb,
   const Bytes *tableName,
   const char *zLabel
 ){
-  sqlite3_int64 nColOld = 0, nColNew = 0;
+  BytesList colsOld, colsNew;
+  char **azQuotedCols = 0;
   char *zQuoted = 0;
   char *zSql = 0;
   size_t nSqlCap;
@@ -1411,25 +1591,58 @@ static int compareTableRows(
   sqlite3_int64 iRow = 0;
   int i;
 
-  if( querySingleInt64(oldEng, oldDb, "SELECT count(*) FROM pragma_table_info(?)",
-                       tableName, &nColOld) != 0 ) return -1;
-  if( querySingleInt64(newEng, newDb, "SELECT count(*) FROM pragma_table_info(?)",
-                       tableName, &nColNew) != 0 ) return -1;
-  if( nColOld != nColNew ){
-    setErr("verification mismatch at %s table '%s': column count %lld vs %lld",
-           zLabel, tableName->p, (long long)nColOld, (long long)nColNew);
+  memset(&colsOld, 0, sizeof(colsOld));
+  memset(&colsNew, 0, sizeof(colsNew));
+  if( loadVisibleTableColumns(oldEng, oldDb, tableName, &colsOld) != 0 ) return -1;
+  if( loadVisibleTableColumns(newEng, newDb, tableName, &colsNew) != 0 ){
+    bytesListFree(&colsOld);
     return -1;
   }
-  if( nColOld <= 0 ) return 0;
+  if( colsOld.n != colsNew.n ){
+    setErr("verification mismatch at %s table '%s': column count %d vs %d",
+           zLabel, tableName->p, colsOld.n, colsNew.n);
+    bytesListFree(&colsOld);
+    bytesListFree(&colsNew);
+    return -1;
+  }
+  for(i = 0; i < colsOld.n; i++){
+    if( !bytesEq(&colsOld.a[i], &colsNew.a[i]) ){
+      setErr("verification mismatch at %s table '%s': column %d name '%s' vs '%s'",
+             zLabel, tableName->p, i, colsOld.a[i].p, colsNew.a[i].p);
+      bytesListFree(&colsOld);
+      bytesListFree(&colsNew);
+      return -1;
+    }
+  }
+  bytesListFree(&colsNew);
+  if( colsOld.n <= 0 ){
+    bytesListFree(&colsOld);
+    return 0;
+  }
 
   zQuoted = quoteIdent(tableName);
-  nSqlCap = strlen(zQuoted) + 64 + (size_t)nColOld * 12;
-  zSql = (char*)xmalloc(nSqlCap);
-  off = (size_t)snprintf(zSql, nSqlCap, "SELECT * FROM %s ORDER BY ", zQuoted);
-  for(i = 1; i <= (int)nColOld; i++){
-    off += (size_t)snprintf(zSql + off, nSqlCap - off, "%s%d", i > 1 ? ", " : "", i);
+  azQuotedCols = (char**)xmalloc((size_t)colsOld.n * sizeof(char*));
+  nSqlCap = strlen(zQuoted) + 64;
+  for(i = 0; i < colsOld.n; i++){
+    azQuotedCols[i] = quoteIdent(&colsOld.a[i]);
+    /* SELECT col + ORDER BY col COLLATE BINARY */
+    nSqlCap += strlen(azQuotedCols[i]) * 2 + 24;
   }
+  zSql = (char*)xmalloc(nSqlCap);
+  off = (size_t)snprintf(zSql, nSqlCap, "SELECT ");
+  for(i = 0; i < colsOld.n; i++){
+    off += (size_t)snprintf(zSql + off, nSqlCap - off, "%s%s",
+                            i > 0 ? ", " : "", azQuotedCols[i]);
+  }
+  off += (size_t)snprintf(zSql + off, nSqlCap - off, " FROM %s ORDER BY ", zQuoted);
+  for(i = 0; i < colsOld.n; i++){
+    off += (size_t)snprintf(zSql + off, nSqlCap - off, "%s%s COLLATE BINARY",
+                            i > 0 ? ", " : "", azQuotedCols[i]);
+  }
+  for(i = 0; i < colsOld.n; i++) free(azQuotedCols[i]);
+  free(azQuotedCols);
   free(zQuoted);
+  bytesListFree(&colsOld);
 
   if( oldEng->prepare_v2(oldDb, zSql, -1, &sOld, 0) != SQLITE_OK ){
     setErr("verify prepare (old) failed on %s: %s", tableName->p, oldEng->errmsg(oldDb));
@@ -1479,7 +1692,7 @@ static int compareTableRows(
       }else if( tOld == SQLITE_FLOAT ){
         double d1 = oldEng->column_double(sOld, i);
         double d2 = newEng->column_double(sNew, i);
-        if( d1 != d2 && !(d1 != d1 && d2 != d2) ){
+        if( !(d1 != d1 && d2 != d2) && memcmp(&d1, &d2, sizeof(double)) != 0 ){
           setErr("verification mismatch at %s table '%s' row %lld col %d (float)",
                  zLabel, tableName->p, (long long)iRow, i);
           oldEng->finalize(sOld); newEng->finalize(sNew);
@@ -1575,6 +1788,8 @@ done:
 static int cloneRemoteWithOldEngine(
   const EngineApi *oldEng,
   const char *zUrl,
+  char *zTmpDirOut,
+  size_t nTmpDirOut,
   char *zTmpPathOut,
   size_t nTmpPathOut
 ){
@@ -1582,22 +1797,53 @@ static int cloneRemoteWithOldEngine(
   Bytes bUrl = bytesFromStr(zUrl);
   int rc;
 
+  zTmpDirOut[0] = '\0';
+  zTmpPathOut[0] = '\0';
 #if defined(_WIN32)
-  char aTmpDir[MAX_PATH];
-  DWORD nDir = GetTempPathA((DWORD)sizeof(aTmpDir), aTmpDir);
-  if( nDir == 0 || nDir >= sizeof(aTmpDir) ) snprintf(aTmpDir, sizeof(aTmpDir), ".");
-  snprintf(zTmpPathOut, nTmpPathOut, "%sdoltlite-migrate-clone-%lu.db",
-           aTmpDir, (unsigned long)GetCurrentProcessId());
+  {
+    wchar_t wTmpDir[MAX_PATH];
+    wchar_t wTmpFile[MAX_PATH];
+    DWORD nDir = GetTempPathW((DWORD)(sizeof(wTmpDir)/sizeof(wTmpDir[0])), wTmpDir);
+    if( nDir == 0 || nDir >= (DWORD)(sizeof(wTmpDir)/sizeof(wTmpDir[0])) ){
+      wTmpDir[0] = L'.'; wTmpDir[1] = L'\\'; wTmpDir[2] = 0;
+    }
+    if( GetTempFileNameW(wTmpDir, L"dlm", 0, wTmpFile) == 0 ){
+      setErr("GetTempFileNameW failed (error %lu)", (unsigned long)GetLastError());
+      bytesFree(&bUrl);
+      return -1;
+    }
+    (void)_wremove(wTmpFile);
+    {
+      char *zUtf8 = wideToUtf8(wTmpFile);
+      if( !zUtf8 ){
+        setErr("failed to convert temp path to UTF-8");
+        bytesFree(&bUrl);
+        return -1;
+      }
+      snprintf(zTmpPathOut, nTmpPathOut, "%s", zUtf8);
+      free(zUtf8);
+    }
+  }
 #else
-  const char *zTmp = getenv("TMPDIR");
-  if( !zTmp || !zTmp[0] ) zTmp = "/tmp";
-  snprintf(zTmpPathOut, nTmpPathOut, "%s/doltlite-migrate-clone-%ld.db",
-           zTmp, (long)getpid());
+  {
+    const char *zTmp = getenv("TMPDIR");
+    if( !zTmp || !zTmp[0] ) zTmp = "/tmp";
+    snprintf(zTmpDirOut, nTmpDirOut, "%s/doltlite-migrate-XXXXXX", zTmp);
+    if( !mkdtemp(zTmpDirOut) ){
+      setErr("mkdtemp(%s) failed: %s", zTmpDirOut, strerror(errno));
+      zTmpDirOut[0] = '\0';
+      bytesFree(&bUrl);
+      return -1;
+    }
+    snprintf(zTmpPathOut, nTmpPathOut, "%s/clone.db", zTmpDirOut);
+  }
 #endif
-  removeFileIfExists(zTmpPathOut);
 
   if( openDb(oldEng, zTmpPathOut, 0,
              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &cloneDb) != 0 ){
+    removeFileIfExists(zTmpPathOut);
+    if( zTmpDirOut[0] ){ removeDirIfEmpty(zTmpDirOut); zTmpDirOut[0] = '\0'; }
+    zTmpPathOut[0] = '\0';
     bytesFree(&bUrl);
     return -1;
   }
@@ -1606,6 +1852,8 @@ static int cloneRemoteWithOldEngine(
   bytesFree(&bUrl);
   if( rc != 0 ){
     removeFileIfExists(zTmpPathOut);
+    if( zTmpDirOut[0] ){ removeDirIfEmpty(zTmpDirOut); zTmpDirOut[0] = '\0'; }
+    zTmpPathOut[0] = '\0';
     return -1;
   }
   return 0;
@@ -1622,6 +1870,18 @@ static int isAllZeroHex(const Bytes *b){
   return 1;
 }
 
+static Bytes pickScratchBranchName(const BranchList *branches){
+  Bytes cand = bytesFromStr(SCRATCH_BRANCH);
+  int suffix = 1;
+  while( branchListFind(branches, &cand) >= 0 ){
+    char aBuf[64];
+    bytesFree(&cand);
+    snprintf(aBuf, sizeof(aBuf), SCRATCH_BRANCH "_%d", suffix++);
+    cand = bytesFromStr(aBuf);
+  }
+  return cand;
+}
+
 static int runMigration(const MigrateOpts *opt, const char *zExeDir){
   EngineApi oldEng, newEng;
   sqlite3 *oldDb = 0, *newDb = 0;
@@ -1632,10 +1892,13 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
   CommitGraph graph;
   Bytes defaultBranch = {0, 0};
   Bytes emptyHash = {0, 0};
+  Bytes scratchBranch = {0, 0};
+  char aCloneTmpDir[4096];
   char aCloneTmp[4096];
   const char *zSrcPath = opt->zOldPath;
   int oldFmt = opt->fromFormat;
   int newFmt = 0;
+  int createdNewDb = 0;
   int rc = -1;
   int i;
 
@@ -1647,6 +1910,7 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
   memset(&remotes, 0, sizeof(remotes));
   memset(&skipped, 0, sizeof(skipped));
   memset(&graph, 0, sizeof(graph));
+  aCloneTmpDir[0] = '\0';
   aCloneTmp[0] = '\0';
 
   if( fileExists(opt->zNewPath) ){
@@ -1668,6 +1932,7 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
       fprintf(stderr, "cloning %s (format %d)...\n", opt->zFromRemote, oldFmt);
     }
     if( cloneRemoteWithOldEngine(&oldEng, opt->zFromRemote,
+                                 aCloneTmpDir, sizeof(aCloneTmpDir),
                                  aCloneTmp, sizeof(aCloneTmp)) != 0 ){
       goto cleanup;
     }
@@ -1739,7 +2004,8 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
       if( !pSlash || !pSlash[1] ) continue;
       {
         Bytes localName = bytesFromStr(pSlash + 1);
-        if( branchListFind(&branches, &localName) < 0 ){
+        int existingIdx = branchListFind(&branches, &localName);
+        if( existingIdx < 0 ){
           if( opt->includeRemoteBranches ){
             branchListPush(&branches, localName,
                            bytesDup(remoteBranches.a[i].hash.p,
@@ -1751,6 +2017,12 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
             bytesFree(&localName);
           }
         }else{
+          if( !bytesEq(&branches.a[existingIdx].hash, &remoteBranches.a[i].hash)
+           && !opt->quiet ){
+            fprintf(stderr, "warning: remote-tracking branch '%s' differs from "
+                    "'%s' and was not overwritten\n",
+                    remoteBranches.a[i].name.p, localName.p);
+          }
           bytesFree(&localName);
         }
       }
@@ -1777,18 +2049,20 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
     int sr;
     if( oldEng.prepare_v2(
             oldDb,
-            "SELECT tag_name, tag_hash, tagger, email, message FROM dolt_tags",
+            "SELECT tag_name, tag_hash, tagger, email,"
+            " CAST(strftime('%s', date) AS INTEGER), message FROM dolt_tags",
             -1, &pStmt, 0) != SQLITE_OK ){
       setErr("failed to read dolt_tags: %s", oldEng.errmsg(oldDb));
       goto cleanup;
     }
     while( (sr = oldEng.step(pStmt)) == SQLITE_ROW ){
       TagEntry t;
-      t.name    = colBytes(&oldEng, pStmt, 0);
-      t.hash    = colBytes(&oldEng, pStmt, 1);
-      t.tagger  = colBytes(&oldEng, pStmt, 2);
-      t.email   = colBytes(&oldEng, pStmt, 3);
-      t.message = colBytes(&oldEng, pStmt, 4);
+      t.name      = colBytes(&oldEng, pStmt, 0);
+      t.hash      = colBytes(&oldEng, pStmt, 1);
+      t.tagger    = colBytes(&oldEng, pStmt, 2);
+      t.email     = colBytes(&oldEng, pStmt, 3);
+      t.timestamp = oldEng.column_int64(pStmt, 4);
+      t.message   = colBytes(&oldEng, pStmt, 5);
       tagListPush(&tags, t);
     }
     oldEng.finalize(pStmt);
@@ -1829,18 +2103,18 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &newDb) != 0 ){
     goto cleanup;
   }
+  createdNewDb = 1;
   if( execSimple(&newEng, newDb, "SELECT dolt_version();") != 0 ) goto cleanup;
   if( readFileFormatVersion(opt->zNewPath, &newFmt) == 0 ){
     if( newFmt == oldFmt && !opt->forceSameFormat ){
       setErr("source and target engines both use storage format %d "
              "(pass --force-same-format to rebuild anyway)", oldFmt);
-      engineCloseDb(&newEng, newDb); newDb = 0;
-      removeFileIfExists(opt->zNewPath);
       goto cleanup;
     }
   }
-  if( execSimple(&newEng, newDb,
-                 "SELECT dolt_checkout('-b', '" SCRATCH_BRANCH "');") != 0 ){
+  scratchBranch = pickScratchBranchName(&branches);
+  if( execSingleBound1(&newEng, newDb, "SELECT dolt_checkout('-b', ?);",
+                       &scratchBranch) != 0 ){
     goto cleanup;
   }
   if( querySingleText(&newEng, newDb, "SELECT commit_hash FROM dolt_log LIMIT 1",
@@ -2013,7 +2287,7 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
     }
   }
   if( execSingleBound1(&newEng, newDb, "SELECT dolt_checkout(?);", &defaultBranch) != 0
-   || execSimple(&newEng, newDb, "SELECT dolt_branch('-D', '" SCRATCH_BRANCH "');") != 0 ){
+   || execSingleBound1(&newEng, newDb, "SELECT dolt_branch('-D', ?);", &scratchBranch) != 0 ){
     goto cleanup;
   }
   if( !bytesEqStr(&defaultBranch, "main") ){
@@ -2036,39 +2310,60 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
     int idx = graphFind(&graph, &tags.a[i].hash);
     sqlite3_stmt *pStmt = 0;
     int sr;
-    Bytes author;
-    size_t nAuthor;
     if( idx < 0 ){
       setErr("internal error: tag %s target not in commit graph", tags.a[i].name.p);
       goto cleanup;
     }
-    nAuthor = (size_t)tags.a[i].tagger.n + 2 + (size_t)tags.a[i].email.n + 1;
-    author.p = (char*)xmalloc(nAuthor + 1);
-    memcpy(author.p, tags.a[i].tagger.p, (size_t)tags.a[i].tagger.n);
-    memcpy(author.p + tags.a[i].tagger.n, " <", 2);
-    memcpy(author.p + tags.a[i].tagger.n + 2, tags.a[i].email.p, (size_t)tags.a[i].email.n);
-    author.p[nAuthor - 1] = '>';
-    author.p[nAuthor] = '\0';
-    author.n = (int)nAuthor;
-
     if( newEng.prepare_v2(
-            newDb, "SELECT dolt_tag(?, ?, '-m', ?, '--author', ?);",
-            -1, &pStmt, 0) != SQLITE_OK ){
-      setErr("dolt_tag prepare failed: %s", newEng.errmsg(newDb));
+            newDb, "SELECT dolt_migrate_tag(?, ?, ?, ?, ?, ?);",
+            -1, &pStmt, 0) == SQLITE_OK ){
+      newEng.bind_text(pStmt, 1, tags.a[i].name.p, tags.a[i].name.n, SQLITE_TRANSIENT);
+      newEng.bind_text(pStmt, 2, graph.a[idx].mappedHash.p,
+                       graph.a[idx].mappedHash.n, SQLITE_TRANSIENT);
+      newEng.bind_text(pStmt, 3, tags.a[i].tagger.p, tags.a[i].tagger.n, SQLITE_TRANSIENT);
+      newEng.bind_text(pStmt, 4, tags.a[i].email.p, tags.a[i].email.n, SQLITE_TRANSIENT);
+      newEng.bind_int64(pStmt, 5, tags.a[i].timestamp);
+      newEng.bind_text(pStmt, 6, tags.a[i].message.p, tags.a[i].message.n, SQLITE_TRANSIENT);
+      do { sr = newEng.step(pStmt); } while( sr == SQLITE_ROW );
+      newEng.finalize(pStmt);
+      if( sr != SQLITE_DONE ){
+        setErr("dolt_migrate_tag failed for %s: %s",
+               tags.a[i].name.p, newEng.errmsg(newDb));
+        goto cleanup;
+      }
+    }else{
+      /* Fallback for older target libraries that predate dolt_migrate_tag. */
+      Bytes author;
+      size_t nAuthor;
+      const char *zTagger = tags.a[i].tagger.n > 0 ? tags.a[i].tagger.p : "unknown";
+      size_t nTagger = tags.a[i].tagger.n > 0 ? (size_t)tags.a[i].tagger.n : 7;
+      nAuthor = nTagger + 2 + (size_t)tags.a[i].email.n + 1;
+      author.p = (char*)xmalloc(nAuthor + 1);
+      memcpy(author.p, zTagger, nTagger);
+      memcpy(author.p + nTagger, " <", 2);
+      memcpy(author.p + nTagger + 2, tags.a[i].email.p, (size_t)tags.a[i].email.n);
+      author.p[nAuthor - 1] = '>';
+      author.p[nAuthor] = '\0';
+      author.n = (int)nAuthor;
+      if( newEng.prepare_v2(
+              newDb, "SELECT dolt_tag(?, ?, '-m', ?, '--author', ?);",
+              -1, &pStmt, 0) != SQLITE_OK ){
+        setErr("dolt_tag prepare failed: %s", newEng.errmsg(newDb));
+        bytesFree(&author);
+        goto cleanup;
+      }
+      newEng.bind_text(pStmt, 1, tags.a[i].name.p, tags.a[i].name.n, SQLITE_TRANSIENT);
+      newEng.bind_text(pStmt, 2, graph.a[idx].mappedHash.p,
+                       graph.a[idx].mappedHash.n, SQLITE_TRANSIENT);
+      newEng.bind_text(pStmt, 3, tags.a[i].message.p, tags.a[i].message.n, SQLITE_TRANSIENT);
+      newEng.bind_text(pStmt, 4, author.p, author.n, SQLITE_TRANSIENT);
+      do { sr = newEng.step(pStmt); } while( sr == SQLITE_ROW );
+      newEng.finalize(pStmt);
       bytesFree(&author);
-      goto cleanup;
-    }
-    newEng.bind_text(pStmt, 1, tags.a[i].name.p, tags.a[i].name.n, SQLITE_TRANSIENT);
-    newEng.bind_text(pStmt, 2, graph.a[idx].mappedHash.p,
-                     graph.a[idx].mappedHash.n, SQLITE_TRANSIENT);
-    newEng.bind_text(pStmt, 3, tags.a[i].message.p, tags.a[i].message.n, SQLITE_TRANSIENT);
-    newEng.bind_text(pStmt, 4, author.p, author.n, SQLITE_TRANSIENT);
-    do { sr = newEng.step(pStmt); } while( sr == SQLITE_ROW );
-    newEng.finalize(pStmt);
-    bytesFree(&author);
-    if( sr != SQLITE_DONE ){
-      setErr("dolt_tag failed for %s: %s", tags.a[i].name.p, newEng.errmsg(newDb));
-      goto cleanup;
+      if( sr != SQLITE_DONE ){
+        setErr("dolt_tag failed for %s: %s", tags.a[i].name.p, newEng.errmsg(newDb));
+        goto cleanup;
+      }
     }
   }
 
@@ -2178,13 +2473,24 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
         }
       }
       engineCloseDb(&newEng, newBrDb);
+      if( opt->verify != VERIFY_NONE ){
+        char aLabel[512];
+        snprintf(aLabel, sizeof(aLabel), "%s (working set)", branches.a[i].name.p);
+        if( verifySnapshotMatches(&oldEng, zSrcPath, branches.a[i].name.p,
+                                  &newEng, opt->zNewPath, branches.a[i].name.p,
+                                  0, aLabel) != 0 ){
+          bytesListFree(&stagedStmts);
+          bytesListFree(&workingStmts);
+          goto cleanup;
+        }
+      }
     }
     bytesListFree(&stagedStmts);
     bytesListFree(&workingStmts);
   }
 
-  /* Verify branch tips when --verify tips or --verify all */
-  if( opt->verify != VERIFY_NONE ){
+  /* Verify branch tips when --verify tips (--verify all already checked every commit) */
+  if( opt->verify == VERIFY_TIPS ){
     for(i = 0; i < branches.n; i++){
       int idx = graphFind(&graph, &branches.a[i].hash);
       if( verifySnapshotMatches(&oldEng, zSrcPath, branches.a[i].hash.p,
@@ -2207,7 +2513,7 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
       snprintf(zMapPath, n, "%s.commit-map.tsv", opt->zNewPath);
       zUseMap = zMapPath;
     }
-    fp = fopen(zUseMap, "wb");
+    fp = osFopen(zUseMap, "wb");
     if( !fp ){
       setErr("cannot write commit map '%s': %s", zUseMap, strerror(errno));
       free(zMapPath);
@@ -2220,6 +2526,9 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
     fclose(fp);
     free(zMapPath);
   }
+
+  /* Destination DB is complete and verified; keep it even if optional --push fails. */
+  createdNewDb = 0;
 
   /* Optional push of all branches and tags to new-format remote */
   if( opt->zPushUrl ){
@@ -2260,8 +2569,12 @@ static int runMigration(const MigrateOpts *opt, const char *zExeDir){
 cleanup:
   engineCloseDb(&oldEng, oldDb);
   engineCloseDb(&newEng, newDb);
+  if( rc != 0 && createdNewDb ){
+    removeFileIfExists(opt->zNewPath);
+  }
   bytesFree(&defaultBranch);
   bytesFree(&emptyHash);
+  bytesFree(&scratchBranch);
   graphFree(&graph);
   branchListFree(&branches);
   branchListFree(&remoteBranches);
@@ -2271,6 +2584,7 @@ cleanup:
   engineUnload(&oldEng);
   engineUnload(&newEng);
   if( aCloneTmp[0] ) removeFileIfExists(aCloneTmp);
+  if( aCloneTmpDir[0] ) removeDirIfEmpty(aCloneTmpDir);
   return rc;
 }
 
