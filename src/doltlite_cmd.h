@@ -6,6 +6,7 @@
 int doltliteDeferJoinedCommandSeal(sqlite3*);
 int doltliteDeferJoinedCommandSealOnError(sqlite3*);
 int doltlitePrepareJoinedCommit(sqlite3*);
+void doltliteKeepJoinedTxnOnError(sqlite3*);
 int doltliteVcSealPrecheck(sqlite3_context*, int*);
 int doltliteInAtomicCommand(sqlite3*);
 int doltliteAtomicCommandIsTopLevelSavepoint(sqlite3*);

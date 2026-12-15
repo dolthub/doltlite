@@ -140,16 +140,17 @@ foreach {name rd wr peerBranch main feat} {
   } [list [lindex [mb_disk [string map {f feat} $rd]] 0]]
 }
 
-# As in Dolt, version-control commands run while another branch has
-# writes in the transaction; only dolt_commit refuses.
 mb_reset
 do_test multi-branch-vc-add {
   db eval {BEGIN; INSERT INTO main.t VALUES(2,'main'); INSERT INTO f.t VALUES(3,'feat')}
   set r [catchsql {SELECT dolt_add('.')}]
-  lappend r [catchsql {SELECT dolt_commit('-m','both')}]
+  lappend r [catchsql {SELECT length(dolt_commit('-m','both'))}]
   db eval COMMIT
   set r
-} {0 0 {1 {Cannot commit changes on more than one branch / database}}}
+} {0 0 {0 40}}
+do_test multi-branch-vc-add-heads {
+  db eval {SELECT name,latest_commit_message FROM dolt_branches ORDER BY name}
+} {feat init main both}
 do_test multi-branch-vc-add-durable {mb_disk feat} {1:base,3:feat ok}
 
 # A command that commits the caller's transaction publishes the other
@@ -392,7 +393,23 @@ do_test commit-clean-session-dirty-sibling {
   set r [catchsql {SELECT dolt_commit('-am','nothing here')}]
   catchsql ROLLBACK
   lappend r [mb_head main] [mb_head feat] [mb_disk feat]
-} {1 {nothing to commit, working tree clean (use dolt_add to stage changes)} init init {1:base,2:feat ok}}
+} {1 {nothing to commit, working tree clean (use dolt_add to stage changes)} init init {1:base ok}}
+
+mb_reset
+do_test commit-named-with-dirty-session {
+  db eval {BEGIN; INSERT INTO main.t VALUES(2,'main'); INSERT INTO f.t VALUES(3,'feat')}
+  set r [db one {SELECT length(dolt_commit('--branch','feat','-am','named'))}]
+  db eval ROLLBACK
+  lappend r [mb_head main] [mb_head feat] [mb_disk main] [mb_disk feat]
+} {40 init named {1:base,2:main ok} {1:base,3:feat ok}}
+
+mb_reset
+do_test commit-named-skip-empty-with-dirty-session {
+  db eval {BEGIN; INSERT INTO main.t VALUES(2,'main'); INSERT INTO f.t VALUES(3,'feat')}
+  set r [db one {SELECT dolt_commit('--branch','feat','--skip-empty','-m','skip')}]
+  db eval ROLLBACK
+  lappend r [mb_head main] [mb_head feat] [mb_disk main] [mb_disk feat]
+} {0 init init {1:base,2:main ok} {1:base,3:feat ok}}
 
 # A two-branch commit is one publish: under a write or sync fault it lands
 # on both branches or on neither.

@@ -379,7 +379,7 @@ static int countTreeBlobPrefixRange(
   BtShared *pBt = pCur->pBtree->pBt;
   struct TableEntry *pTE;
   ProllyCursor cur;
-  u8 aLowerBuf[64], aUpperBuf[64], aNextBuf[65];
+  u8 aLowerBuf[64], aUpperBuf[64] = {0}, aNextBuf[65];
   u8 *pLowerKey = 0, *pUpperKey = 0, *pUpperNext = 0;
   int nLowerKey = 0, nUpperKey = 0, nUpperNext = 0;
   int nLowerAlloc = 0, nUpperAlloc = 0, bCurInit = 0;

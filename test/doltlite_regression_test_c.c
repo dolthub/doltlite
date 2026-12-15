@@ -32,7 +32,10 @@
 #include "vdbeInt.h"
 #include "prolly_btree_int.h"
 #if !SQLITE_OS_WIN
+#include <spawn.h>
 #include <sys/wait.h>
+extern char **environ;
+static char *zRegressionExe;
 #endif
 #include "sortkey.h"
 #include "doltlite_remote.h"
@@ -5425,12 +5428,24 @@ static void checkRefreshVc(int iBefore, int iAfter, int pinned,
 
 static int refreshVcPeerCommit(const char *zDb){
 #if !SQLITE_OS_WIN
-  int status = 0;
-  pid_t pid = fork();
-  if( pid<0 ) return SQLITE_ERROR;
-  if( pid==0 ) _exit(stalePeerCommit(zDb)==SQLITE_OK ? 0 : 1);
-  if( waitpid(pid, &status, 0)!=pid ) return SQLITE_ERROR;
-  return WIFEXITED(status) && WEXITSTATUS(status)==0 ? SQLITE_OK : SQLITE_ERROR;
+  char *argv[] = {zRegressionExe, "--refresh-peer", (char*)zDb, 0};
+  pid_t pid, waited;
+  int status;
+  int rc = posix_spawnp(&pid, zRegressionExe, 0, 0, argv, environ);
+  if( rc!=0 ){
+    fprintf(stderr, "refresh peer spawn: %s\n", strerror(rc));
+    return SQLITE_ERROR;
+  }
+  do{
+    waited = waitpid(pid, &status, 0);
+  }while( waited<0 && errno==EINTR );
+  if( waited<0 ){
+    perror("refresh peer waitpid");
+    return SQLITE_ERROR;
+  }
+  if( WIFEXITED(status) && WEXITSTATUS(status)==0 ) return SQLITE_OK;
+  fprintf(stderr, "refresh peer failed: wait status %#x\n", status);
+  return SQLITE_ERROR;
 #else
   return stalePeerCommit(zDb);
 #endif
@@ -29736,6 +29751,12 @@ static void print_usage(const char *argv0){
 
 int main(int argc, char **argv){
   int i;
+#if !SQLITE_OS_WIN
+  zRegressionExe = argv[0];
+  if( argc==3 && strcmp(argv[1], "--refresh-peer")==0 ){
+    return stalePeerCommit(argv[2])==SQLITE_OK ? 0 : 1;
+  }
+#endif
   if( argc!=2 ){
     print_usage(argv[0]);
     return 2;

@@ -461,8 +461,6 @@ static void clearWriteTxnMeta(Btree *p){
   p->bMasterRootChangedTxn = 0;
   p->bHasDeferredVerify = 0;
   p->bTxnCheckout = 0;
-  sqlite3_free(p->zTxnLeftDirty);
-  p->zTxnLeftDirty = 0;
 }
 int commitPhaseTwoStageCatalog(
   Btree *p,
@@ -825,8 +823,6 @@ int restoreFromCommitted(Btree *p){
     rc = btreeReloadBranchWorkingStateInto(p, 1, &catalog);
     if( rc==SQLITE_OK ) btreeStoreCommittedFromCurrent(p, &catalog);
     p->bTxnCheckout = 0;
-    sqlite3_free(p->zTxnLeftDirty);
-    p->zTxnLeftDirty = 0;
     return rc;
   }
   if( prollyHashIsEmpty(&p->committedCatalogHash) ){

@@ -5657,7 +5657,6 @@ const char *doltliteBtreeMissingWriteBranch(Btree*);
 int doltliteBtreeSameStore(Btree*, Btree*);
 void doltliteBtreeInheritReadonly(Btree*, Btree*);
 const char *doltliteStoreSiblingBranch(sqlite3*, const char*, int);
-int doltliteStoreDirtyBranches(sqlite3*, Btree**);
 void doltliteBtreeSyncPresence(Btree*);
 void doltliteFlushLastRowid(sqlite3*);
 int doltliteBranchInUseElsewhere(sqlite3*, const char*, int*);

@@ -1465,11 +1465,7 @@ static void checkoutFinishBranchResult(
     }
     doltliteAdoptRollbackBaseline(db, &pM->targetCatHash);
   }else if( hadExplicitTxn ){
-    if( doltliteMarkTxnCheckout(db, pM->haveOldState ? &pM->oldCatHash : 0,
-                                &pM->targetCatHash)!=SQLITE_OK ){
-      sqlite3_result_error_nomem(ctx);
-      return;
-    }
+    doltliteMarkTxnCheckout(db);
   }
   sqlite3_result_int(ctx, 0);
 }
@@ -1515,7 +1511,6 @@ static void doltCheckoutParsedFunc(
 
   memset(&m, 0, sizeof(m));
   memset(&branchCreate, 0, sizeof(branchCreate));
-  if( hadExplicitTxn && doltliteNoteTxnLeaving(db) ){ sqlite3_result_error_nomem(ctx); return; }
 
   if( doltliteIsDetached(db) ){
     if( checkoutValidateDetachedTarget(ctx, db, cs, argc, zBranch,

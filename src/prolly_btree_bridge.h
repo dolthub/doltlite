@@ -284,12 +284,7 @@ int doltlitePersistWorkingSetWithHash(sqlite3 *db,
 int doltliteCommitWorkingSetWithHash(sqlite3 *db,
                                      const ProllyHash *pWorkingCatHash);
 void doltliteAdoptRollbackBaseline(sqlite3 *db, const ProllyHash *pCatalogHash);
-int doltliteNoteTxnLeaving(sqlite3 *db);
-int doltliteMarkTxnCheckout(sqlite3 *db,
-                            const ProllyHash *pLeftCatalog,
-                            const ProllyHash *pArrival);
-int doltliteTxnCheckoutSplitsCommit(sqlite3 *db);
-int doltliteTxnCheckoutLeftOtherDirty(sqlite3 *db);
+void doltliteMarkTxnCheckout(sqlite3 *db);
 int doltliteTxnCheckoutOwnsGraphLock(sqlite3 *db);
 int doltliteLoadWorkingSet(sqlite3 *db, const char *zBranch);
 int doltliteBranchWorkingSetIsRebasing(sqlite3 *db, const char *zBranch,

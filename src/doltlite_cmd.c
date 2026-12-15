@@ -262,6 +262,13 @@ int doltlitePrepareJoinedCommit(sqlite3 *db){
   return rc;
 }
 
+void doltliteKeepJoinedTxnOnError(sqlite3 *db){
+  Btree *p = db->aDb[0].pBt;
+  if( p && p->pAtomicCommand ){
+    ((AtomicJoinedCommand*)p->pAtomicCommand)->bSealOnError = 0;
+  }
+}
+
 int doltliteInAtomicCommand(sqlite3 *db){
   Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
   return p && p->pAtomicCommand;
@@ -662,16 +669,8 @@ static void doltliteRunCommand(
   ChunkStore *cs = doltliteGetChunkStore(db);
   u8 bWasNested = db->bVcNestedCommand;
   DoltliteCmdScope scope;
-  Btree *pDirty;
   int bProbe = 0;
   int rcBegin;
-  if( !pOuter && sqlite3_stricmp(ctx->pFunc->zName, "dolt_commit")==0
-   && (doltliteStoreDirtyBranches(db, &pDirty)>1
-    || doltliteTxnCheckoutSplitsCommit(db)) ){
-    sqlite3_result_error(ctx,
-        "Cannot commit changes on more than one branch / database", -1);
-    return;
-  }
   db->pVcCommand = ctx->pVdbe;
   db->bVcNestedCommand = pOuter!=0;
   rcBegin = cmdScopeBegin(db, pOuter ? DOLTLITE_CMD_UNSCOPED : eScope,
