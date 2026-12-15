@@ -909,8 +909,10 @@ static int prollyBtreeCursor(
 
   pTE = findTable(p, iTable);
   if( !pTE ){
-    /* Missing past roots are stale schema; future roots are imports. */
-    if( iTable!=1 && iTable < p->cat.iNextTable ){
+    /* Missing past roots are stale schema; future roots are imports, which
+    ** only a writer makes. */
+    if( iTable!=1
+     && (iTable < p->cat.iNextTable || p->inTrans<TRANS_WRITE) ){
       sqlite3_log(SQLITE_CORRUPT,
         "doltlite: cursor open on iTable=%u not in catalog "
         "(iNextTable=%u, %s requested); rejecting as CORRUPT. "

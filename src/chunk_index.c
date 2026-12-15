@@ -6,6 +6,7 @@
 #include "chunk_index.h"
 #include "prolly_hash.h"
 #include "prolly_encoding.h"
+#include "../ext/blake3/blake3.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1156,10 +1157,13 @@ int csReadIndex(ChunkStore *cs){
   i64 iOff = CHUNK_MANIFEST_SIZE, iEnd = cs->index.iIndexOffset;
   ChunkIndexEntry *a = 0;
   u8 *aBuf = 0;
-  int n = 0, nAlloc = 0, nBuf = 0, rc = SQLITE_OK;
+  int n = 0, nAlloc = 0, rc = SQLITE_OK;
 
   chunkIndexReplaceEntries(&cs->index, 0, 0);
   if( cs->index.nIndexSize!=0 ) return SQLITE_CORRUPT;
+  if( iOff<iEnd && (aBuf = sqlite3_malloc(CS_SCAN_WINDOW))==0 ){
+    return SQLITE_NOMEM;
+  }
   while( rc==SQLITE_OK && iOff<iEnd ){
     u8 aLen[4];
     u32 sz;
@@ -1171,29 +1175,39 @@ int csReadIndex(ChunkStore *cs){
       rc = SQLITE_CORRUPT;
       break;
     }
-    if( (int)sz>nBuf ){
-      u8 *aNew = sqlite3_realloc64(aBuf, (sqlite3_uint64)sz);
-      if( !aNew ){ rc = SQLITE_NOMEM; break; }
-      aBuf = aNew;
-      nBuf = (int)sz;
-    }
     if( n==nAlloc ){
-      int nNew = nAlloc ? nAlloc*2 : 256;
+      int nNew = nAlloc>INT_MAX/2 ? INT_MAX : nAlloc ? nAlloc*2 : 256;
       ChunkIndexEntry *aNew = sqlite3_realloc64(a,
           (sqlite3_uint64)nNew*sizeof(*a));
       if( !aNew ){ rc = SQLITE_NOMEM; break; }
       a = aNew;
       nAlloc = nNew;
     }
-    if( sz>0 ) rc = csReadSliced(cs, aBuf, sz, iOff+4);
-    if( rc!=SQLITE_OK ) break;
-    prollyHashCompute(aBuf, (int)sz, &a[n].hash);
+    if( sz<=(u32)CS_SCAN_WINDOW ){
+      if( sz>0 ) rc = csReadSliced(cs, aBuf, (int)sz, iOff+4);
+      if( rc!=SQLITE_OK ) break;
+      prollyHashCompute(aBuf, (int)sz, &a[n].hash);
+    }else{
+      blake3_hasher hasher;
+      u32 nRem = sz;
+      blake3_hasher_init(&hasher);
+      while( nRem>0 ){
+        u32 nRead = nRem>(u32)CS_SCAN_WINDOW ? (u32)CS_SCAN_WINDOW : nRem;
+        rc = csReadSliced(cs, aBuf, (int)nRead, iOff+4+(i64)(sz-nRem));
+        if( rc!=SQLITE_OK ) break;
+        blake3_hasher_update(&hasher, aBuf, (size_t)nRead);
+        nRem -= nRead;
+      }
+      if( rc!=SQLITE_OK ) break;
+      blake3_hasher_finalize(&hasher, a[n].hash.data, PROLLY_HASH_SIZE);
+    }
     a[n].offset = iOff;
     a[n].size = (int)sz;
     n++;
     iOff += 4+(i64)sz;
   }
   sqlite3_free(aBuf);
+  if( rc==SQLITE_IOERR_SHORT_READ ) rc = SQLITE_CORRUPT;
   if( rc!=SQLITE_OK || n==0 ){
     sqlite3_free(a);
     return rc;

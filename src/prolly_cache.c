@@ -532,6 +532,10 @@ int prollyCacheInitSplicedLeafNode(
       pOut->commonPrefixLen = cacheComputeCommonPrefix(
           pOut->pKeyData, pOut->pKeyData + lastOff, minKeyLen);
     }
+    if( pOut->commonPrefixLen>0 ){
+      pOut->firstKeyByte = pOut->pKeyData[0];
+      pOut->auxFlags |= PROLLY_NODE_AUX_FIRST_BYTE;
+    }
   }
   return 1;
 }
@@ -1325,6 +1329,12 @@ static SQLITE_INLINE void cacheApplyParsedNode(
     ? (pData + (pSrc->pValData - pBase)) : 0;
   pDst->pSubtreeCounts = pSrc->pSubtreeCounts
     ? (pData + (pSrc->pSubtreeCounts - pBase)) : 0;
+  if( pDst->nItems ){
+    pDst->auxFlags &= (u8)~(PROLLY_NODE_AUX_ZERO_VALUES|PROLLY_NODE_AUX_NONZERO_VALS);
+    pDst->auxFlags |= prollyNodeOffset(pDst->pValOff, pDst->nItems,
+                                       PROLLY_OFFW(pDst->flags))==0
+        ? PROLLY_NODE_AUX_ZERO_VALUES : PROLLY_NODE_AUX_NONZERO_VALS;
+  }
 #ifdef SQLITE_DEBUG
   {
     ProllyNode dbg;
@@ -1344,6 +1354,8 @@ static SQLITE_INLINE void cacheApplyParsedNode(
     assert( dbg.pKeyData==pDst->pKeyData );
     assert( dbg.pValData==pDst->pValData );
     assert( dbg.pSubtreeCounts==pDst->pSubtreeCounts );
+    assert( ((dbg.auxFlags ^ pDst->auxFlags)
+        & (PROLLY_NODE_AUX_ZERO_VALUES|PROLLY_NODE_AUX_NONZERO_VALS))==0 );
   }
 #endif
 }

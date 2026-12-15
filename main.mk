@@ -3222,7 +3222,7 @@ libdoltlite.def: $(LIBOBJS0)
 		| sed -n 's/^.*[[:space:]]T[[:space:]]_\{0,1\}\(doltliteServe[A-Za-z0-9_]*\)$$/\1/p' \
 		| sort -u >> $@
 	nm -g --defined-only $(LIBOBJS0) \
-		| sed -n 's/^.*[[:space:]]T[[:space:]]_\{0,1\}\(doltlite_\(init_lazy\|set_chunk_source\)\)$$/\1/p' \
+		| sed -n 's/^.*[[:space:]]T[[:space:]]_\{0,1\}\(doltlite_\(init_lazy\|set_chunk_source\|commit_signer\|commit_verifier\|dump_sql\|export_sqlite\)\)$$/\1/p' \
 		| sort -u >> $@
 
 libdoltlite.deffile = $(if $(filter .dll,$(T.dll)),libdoltlite.def,)

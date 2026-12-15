@@ -71,6 +71,8 @@ struct TableEntry {
   char *zName;
   struct ProllyMutMap *pPending;
 };
+u64 catalogMintIdent(const struct TableEntry *aTables, int nTables,
+                     const char *zName);
 
 struct SchemaEntry {
   char *zName;

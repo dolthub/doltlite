@@ -117,7 +117,7 @@ static void setFailure(int failAt){
 
 #ifndef _WIN32
 /* Sent with every request when set. */
-static const char *zExtraHeader = "";
+static const char *zExtraHeader = "X-Doltlite-Format-Version: 13\r\n";
 
 static int httpExchangeStatus(int port, const char *zMethod, const char *zPath){
   int fd;
@@ -522,10 +522,12 @@ int main(void){
         zExtraHeader = "X-Doltlite-Format-Version: 12\r\n";
         check("other_format_version_refused_426",
               httpExchangeStatus(port, "GET", "/app.db/root")==426);
+        zExtraHeader = "";
+        check("no_format_version_refused_426",
+              httpExchangeStatus(port, "GET", "/app.db/root")==426);
         zExtraHeader = "X-Doltlite-Format-Version: 13\r\n";
         check("same_format_version_200",
               httpExchangeStatus(port, "GET", "/app.db/root")==200);
-        zExtraHeader = "";
 
         /* Split-write pending connections exercise both i < nPending (swap)
         ** and i == nPending (skip self-assignment) in serverLoop() (#6503). */
@@ -534,7 +536,9 @@ int main(void){
           int fd2 = httpConnectSendPartial(port, "GET /app.db/root ");
           check("split_pending_connects_ok", fd1>=0 && fd2>=0);
           if( fd1>=0 && fd2>=0 ){
-            const char *zTail = "HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+            const char *zTail = "HTTP/1.1\r\nHost: localhost\r\n"
+                                "X-Doltlite-Format-Version: 13\r\n"
+                                "Content-Length: 0\r\n\r\n";
             usleep(20000);
             check("split_pending_first_200",
                   httpFinishAndReadStatus(fd1, zTail)==200);

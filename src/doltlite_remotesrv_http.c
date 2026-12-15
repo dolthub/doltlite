@@ -520,8 +520,8 @@ int requestHeaderStatus(
   }
   if( contentRc==-2 ) return 413;
   if( contentRc!=0 ) return 400;
-  /* A client that names no format predates the header and is let through. */
-  return iFormat==0 || iFormat==CHUNK_STORE_VERSION ? 200 : 426;
+  /* A client that names no format predates the header, and so this format. */
+  return iFormat==CHUNK_STORE_VERSION ? 200 : 426;
 }
 
 static int parsePath(

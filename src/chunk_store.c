@@ -584,7 +584,7 @@ static int csValidateManifestHeaderBounds(
   ** the checkpoint that opens its WAL, which starts where they end. */
   if( nChunks>(u32)INT_MAX || nIndexSize!=0
    || iIndexOffset<0 || iWalOffset<CHUNK_MANIFEST_SIZE
-   || (iIndexOffset>0 && iWalOffset!=iIndexOffset) ){
+   || iWalOffset!=(iIndexOffset>0 ? iIndexOffset : CHUNK_MANIFEST_SIZE) ){
     return SQLITE_CORRUPT;
   }
   return SQLITE_OK;
@@ -608,9 +608,7 @@ int csValidateWalRootManifest(
    || CS_READ_U32(aBuf + CS_MANIFEST_VERSION_OFF)!=CHUNK_STORE_VERSION
    || CS_READ_U32(aBuf + CS_MANIFEST_FLAGS_OFF)!=0
    || csValidateManifestHeaderBounds(nChunks, nIndexSize,
-                                     iIndexOffset, iWalOffset)!=SQLITE_OK
-   || nIndexSize%CHUNK_INDEX_ENTRY_SIZE!=0
-   || nIndexSize/CHUNK_INDEX_ENTRY_SIZE>(i64)nChunks ){
+                                     iIndexOffset, iWalOffset)!=SQLITE_OK ){
     return SQLITE_CORRUPT;
   }
   if( cs
@@ -959,7 +957,8 @@ static int csOpenLoadExistingStore(
   }
   if( rc != SQLITE_OK ) goto fail_unlock;
 
-  if( prollyHashIsEmpty(&cs->refs.refsHash) && cs->index.nIndexSize>0 ){
+  if( prollyHashIsEmpty(&cs->refs.refsHash)
+   && cs->index.iIndexOffset>CHUNK_MANIFEST_SIZE ){
     rc = SQLITE_CORRUPT;
     goto fail_unlock;
   }
@@ -1302,7 +1301,8 @@ static void csWriteCleanCloseMarker(ChunkStore *cs){
   if( !cs->file.pFile || !cs->file.zFilename ){
     return;
   }
-  if( cs->wal.iWalOffset<=0 || cs->wal.nWalData<=0 ){
+  if( cs->wal.iWalOffset<=0
+   || (cs->wal.nWalData<=0 && !csWalCheckpointDue(cs)) ){
     return;
   }
   if( cs->staging.nPending>0 || cs->staging.nRecentUncommitted>0 ){

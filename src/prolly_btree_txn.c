@@ -590,7 +590,7 @@ void commitPhaseTwoAdoptReloadedCatalog(Btree *p, Btree *pReload, int *pbHaveRel
     p->cat = pReload->cat;
     memcpy(p->aTrustedClean, aNewTrusted, sizeof(p->aTrustedClean));
     memcpy(p->aMeta, pReload->aMeta, sizeof(p->aMeta));
-    p->committedAMeta[BTREE_SCHEMA_VERSION] = p->aMeta[BTREE_SCHEMA_VERSION];
+    memcpy(p->committedAMeta, p->aMeta, sizeof(p->committedAMeta));
     memset(&pReload->cat, 0, sizeof(pReload->cat));
     *pbHaveReload = 0;
   }
@@ -613,6 +613,7 @@ static void commitPhaseTwoAdoptAddedCatalog(
   commitPhaseTwoRemapReaders(p, 0);
   bRemappedSchema = catalogAddedRemapSchema(p, cookie);
   catalogAddedRenumber(p);
+  btreeDetachCatalogCursors(p);
   p->catalogCookieSum = sum;
   p->catalogCookieSumHash = *pHash;
   memcpy(p->aTrustedClean, aNewTrusted, sizeof(p->aTrustedClean));
@@ -626,7 +627,7 @@ static void commitPhaseTwoAdoptAddedCatalog(
   aMeta[BTREE_SCHEMA_VERSION] = cookie;
   aMeta[BTREE_LARGEST_ROOT_PAGE] = p->cat.iNextTable - 1;
   memcpy(p->aMeta, aMeta, sizeof(p->aMeta));
-  p->committedAMeta[BTREE_SCHEMA_VERSION] = cookie;
+  memcpy(p->committedAMeta, p->aMeta, sizeof(p->committedAMeta));
 #ifdef DOLTLITE_PROLLY_CHECK
   catalogAddedAdoptCheck(p, pRec, nRec, bRemappedSchema);
 #endif

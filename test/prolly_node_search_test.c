@@ -1537,6 +1537,14 @@ static void testParseBorrowedEquivalenceAndCorrupt(void){
     check("pb_int_parse", prollyNodeParse(&nParse, pData, nData)==SQLITE_OK);
     check("pb_int_borrow", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_OK);
     checkNodesEqual("pb_int_eq", &nParse, &nBorrow);
+    if( lvl==0 ){
+      /* A value offset below the one before it */
+      u16 saved = PROLLY_GET_U16(pData + 8 + 3 * 2);
+      PROLLY_PUT_U16(pData + 8 + 3 * 2, 0);
+      check("pb_int_corrupt_valoff", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_CORRUPT);
+      PROLLY_PUT_U16(pData + 8 + 3 * 2, saved);
+      check("pb_int_restored", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_OK);
+    }
     /* An item count that disagrees with the size must be rejected */
     pData[5] ^= 0x01;
     check("pb_int_corrupt_count", prollyNodeParseBorrowed(&nBorrow, pData, nData)==SQLITE_CORRUPT);

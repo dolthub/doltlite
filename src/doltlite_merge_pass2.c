@@ -399,6 +399,15 @@ static int mergePass2AppendEntry(
     (*c->piNextMerged)++;
   }
   if( newEntry.iTable >= *c->piNextMerged ) *c->piNextMerged = newEntry.iTable + 1;
+  /* Both sides created a table under one name and ours has since renamed
+  ** its own: two tables, so two identities. */
+  for(j=0; newEntry.iIdent && (zDupName || pSrc->zName) && j<*c->pnMerged; j++){
+    if( c->aMerged[j].iIdent==newEntry.iIdent ){
+      newEntry.iIdent = catalogMintIdent(c->aMerged, *c->pnMerged,
+                                         zDupName ? zDupName : pSrc->zName);
+      break;
+    }
+  }
   if( zDupName ){
     newEntry.zName = sqlite3_mprintf("%s", zDupName);
     if( !newEntry.zName ) return SQLITE_NOMEM;

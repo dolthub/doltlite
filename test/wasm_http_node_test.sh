@@ -110,7 +110,8 @@ const counts = { ping: 0, echo: 0, big: 0, huge: 0 };
 const server = http.createServer((req, res) => {
   if (req.url === "/ping" && req.method === "GET") {
     counts.ping++;
-    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.writeHead(200, { "Content-Type": "text/plain",
+                         "X-Doltlite-Format-Version": "13" });
     res.end("pong:" + counts.ping);
     return;
   }
@@ -189,6 +190,10 @@ async function main() {
     let status = send(allocStr(`${baseUrl}/ping`), allocStr("GET"), 0, 0, 0, 5000);
     assert.equal(status, 200);
     assert.equal(Buffer.from(Module.__doltliteHttp.resp).toString("utf8"), "pong:1");
+    assert.equal(Module.__doltliteHttp.fmt, 13, "format the remote named");
+    status = send(allocStr(`${baseUrl}/counts`), allocStr("GET"), 0, 0, 0, 5000);
+    assert.equal(status, 200);
+    assert.equal(Module.__doltliteHttp.fmt, 0, "a remote naming no format");
     const nodeState = Module.__doltliteHttp.node;
     assert.equal(nodeState.req.byteLength, 8 * 1024 * 1024);
     assert.equal(nodeState.data.byteLength, 8 * 1024 * 1024);

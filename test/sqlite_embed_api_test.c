@@ -126,6 +126,15 @@ static int verifyEcho(
   return *pzResult ? SQLITE_OK : SQLITE_NOMEM;
 }
 
+static int verifySilent(
+  void *pArg, const unsigned char *pPayload, int nPayload,
+  const unsigned char *pSig, int nSig, char **pzResult
+){
+  (void)pArg; (void)pPayload; (void)nPayload; (void)pSig; (void)nSig;
+  *pzResult = 0;
+  return SQLITE_OK;
+}
+
 static char *queryText(sqlite3 *db, const char *zSql){
   sqlite3_stmt *stmt = 0;
   char *z = 0;
@@ -162,6 +171,12 @@ static void testCommitSigning(sqlite3 *db){
   z = queryText(db, "SELECT signature FROM dolt_log LIMIT 1");
   check("verifier result shows in dolt_log",
         z && strncmp(z, "VERIFIED SIG:K1:", 16)==0);
+  sqlite3_free(z);
+  check("register a verifier that reports nothing",
+        doltlite_commit_verifier(db, verifySilent, 0)==SQLITE_OK);
+  z = queryText(db, "SELECT signature FROM dolt_log LIMIT 1");
+  check("a verifier with no result shows an empty signature",
+        z && z[0]==0);
   sqlite3_free(z);
   check("clear the connection hooks",
         doltlite_commit_signer(db, 0, 0)==SQLITE_OK

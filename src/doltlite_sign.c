@@ -188,7 +188,11 @@ void doltliteResultCommitSignature(
     sqlite3_free(zResult);
     return;
   }
-  sqlite3_result_text(ctx, zResult ? zResult : "", -1, sqlite3_free);
+  if( zResult ){
+    sqlite3_result_text(ctx, zResult, -1, sqlite3_free);
+  }else{
+    sqlite3_result_text(ctx, "", 0, SQLITE_STATIC);
+  }
 }
 
 /* dolt_signature(ref): the stored signature of a commit, or NULL. */

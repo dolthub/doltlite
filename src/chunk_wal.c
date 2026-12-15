@@ -529,6 +529,7 @@ static void csCaptureReplayState(ChunkStore *cs, ChunkStoreReplayState *pSaved){
   pSaved->lazy = cs->index.lazy; pSaved->refsHash = cs->refs.refsHash;
   pSaved->nChunks = cs->index.nChunks; pSaved->nRecent = cs->staging.nRecent;
   pSaved->iFileSize = cs->file.iFileSize; pSaved->wal = cs->wal;
+  memcpy(pSaved->aStoreId, cs->aStoreId, CS_STORE_ID_SIZE);
   /* Detach, do not alias: finalize frees live refs before adopting replayed ones. */
   csDetachSavedRefsState(cs, &pSaved->refs);
 }
@@ -538,6 +539,7 @@ static void csRestoreReplayState(ChunkStore *cs, const ChunkStoreReplayState *pS
   cs->index.lazy = pSaved->lazy; cs->refs.refsHash = pSaved->refsHash;
   cs->index.nChunks = pSaved->nChunks; cs->file.iFileSize = pSaved->iFileSize;
   cs->wal = pSaved->wal;
+  memcpy(cs->aStoreId, pSaved->aStoreId, CS_STORE_ID_SIZE);
   csRestoreSavedRefsState(cs, &pSaved->refs);
 }
 
@@ -737,7 +739,7 @@ static int csWalReplayChunkRecord(
   ProllyHash hash, bodyHash;
   u32 len;
   i64 pos = *pPos;
-  int bSkipBodyHash, rc = SQLITE_OK;
+  int bSkipBodyHash, bIndexPage = 0, rc = SQLITE_OK;
 
   *pbDamage = 0;
   if( !havePrefix ){
@@ -774,6 +776,12 @@ static int csWalReplayChunkRecord(
     rc = csWalBufSpan(pR, pos, (int)len, iLimit, &pBody);
     if( rc != SQLITE_OK ) return rc;
     prollyHashCompute(pBody, (int)len, &bodyHash);
+    if( len>=CS_INDEX_PAGE_HEADER_SIZE && len<=CS_INDEX_PAGE_SIZE ){
+      u32 magic = CS_READ_U32(pBody);
+      bIndexPage = magic==CS_INDEX_PAGE_LEAF_MAGIC
+                || magic==CS_INDEX_PAGE_INTERNAL_MAGIC
+                || magic==CS_INDEX_DIR_MAGIC;
+    }
   }else{
     blake3_hasher hasher;
     u32 nRem = len;
@@ -799,6 +807,12 @@ static int csWalReplayChunkRecord(
     blake3_hasher_finalize(&hasher, bodyHash.data, PROLLY_HASH_SIZE);
   }
   if( !bSkipBodyHash && prollyHashCompare(&bodyHash, &hash) != 0 ){
+    /* A page of a checkpoint's index is derived from the chunks around it.
+    ** Losing one costs the checkpoint, which replay is rebuilding anyway. */
+    if( bIndexPage ){
+      *pPos = pos + len;
+      return SQLITE_OK;
+    }
     sqlite3_log(SQLITE_NOTICE,
       "doltlite: WAL chunk body hash mismatch at offset %lld (declared len=%u); "
       "stopping replay at last commit boundary",
@@ -835,6 +849,9 @@ static int csWalReplayChunkRecord(
   *pPos = pos + len;
   return SQLITE_OK;
 }
+
+static int csReadCheckpointDir(ChunkStore*, const WalState*, ChunkIndexRun*,
+                               int*);
 
 static int csWalReplayRootRecord(
   ChunkStore *cs, i64 recPos, i64 walSize, i64 iLimit,
@@ -899,7 +916,15 @@ static int csWalReplayRootRecord(
   if( nextOff > cs->wal.iWalOffset + pCur->pos ){
     pCur->pos = nextOff - cs->wal.iWalOffset;
   }
-  if( iSkipStart==0 ) (void)csReadCheckpointStamp(m, recAbs, &cs->wal);
+  if( iSkipStart==0 ){
+    ProllyHash prior = cs->wal.checkpointHash;
+    if( csReadCheckpointStamp(m, recAbs, &cs->wal)
+     && prollyHashCompare(&prior, &cs->wal.checkpointHash)!=0
+     && csReadCheckpointDir(cs, &cs->wal, cs->wal.aCheckpointRun,
+                            &cs->wal.nCheckpointRun)!=SQLITE_OK ){
+      walStateClearCheckpoint(&cs->wal);
+    }
+  }
   pCur->lastBoundary = pCur->pos;
   pCur->nRootedPending = cs->staging.nPending;
   pCur->nRootRecordsSeen++;

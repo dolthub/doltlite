@@ -88,7 +88,6 @@
 /* Minted when the file is created and carried by every later manifest,
 ** including the one gc writes. Tells this file from another at its path. */
 #define CS_MANIFEST_STORE_ID_OFF 168
-#define CS_STORE_ID_SIZE 16
 
 #define CS_MANIFEST_HASH_OK     1
 #define CS_MANIFEST_HASH_BAD    2

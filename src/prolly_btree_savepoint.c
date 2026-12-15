@@ -27,6 +27,7 @@ static void copySavepointCatalogEntryFields(
   const SavepointCatalogEntry *pSrc
 ){
   pDst->iTable = pSrc->iTable;
+  pDst->iIdent = pSrc->iIdent;
   pDst->root = pSrc->root;
   pDst->schemaHash = pSrc->schemaHash;
   pDst->flags = pSrc->flags;
@@ -120,6 +121,7 @@ static int captureSavepointCatalogSnapshot(
     struct TableEntry *pSrc = &pBtree->cat.a[i];
     SavepointCatalogEntry *pDst = &aSnapshot[i];
     pDst->iTable = pSrc->iTable;
+    pDst->iIdent = pSrc->iIdent;
     pDst->root = pSrc->root;
     pDst->schemaHash = pSrc->schemaHash;
     pDst->flags = pSrc->flags;

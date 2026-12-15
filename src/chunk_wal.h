@@ -6,6 +6,8 @@
 #include "chunk_index.h"
 #include "chunk_refs.h"
 
+#define CS_STORE_ID_SIZE 16
+
 typedef struct WalState WalState;
 typedef struct ChunkStoreReplayState ChunkStoreReplayState;
 typedef struct ChunkStoreReloadState ChunkStoreReloadState;
@@ -39,6 +41,7 @@ struct ChunkStoreReplayState {
   int nRecent;
   i64 iFileSize;
   WalState wal;
+  u8 aStoreId[CS_STORE_ID_SIZE];
 };
 
 struct ChunkStoreReloadState {

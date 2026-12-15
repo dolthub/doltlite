@@ -90,17 +90,29 @@ static void recMapRemember(
   p->a[iOld].iUse = ++p->iClock;
 }
 
+/* An insert that must not land on one already queued. */
+#define RECMAP_INSERT_NEW 2
+
 static int recMapQueue(
   const RecMapCodec *pCodec, ProllyMutMap *pEdits,
-  const u8 *p, const RecMapEnt *pEnt, int bDelete
+  const u8 *p, const RecMapEnt *pEnt, int op
 ){
   u8 *pKey = 0, *pVal = 0;
   int nKey = 0, nVal = 0;
-  int rc = pCodec->xKeyValue(p, pEnt, &pKey, &nKey, bDelete ? 0 : &pVal,
+  int rc = pCodec->xKeyValue(p, pEnt, &pKey, &nKey, op==1 ? 0 : &pVal,
                              &nVal);
   if( rc!=SQLITE_OK ) return rc;
-  rc = bDelete ? prollyMutMapDelete(pEdits, pKey, nKey, 0)
+  if( op==RECMAP_INSERT_NEW ){
+    ProllyMutMapEntry *pHas = 0;
+    rc = prollyMutMapFindRc(pEdits, pKey, nKey, 0, &pHas);
+    if( rc==SQLITE_OK && pHas && pHas->op==PROLLY_EDIT_INSERT ){
+      rc = SQLITE_CORRUPT;
+    }
+  }
+  if( rc==SQLITE_OK ){
+    rc = op==1 ? prollyMutMapDelete(pEdits, pKey, nKey, 0)
                : prollyMutMapInsert(pEdits, pKey, nKey, 0, pVal, nVal);
+  }
   sqlite3_free(pKey);
   sqlite3_free(pVal);
   return rc;
@@ -174,7 +186,9 @@ static int recMapBuild(
           if( pass==0 ){
             if( pO ) rc = recMapQueue(pCodec, &edits, pOld->pBlob, pO, 1);
           }else{
-            if( pN ) rc = recMapQueue(pCodec, &edits, pBlob, pN, 0);
+            if( pN ){
+              rc = recMapQueue(pCodec, &edits, pBlob, pN, RECMAP_INSERT_NEW);
+            }
           }
         }
       }

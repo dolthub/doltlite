@@ -185,4 +185,99 @@ do_test 4.1 {
   db eval {SELECT * FROM t2; SELECT * FROM t1; PRAGMA integrity_check}
 } {1 2 3 four k v ok}
 
+# Rolling back to a savepoint taken before a table was created rebuilds the
+# catalog, which has to come back with the identities its tables had.
+do_test 5.0 {
+  reset_db
+  db eval {
+    CREATE TABLE t1(x PRIMARY KEY, y);
+    CREATE TABLE z(x PRIMARY KEY);
+    INSERT INTO t1 VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'one');
+    ALTER TABLE t1 RENAME TO t2;
+    SELECT dolt_commit('-Am', 'renamed');
+    BEGIN;
+    SAVEPOINT s;
+    CREATE TABLE b(x);
+    ROLLBACK TO s;
+    DROP TABLE z;
+    COMMIT;
+    SELECT dolt_commit('-Am', 'dropped');
+  }
+  db eval {
+    SELECT from_table_name, to_table_name, diff_type
+      FROM dolt_diff_summary('HEAD~2', 'HEAD') ORDER BY 1
+  }
+} {t1 t2 renamed z {} dropped}
+do_test 5.1 {
+  db eval {
+    BEGIN;
+    SAVEPOINT s;
+    CREATE TABLE b(x);
+    ROLLBACK TO s;
+    CREATE TABLE c(x);
+    COMMIT;
+    ALTER TABLE t2 RENAME TO t3;
+    SELECT from_table_name, to_table_name, diff_type
+      FROM dolt_diff_summary('HEAD', 'WORKING') ORDER BY 2
+  }
+} {{} c added t2 t3 renamed}
+
+# A statement left reading a table across the commit that created it is
+# counted against the number the table took at that commit.
+do_test 6.0 {
+  reset_db
+  db eval {
+    CREATE TABLE base(x);
+    BEGIN;
+    CREATE TABLE fresh(a INTEGER PRIMARY KEY, b);
+    INSERT INTO fresh VALUES(1, 'a'), (2, 'b'), (3, 'c');
+  }
+  set got {}
+  db eval {SELECT a, b FROM fresh ORDER BY a} {
+    lappend got $a $b
+    if {$a==1} {
+      db eval {COMMIT}
+      db eval {UPDATE fresh SET b='z' WHERE a=3}
+      db eval {DELETE FROM fresh WHERE a=2}
+    }
+  }
+  list $got [db eval {SELECT a, b FROM fresh ORDER BY a; PRAGMA integrity_check}]
+} {{1 a 3 z} {1 a 3 z ok}}
+
+# Each branch made a table under one name and ours has renamed its own. The
+# merge holds both, and they are told apart afterwards.
+do_test 7.0 {
+  reset_db
+  db eval {
+    CREATE TABLE seed(x PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'seed');
+    SELECT dolt_branch('b');
+    CREATE TABLE t1(x PRIMARY KEY, y);
+    INSERT INTO t1 VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'ours');
+    ALTER TABLE t1 RENAME TO t2;
+    SELECT dolt_commit('-Am', 'ours renamed');
+    SELECT dolt_checkout('b');
+    CREATE TABLE t1(x PRIMARY KEY, y);
+    INSERT INTO t1 VALUES(5, 5);
+    SELECT dolt_commit('-Am', 'theirs');
+    SELECT dolt_checkout('main');
+    SELECT dolt_merge('b');
+    ALTER TABLE t1 RENAME TO t9;
+  }
+  db eval {
+    SELECT from_table_name, to_table_name, diff_type
+      FROM dolt_diff_summary('HEAD', 'WORKING')
+  }
+} {t1 t9 renamed}
+do_test 7.1 {
+  db eval {
+    SELECT dolt_commit('-Am', 'first rename');
+    ALTER TABLE t2 RENAME TO t8;
+    SELECT from_table_name, to_table_name, diff_type
+      FROM dolt_diff_summary('HEAD', 'WORKING')
+  }
+} {/t2 t8 renamed$/}
+
 finish_test

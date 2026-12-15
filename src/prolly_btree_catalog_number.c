@@ -194,7 +194,10 @@ static int catalogAddedRemember(
     if( bTable && (!aAdd[i].pTE->zName
                    || strcmp(aAdd[i].pTE->zName, aAdd[i].zName)!=0) ){
       char *z = sqlite3_mprintf("%s", aAdd[i].zName);
-      if( !z ) return SQLITE_NOMEM;
+      if( !z ){
+        btreeClearCatalogAdded(p);
+        return SQLITE_NOMEM;
+      }
       sqlite3_free(aAdd[i].pTE->zName);
       aAdd[i].pTE->zName = z;
     }
@@ -543,7 +546,8 @@ static int catalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut){
       if( !pTE || pTE->flags!=e.flags
        || (e.iTable!=1 && memcmp(e.pSchemaHash, pTE->schemaHash.data,
                                  PROLLY_HASH_SIZE)!=0)
-       || (e.iTable>1 && !catalogEntryNamedAs(pTE, &e)) ){
+       || (e.iTable>1 && (pTE->iIdent!=e.iIdent
+                          || !catalogEntryNamedAs(pTE, &e))) ){
         rc = SQLITE_NOTFOUND;
         break;
       }

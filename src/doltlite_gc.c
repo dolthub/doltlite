@@ -1162,8 +1162,12 @@ static int gcRewriteFile(
 }
 
 /* Whether the WAL holds nothing but the index a compaction leaves there. */
-static int gcWalIsCompactedIndex(const WalState *w){
-  if( w->nWalData==0 ) return 1;
+static int gcWalIsCompactedIndex(const ChunkStore *cs, int bFile){
+  const WalState *w = &cs->wal;
+  /* Chunks before an empty WAL have lost the checkpoint that indexes them. */
+  if( w->nWalData==0 ){
+    return !bFile || cs->index.iIndexOffset<=CHUNK_MANIFEST_SIZE;
+  }
   return w->checkpointMagic==CS_WAL_CHECKPOINT_MAGIC && w->nCheckpointRun==1
       && w->iCheckpointDataEnd==w->iWalOffset
       && w->iWalOffset + w->nWalData==w->iCheckpointOffset
@@ -1192,8 +1196,10 @@ static int gcSweep(
     else removed++;
   }
 
-  if( removed==0 && chunkStagingRecentCount(&cs->staging)==0
-   && gcWalIsCompactedIndex(&cs->wal) ){
+  /* A manifest with neither chunks nor refs does not reopen. */
+  if( (bFile && kept==0 && prollyHashIsEmpty(&cs->refs.refsHash))
+   || (removed==0 && chunkStagingRecentCount(&cs->staging)==0
+       && gcWalIsCompactedIndex(cs, bFile)) ){
     *pKept = kept;
     *pRemoved = 0;
     return SQLITE_OK;

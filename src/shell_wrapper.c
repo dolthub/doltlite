@@ -107,6 +107,7 @@ static int shellRunGpg(
   unsigned char *pOut = 0;
   int nOut = 0;
   int nInherit = 0;
+  int bOom = 0;
   int rc = -1;
   DWORD code = 0;
 
@@ -215,7 +216,7 @@ static int shellRunGpg(
   for(;;){
     unsigned char *pNew = sqlite3_realloc(pOut, nOut + 4096);
     DWORD r = 0;
-    if( !pNew ){ sqlite3_free(pOut); pOut = 0; nOut = 0; break; }
+    if( !pNew ){ sqlite3_free(pOut); pOut = 0; nOut = 0; bOom = 1; break; }
     pOut = pNew;
     if( !ReadFile(hOutRd, pOut + nOut, 4096, &r, 0) || r==0 ) break;
     nOut += (int)r;
@@ -225,7 +226,7 @@ static int shellRunGpg(
     CloseHandle(hWriter);
   }
   WaitForSingleObject(pi.hProcess, INFINITE);
-  rc = GetExitCodeProcess(pi.hProcess, &code) ? (int)code : -1;
+  rc = GetExitCodeProcess(pi.hProcess, &code) && !bOom ? (int)code : -1;
   CloseHandle(pi.hProcess);
   *ppOut = pOut;
   *pnOut = nOut;
@@ -272,6 +273,7 @@ static int shellRunGpg(
   unsigned char *pOut = 0;
   int nOut = 0;
   int status = 0;
+  int bOom = 0;
   int n = 0;
   void (*xPipe)(int);
   pid_t pid;
@@ -354,7 +356,7 @@ static int shellRunGpg(
     if( aPoll[0].revents ){
       unsigned char *pNew = sqlite3_realloc(pOut, nOut + 4096);
       ssize_t r;
-      if( !pNew ){ sqlite3_free(pOut); pOut = 0; nOut = 0; break; }
+      if( !pNew ){ sqlite3_free(pOut); pOut = 0; nOut = 0; bOom = 1; break; }
       pOut = pNew;
       r = read(aOut[0], pOut + nOut, 4096);
       if( r<0 && errno==EINTR ) continue;
@@ -374,7 +376,7 @@ static int shellRunGpg(
   }
   *ppOut = pOut;
   *pnOut = nOut;
-  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  return WIFEXITED(status) && !bOom ? WEXITSTATUS(status) : -1;
 }
 #endif
 

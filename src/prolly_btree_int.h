@@ -162,6 +162,7 @@ struct SavepointTableEntry {
 typedef struct SavepointCatalogEntry SavepointCatalogEntry;
 struct SavepointCatalogEntry {
   Pgno iTable;
+  u64 iIdent;
   ProllyHash root;
   ProllyHash schemaHash;
   u8 flags;
@@ -1027,8 +1028,6 @@ void catalogAddedAdoptCheck(Btree*, const u8*, int, int);
 u32 catalogRecordCookie(const u8*, int, const ProllyHash*, u64*);
 u64 catalogEntryCookie(const u8*, const CatalogRawEntry*);
 u32 catalogCookieOfSum(const u8*, u64);
-u64 catalogMintIdent(const struct TableEntry *aTables, int nTables,
-                     const char *zName);
 int serializeCatalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut);
 int serializeCatalog(Btree *pBtree, u8 **ppOut, int *pnOut);
 int schemaNameIsInternalAutoindex(const char *zName);
