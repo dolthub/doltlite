@@ -161,6 +161,29 @@ check "ddl_on_a_large_schema_reopens" "1498|6|new|ok" \
     SELECT v FROM fresh;
     PRAGMA integrity_check;" 2>&1 | paste -sd'|' -)"
 
+# A commit that only adds tables and indexes extends the committed catalog
+# instead of rebuilding it. Both ways give the same database.
+one_sql() {
+  local i
+  for ((i=0; i<60; i++)); do
+    echo "CREATE TABLE inc$i(id INTEGER PRIMARY KEY, u UNIQUE, v);"
+    echo "CREATE INDEX iinc$i ON inc$i(v);"
+    echo "INSERT INTO inc$i VALUES($i,$i,$i);"
+  done
+  echo "CREATE TABLE wr(k TEXT PRIMARY KEY, v) WITHOUT ROWID;"
+  echo "CREATE TABLE ctas AS SELECT * FROM inc7;"
+}
+D6="$TMPROOT/f.db"
+D7="$TMPROOT/g.db"
+one_sql | "$DOLTLITE" "$D6" >/dev/null 2>&1
+{ echo "BEGIN;"; one_sql; echo "COMMIT;"; } | "$DOLTLITE" "$D7" >/dev/null 2>&1
+FULL="SELECT count(*) || '|' || hex(sha3_agg(rowid||type||name||tbl_name||rootpage||coalesce(sql,''))) FROM (SELECT rowid,* FROM sqlite_schema ORDER BY rowid); SELECT dolt_hashof_db(); SELECT sum(v) FROM inc59; PRAGMA integrity_check;"
+check "one_at_a_time_matches_all_at_once" \
+  "$("$DOLTLITE" "$D7" "$FULL" 2>&1 | paste -sd'|' -)" \
+  "$("$DOLTLITE" "$D6" "$FULL" 2>&1 | paste -sd'|' -)"
+check "added_objects_are_usable" "182|59|59|7|ok" \
+  "$("$DOLTLITE" "$D6" "SELECT count(*) FROM sqlite_schema; SELECT v FROM inc59 INDEXED BY iinc59 WHERE v=59; SELECT u FROM inc59 WHERE u=59; SELECT v FROM ctas; PRAGMA integrity_check;" 2>&1 | paste -sd'|' -)"
+
 echo
 echo "doltlite_table_numbers: $pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

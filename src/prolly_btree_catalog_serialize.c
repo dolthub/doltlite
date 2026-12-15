@@ -272,7 +272,7 @@ done:
 ** CREATE TABLE gives the same catalog on every branch and clone, as it did
 ** before tables had identities. A second table created under a name another
 ** table still carries the identity of takes the next value in the sequence. */
-static u64 catalogMintIdent(
+u64 catalogMintIdent(
   const struct TableEntry *aTables, int nTables, const char *zName
 ){
   u32 salt;
@@ -970,13 +970,14 @@ static int assignCanonicalSchemaRowPgnos(
 
   schemaCatalogDedupeTypeName(aRows, pnRows);
   nRows = *pnRows;
-  if( schemaCatalogAssignSlots(aRows, nRows)!=SQLITE_OK ) return SQLITE_NOMEM;
   for(i=0; i<nRows; i++){
     Pgno iTblPg;
     int bPhys = 0;
+    aRows[i].bNoNumber = (u8)schemaCatalogRowIsVirtualTable(&aRows[i]);
     if( !aRows[i].zType || strcmp(aRows[i].zType, "index")!=0 ) continue;
     if( !schemaNameIsInternalAutoindex(aRows[i].zName) ) continue;
     iTblPg = schemaCatalogTableOldPg(aRows, nRows, aRows[i].zTblName);
+    if( iTblPg && aRows[i].oldPg==iTblPg ) aRows[i].bNoNumber = 1;
     if( !iTblPg || aRows[i].oldPg==iTblPg ) continue;
     for(j=0; j<nTables; j++){
       if( aTables[j].iTable!=aRows[i].oldPg ) continue;
@@ -987,8 +988,12 @@ static int assignCanonicalSchemaRowPgnos(
       bPhys = 1;
       break;
     }
-    if( !bPhys ) aRows[i].oldPg = iTblPg;
+    if( !bPhys ){
+      aRows[i].oldPg = iTblPg;
+      aRows[i].bNoNumber = 1;
+    }
   }
+  if( schemaCatalogAssignSlots(aRows, nRows)!=SQLITE_OK ) return SQLITE_NOMEM;
   qsort(aRows, nRows, sizeof(SchemaCatalogRow), schemaCatalogRowCmp);
   /* Unique oldPg values get sequential numbers so a live serialize of
   ** a just-committed catalog matches the bytes stored at commit.
@@ -1726,10 +1731,15 @@ int serializeCatalogForCommit(Btree *pBtree, u8 **ppOut, int *pnOut){
   int rc;
   assert( pBtree!=0 && ppOut!=0 && pnOut!=0 );
   PROLLY_ASSERT_WRITE_TXN(pBtree);
+  pBtree->eCatalogSerialize = 0;
   rc = serializeCatalogPatchRoots(pBtree, ppOut, pnOut);
   if( rc==SQLITE_OK ) return SQLITE_OK;
   if( rc!=SQLITE_NOTFOUND ) return rc;
+  pBtree->eCatalogSerialize = 1;
+  rc = serializeCatalogAddedObjects(pBtree, ppOut, pnOut);
+  if( rc!=SQLITE_NOTFOUND ) return rc;
   if( pBtree->bMasterRootChangedTxn && !pBtree->bSchemaChangedTxn ){
+    pBtree->eCatalogSerialize = 2;
     return doltliteSerializeCatalogEntriesForBtreeImpl(
         pBtree, pBtree->cat.a, pBtree->cat.n, 0, 0, 4, 0, ppOut, pnOut);
   }

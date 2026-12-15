@@ -476,6 +476,11 @@ struct Btree {
   u8 *pCatalogScratch;
   int nCatalogScratchCap;
 #define BTREE_CATALOG_PATCH_MAX 16
+  /* The last committed catalog known to be numbered from names, and how
+  ** the record being committed was built: 0 roots patched into the committed
+  ** one, 1 numbered from names, 2 numbers preserved. */
+  ProllyHash canonCatalogHash;
+  u8 eCatalogSerialize;
   u8 *pCatalogPatchPrev;
   u8 *pCatalogPatchNext;
   int nCatalogPatchBuf;
@@ -982,6 +987,7 @@ struct SchemaCatalogRow {
   Pgno newPg;
   Pgno iSlot;
   i64 iCanonRowid;
+  u8 bNoNumber;           /* Shares its table's number, or has none */
   char *zType;
   char *zName;
   char *zTblName;
@@ -992,6 +998,10 @@ void freeSchemaCatalogRows(SchemaCatalogRow *aRows, int nRows);
 int schemaTypeRank(const char *zType);
 int schemaCatalogAssignSlots(SchemaCatalogRow *aRows, int nRows);
 int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload);
+u64 catalogMintIdent(const struct TableEntry *aTables, int nTables,
+                     const char *zName);
+int serializeCatalogAddedObjects(Btree *pBtree, u8 **ppOut, int *pnOut);
+int serializeCatalog(Btree *pBtree, u8 **ppOut, int *pnOut);
 int schemaNameIsInternalAutoindex(const char *zName);
 u8 *buildSchemaCatalogRecord(
   const char *zType,

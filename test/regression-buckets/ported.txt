@@ -345,3 +345,4 @@ doltlite_json_diff
 doltlite_json_merge
 doltlite_backup_oom_rollback_hook
 doltlite_gc_index_open
+doltlite_catalog_added_objects

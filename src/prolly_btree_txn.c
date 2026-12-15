@@ -484,6 +484,11 @@ int commitPhaseTwoStageCatalog(
     rc = chunkStorePutCatalog(pBt->pStore, *ppCatData, *pnCatData, pCatHash);
   }
   if( rc!=SQLITE_OK ) return rc;
+  if( p->eCatalogSerialize==1
+   || (p->eCatalogSerialize==0
+       && prollyHashCompare(&p->canonCatalogHash, &p->committedCatalogHash)==0) ){
+    p->canonCatalogHash = *pCatHash;
+  }
   zBr = p->zBranch ? p->zBranch : "main";
   btreeSessionWorkingSetState(p, pCatHash, &p->headCommit, &ws);
   rc = btreeStoreWorkingSetState(pBt->pStore, zBr, &ws);

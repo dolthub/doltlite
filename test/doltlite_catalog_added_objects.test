@@ -1,0 +1,86 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+set testprefix doltlite-catalog-added-objects
+
+# A commit that only adds tables and indexes extends the committed catalog.
+# That is right only while the committed catalog is numbered from names; one
+# committed after an edit through writable_schema keeps the numbers it had.
+
+proc schema_rows {db} {
+  $db eval {SELECT rowid, type, name, tbl_name, rootpage FROM sqlite_schema ORDER BY rowid}
+}
+
+forcedelete want.db
+sqlite3 want want.db
+want eval {
+  CREATE TABLE base(id INTEGER PRIMARY KEY);
+  CREATE TABLE renamed(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+  CREATE TABLE later(id INTEGER PRIMARY KEY, u UNIQUE);
+  CREATE INDEX ilater ON later(u);
+}
+set want_rows [schema_rows want]
+want close
+
+reset_db
+sqlite3_db_config db DEFENSIVE 0
+do_test 1.0 {
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    CREATE TABLE tmp_name(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+    INSERT INTO tmp_name VALUES('a', 1);
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_schema SET name='renamed', tbl_name='renamed',
+      sql='CREATE TABLE renamed(k TEXT PRIMARY KEY, v) WITHOUT ROWID'
+      WHERE name='tmp_name';
+    UPDATE sqlite_schema SET name='sqlite_autoindex_renamed_1', tbl_name='renamed'
+      WHERE name='sqlite_autoindex_tmp_name_1';
+    PRAGMA writable_schema=RESET;
+  }
+  db eval {SELECT v FROM renamed}
+} 1
+do_test 1.1 {
+  db eval {
+    CREATE TABLE later(id INTEGER PRIMARY KEY, u UNIQUE);
+    CREATE INDEX ilater ON later(u);
+  }
+  schema_rows db
+} $want_rows
+do_test 1.2 {
+  db close
+  sqlite3 db test.db
+  list [schema_rows db] [db eval {SELECT v FROM renamed; PRAGMA integrity_check}]
+} [list $want_rows {1 ok}]
+
+# Objects added one statement at a time, by a connection that has already
+# committed a schema change, match the same objects added in one transaction.
+proc build {db txn} {
+  if {$txn} {$db eval BEGIN}
+  for {set i 0} {$i<40} {incr i} {
+    $db eval "CREATE TABLE t${i}(id INTEGER PRIMARY KEY, u UNIQUE, v);
+              CREATE INDEX i${i} ON t${i}(v);
+              INSERT INTO t${i} VALUES($i,$i,$i);"
+  }
+  $db eval {CREATE TABLE w(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID;
+            CREATE TABLE c AS SELECT * FROM t7;}
+  if {$txn} {$db eval COMMIT}
+}
+do_test 2.0 {
+  reset_db
+  build db 0
+  forcedelete want.db
+  sqlite3 want want.db
+  build want 1
+  set a [list [schema_rows db] [db one {SELECT dolt_hashof_db()}]]
+  set b [list [schema_rows want] [want one {SELECT dolt_hashof_db()}]]
+  want close
+  expr {$a eq $b}
+} 1
+do_execsql_test 2.1 {
+  SELECT v FROM t39 INDEXED BY i39 WHERE v=39;
+  SELECT u FROM t39 WHERE u=39;
+  SELECT v FROM c;
+  PRAGMA integrity_check;
+} {39 39 7 ok}
+
+finish_test
