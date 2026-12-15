@@ -508,15 +508,17 @@ static void getExecutableDir(const char *argv0, char *zOut, size_t nOut){
   aBuf[0] = '\0';
 #if defined(_WIN32)
   {
-    wchar_t wBuf[4096];
-    DWORD n = GetModuleFileNameW(NULL, wBuf, (DWORD)(sizeof(wBuf)/sizeof(wBuf[0])));
-    if( n > 0 && n < (DWORD)(sizeof(wBuf)/sizeof(wBuf[0])) ){
+    const DWORD nWide = 4096;
+    wchar_t *wBuf = malloc(nWide * sizeof(wchar_t));
+    DWORD n = wBuf ? GetModuleFileNameW(NULL, wBuf, nWide) : 0;
+    if( n > 0 && n < nWide ){
       char *zUtf8 = wideToUtf8(wBuf);
       if( zUtf8 ){
         snprintf(aBuf, sizeof(aBuf), "%s", zUtf8);
         free(zUtf8);
       }
     }
+    free(wBuf);
   }
 #elif defined(__APPLE__)
   {
