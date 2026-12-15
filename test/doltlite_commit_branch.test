@@ -274,13 +274,16 @@ branch_commit_seed
 db eval {ATTACH 'test.db@target' AS f; BEGIN; INSERT INTO f.t VALUES(7); INSERT INTO t VALUES(6)}
 set before [branch_commit_caller]
 set head [db one {SELECT dolt_hashof('target')}]
-do_test commit-branch-attached.refused {
-  lindex [catchsql {SELECT dolt_commit('--branch','target','-Am','target')}] 0
+do_test commit-branch-attached.commit {
+  set hash [db one {SELECT dolt_commit('--branch','target','-Am','target')}]
+  expr {$hash ne $head && $hash eq [db one {SELECT dolt_hashof('target')}]}
 } 1
 do_test commit-branch-attached.caller-kept {branch_commit_caller} $before
 do_execsql_test commit-branch-attached.target-kept {SELECT id FROM f.t ORDER BY id} {1 2 3 7}
-do_execsql_test commit-branch-attached.head-kept {SELECT dolt_hashof('target')} $head
-do_execsql_test commit-branch-attached.rollback {ROLLBACK; SELECT id FROM t ORDER BY id} {1 4 5}
-do_execsql_test commit-branch-attached.peer-rollback {SELECT id FROM f.t ORDER BY id} {1 2 3}
+do_execsql_test commit-branch-attached.committed {
+  SELECT id FROM dolt_at_t('target') ORDER BY id
+} {1 2 3 7}
+do_execsql_test commit-branch-attached.rollback {ROLLBACK; SELECT id FROM t ORDER BY id} {1 4 5 6}
+do_execsql_test commit-branch-attached.peer-rollback {SELECT id FROM f.t ORDER BY id} {1 2 3 7}
 db eval {DETACH f}
 finish_test
