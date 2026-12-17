@@ -547,7 +547,7 @@ static int cmdScopeBegin(
   int rc;
   memset(pScope, 0, sizeof(*pScope));
   if( pbProbe ) *pbProbe = 0;
-  if( eScope==DOLTLITE_CMD_UNSCOPED || !cs || doltliteIsDetached(db) ){
+  if( eScope==DOLTLITE_CMD_UNSCOPED || !pMain || !cs || doltliteIsDetached(db) ){
     return SQLITE_OK;
   }
   if( db->autoCommit && !db->pSavepoint ){
@@ -603,7 +603,7 @@ static void cmdScopeEnd(sqlite3_context *ctx, DoltliteCmdScope *pScope){
   Btree *pMain = db->nDb>0 ? db->aDb[0].pBt : 0;
   ChunkStore *cs = doltliteGetChunkStore(db);
   int bAtomicInstalled = 0;
-  if( pScope->bAtomic ){
+  if( pScope->bAtomic && pMain ){
     int rc = cmdEndAtomicJoined(pMain, ctx, &bAtomicInstalled);
     if( rc!=SQLITE_OK && !ctx->isError ){
       sqlite3_result_error(ctx, sqlite3ErrStr(rc), -1);
