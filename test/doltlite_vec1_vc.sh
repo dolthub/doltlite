@@ -625,4 +625,118 @@ SELECT (SELECT count(*) FROM t_base)
     ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB" | tail -n 1)" \
   "602|2|ok"
 
+scenario "add/add flat vec1 with disjoint %_idx ids refuses instead of corrupting (#6615)"
+newdb
+dltest_run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_branch('side');
+CREATE VIRTUAL TABLE vecs USING vec1(vector);
+INSERT INTO vecs(rowid, vector) VALUES (1, $V1), (2, $V2), (3, $V3);
+INSERT INTO vecs(cmd, arg) VALUES ('rebuild', '{index:\"flat\", distance:\"l2\"}');
+SELECT dolt_commit('-Am', 'main adds flat vecs');
+SELECT dolt_checkout('side');
+CREATE VIRTUAL TABLE vecs USING vec1(vector);
+INSERT INTO vecs(rowid, vector) VALUES (1, $V1), (2, $V2), (4, $V4);
+INSERT INTO vecs(cmd, arg) VALUES ('rebuild', '{index:\"flat\", distance:\"l2\"}');
+SELECT dolt_commit('-Am', 'side adds flat vecs');" "$DB" > /dev/null
+# Both sides rebuilt once (identical vecs_config and vecs_model) with disjoint
+# vecs_idx ids (1 vs 2), so row-level merge has 0 conflicts and must refuse.
+result=$(dltest_run_sql "SELECT dolt_checkout('main'); SELECT dolt_merge('side');" "$DB")
+dltest_assert_match "vec1_add_add_flat_merge_refused" "$result" "cannot be rebuilt"
+dltest_assert_equal "vec1_add_add_flat_merge_integrity" \
+  "$(dltest_run_sql "PRAGMA integrity_check;" "$DB")" "ok"
+result=$(dltest_run_sql "SELECT dolt_checkout('main'); SELECT dolt_merge('--squash', 'side');" "$DB")
+dltest_assert_match "vec1_add_add_flat_squash_refused" "$result" "cannot be rebuilt"
+dltest_assert_equal "vec1_add_add_flat_squash_integrity" \
+  "$(dltest_run_sql "PRAGMA integrity_check;" "$DB")" "ok"
+
+scenario "add/add raw vec1 merges cleanly; add/add raw vs flat refuses"
+newdb
+dltest_run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_branch('side');
+CREATE VIRTUAL TABLE vecs USING vec1(vector);
+INSERT INTO vecs(rowid, vector) VALUES (1, $V1), (10, $V2);
+SELECT dolt_commit('-Am', 'main raw');
+SELECT dolt_checkout('side');
+CREATE VIRTUAL TABLE vecs USING vec1(vector);
+INSERT INTO vecs(rowid, vector) VALUES (1, $V1), (20, $V3);
+SELECT dolt_commit('-Am', 'side raw');" "$DB" > /dev/null
+dltest_assert_equal "vec1_add_add_raw_merges" \
+  "$(dltest_run_sql "SELECT dolt_checkout('main');
+SELECT length(dolt_merge('side'))=40;
+SELECT count(*) FROM vecs_base;
+PRAGMA integrity_check;" "$DB" | tail -n 3)" \
+  "1
+3
+ok"
+
+newdb
+dltest_run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_branch('side');
+CREATE VIRTUAL TABLE vecs USING vec1(vector);
+INSERT INTO vecs(rowid, vector) VALUES (1, $V1), (2, $V2);
+INSERT INTO vecs(cmd, arg) VALUES ('rebuild', '{index:\"flat\", distance:\"l2\"}');
+SELECT dolt_commit('-Am', 'main flat');
+SELECT dolt_checkout('side');
+CREATE VIRTUAL TABLE vecs USING vec1(vector);
+INSERT INTO vecs(rowid, vector) VALUES (3, $V3);
+SELECT dolt_commit('-Am', 'side raw');" "$DB" > /dev/null
+result=$(dltest_run_sql "SELECT dolt_checkout('main'); SELECT dolt_merge('side');" "$DB")
+dltest_assert_match "vec1_add_add_raw_into_flat_refused" "$result" "cannot be rebuilt"
+result=$(dltest_run_sql "SELECT dolt_checkout('side'); SELECT dolt_merge('main');" "$DB")
+dltest_assert_match "vec1_add_add_flat_into_raw_refused" "$result" "cannot be rebuilt"
+
+scenario "add/add identical flat vec1 merges cleanly"
+newdb
+dltest_run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_branch('side');
+SELECT dolt_checkout('side');
+CREATE VIRTUAL TABLE vecs USING vec1(vector);
+INSERT INTO vecs(rowid, vector) VALUES (1, $V1), (2, $V2);
+INSERT INTO vecs(cmd, arg) VALUES ('rebuild', '{index:\"flat\", distance:\"l2\"}');
+SELECT dolt_commit('-Am', 'side flat');
+SELECT dolt_checkout('main');
+INSERT INTO seed VALUES(1);
+SELECT dolt_commit('-Am', 'main seed');
+SELECT dolt_cherry_pick('side');" "$DB" > /dev/null
+dltest_assert_equal "vec1_add_add_identical_flat_merges" \
+  "$(dltest_run_sql "SELECT dolt_checkout('main');
+SELECT length(dolt_merge('side'))=40;
+SELECT count(*) FROM vecs_base;
+PRAGMA integrity_check;" "$DB" | tail -n 3)" \
+  "1
+2
+ok"
+
+scenario "add/add PQ vec1 auto-rebuilds losslessly"
+newdb
+gen600 "$TDIR/pq_addadd.sql"
+dltest_run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_branch('side');
+CREATE VIRTUAL TABLE t USING vec1(vector);
+.read $TDIR/pq_addadd.sql
+INSERT INTO t(rowid, vector) VALUES (7001, x'0000803f0000803f0000803f0000803f0000803f0000803f0000803f0000803f');
+INSERT INTO t(cmd, arg) VALUES ('rebuild',
+  (SELECT vec1_train(vector, '{nbucket: 8, codesize: 4, distance: \"l2\"}') FROM t_base));
+SELECT dolt_commit('-Am', 'main pq');
+SELECT dolt_checkout('side');
+CREATE VIRTUAL TABLE t USING vec1(vector);
+.read $TDIR/pq_addadd.sql
+INSERT INTO t(rowid, vector) VALUES (8001, x'0ad7a33f0ad7a33f0ad7a33f0ad7a33f0ad7a33f0ad7a33f0ad7a33f0ad7a33f');
+INSERT INTO t(cmd, arg) VALUES ('rebuild',
+  (SELECT vec1_train(vector, '{nbucket: 8, codesize: 4, distance: \"l2\"}') FROM t_base));
+SELECT dolt_commit('-Am', 'side pq');" "$DB" > /dev/null
+dltest_assert_equal "vec1_add_add_pq_auto_rebuilds" \
+  "$(dltest_run_sql "SELECT dolt_checkout('main');
+SELECT length(dolt_merge('side'))=40;
+SELECT (SELECT count(*) FROM t_base)
+    ||'|'||(SELECT count(*) FROM t_base WHERE id IN (7001, 8001))
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB" | tail -n 2)" \
+  "1
+602|2|ok"
+
 dltest_finish

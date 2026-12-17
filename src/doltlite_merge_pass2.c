@@ -790,12 +790,42 @@ static int mergeVtabAnyShadowChangedOnSide(
   Table *pTab = sqlite3FindTable(db, zOwner, "main");
   int i;
   if( !pTab || !IsVirtual(pTab) ) return 0;
-  for(i=0; i<nAnc; i++){
-    struct TableEntry *pSide;
-    if( !aAnc[i].zName ) continue;
-    if( !sqlite3IsShadowTableOf(db, pTab, aAnc[i].zName) ) continue;
-    pSide = doltliteFindTableByNameNoCase(aSide, nSide, aAnc[i].zName);
-    if( pSide && prollyHashCompare(&aAnc[i].root, &pSide->root)!=0 ){
+  for(i=0; i<nSide; i++){
+    struct TableEntry *pAnc;
+    if( !aSide[i].zName ) continue;
+    if( !sqlite3IsShadowTableOf(db, pTab, aSide[i].zName) ) continue;
+    pAnc = doltliteFindTableByNameNoCase(aAnc, nAnc, aSide[i].zName);
+    if( pAnc ){
+      if( prollyHashCompare(&pAnc->root, &aSide[i].root)!=0 ) return 1;
+    }else{
+      if( !prollyHashIsEmpty(&aSide[i].root) ) return 1;
+    }
+  }
+  return 0;
+}
+
+static int mergeVtabAnyShadowDiffers(
+  sqlite3 *db,
+  struct TableEntry *aOurs, int nOurs,
+  struct TableEntry *aTheirs, int nTheirs,
+  const char *zOwner
+){
+  Table *pTab = sqlite3FindTable(db, zOwner, "main");
+  int i;
+  if( !pTab || !IsVirtual(pTab) ) return 0;
+  for(i=0; i<nOurs; i++){
+    struct TableEntry *pTheirs;
+    if( !aOurs[i].zName ) continue;
+    if( !sqlite3IsShadowTableOf(db, pTab, aOurs[i].zName) ) continue;
+    pTheirs = doltliteFindTableByNameNoCase(aTheirs, nTheirs, aOurs[i].zName);
+    if( !pTheirs || prollyHashCompare(&aOurs[i].root, &pTheirs->root)!=0 ){
+      return 1;
+    }
+  }
+  for(i=0; i<nTheirs; i++){
+    if( !aTheirs[i].zName ) continue;
+    if( !sqlite3IsShadowTableOf(db, pTab, aTheirs[i].zName) ) continue;
+    if( !doltliteFindTableByNameNoCase(aOurs, nOurs, aTheirs[i].zName) ){
       return 1;
     }
   }
@@ -814,24 +844,46 @@ int mergeScheduleChangedDerivedShadows(
   char **pzRefuse
 ){
   int i;
-  for(i=0; i<nAnc; i++){
-    struct TableEntry *pOurs;
+  /* Iterate aOurs rather than aAnc so add/add virtual tables present on both
+  ** sides without an ancestor entry also get rebuilt or refused instead of
+  ** having their derived shadow rows silently unioned. */
+  for(i=0; i<nOurs; i++){
+    struct TableEntry *pAnc;
     struct TableEntry *pTheirs;
     char *zOwner;
     int bOursChanged;
     int bTheirsChanged;
     int bRebuildable;
     int rc;
-    if( !aAnc[i].zName ) continue;
-    pOurs = doltliteFindTableByNameNoCase(aOurs, nOurs, aAnc[i].zName);
-    pTheirs = doltliteFindTableByNameNoCase(aTheirs, nTheirs, aAnc[i].zName);
-    if( !pOurs || !pTheirs ) continue;
-    bOursChanged = prollyHashCompare(&aAnc[i].root, &pOurs->root)!=0;
-    bTheirsChanged = prollyHashCompare(&aAnc[i].root, &pTheirs->root)!=0;
+    if( !aOurs[i].zName ) continue;
+    pTheirs = doltliteFindTableByNameNoCase(aTheirs, nTheirs, aOurs[i].zName);
+    if( !pTheirs ) continue;
+    pAnc = doltliteFindTableByNameNoCase(aAnc, nAnc, aOurs[i].zName);
+    if( pAnc ){
+      bOursChanged = prollyHashCompare(&pAnc->root, &aOurs[i].root)!=0;
+      bTheirsChanged = prollyHashCompare(&pAnc->root, &pTheirs->root)!=0;
+    }else if( prollyHashCompare(&aOurs[i].root, &pTheirs->root)==0 ){
+      size_t nName = strlen(aOurs[i].zName);
+      if( prollyHashIsEmpty(&aOurs[i].root)
+       || (nName>7 && sqlite3_stricmp(&aOurs[i].zName[nName-7], "_config")==0) ){
+        continue;
+      }
+      bOursChanged = 1;
+      bTheirsChanged = 1;
+    }else{
+      bOursChanged = !prollyHashIsEmpty(&aOurs[i].root);
+      bTheirsChanged = !prollyHashIsEmpty(&pTheirs->root);
+    }
     if( !bOursChanged && !bTheirsChanged ) continue;
     zOwner = mergeDerivedShadowOwner(db, aMerged, nMerged,
-                                     aAnc[i].zName, &bRebuildable);
+                                     aOurs[i].zName, &bRebuildable);
     if( !zOwner ) continue;
+    /* Identical add/add vtab on both sides is already consistent. */
+    if( !pAnc
+     && !mergeVtabAnyShadowDiffers(db, aOurs, nOurs, aTheirs, nTheirs, zOwner) ){
+      sqlite3_free(zOwner);
+      continue;
+    }
     /* One side may rebuild a vtab's derived shadow while the other only
     ** edits its authoritative base table (e.g. vec1 raw %_base insert vs
     ** flat/trained rebuild). Taking the derived shadow without rebuilding
