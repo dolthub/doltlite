@@ -53,6 +53,11 @@ Returns the new commit hash. Inside `BEGIN`, a successful commit also
 commits the SQL transaction and begins a new one; see
 [transactions.md](transactions.md).
 
+`dolt_commit` creates a commit on the current branch or the branch named by
+`--branch`. Changes to other branches of the same database persist in their
+working sets without advancing their heads. To commit each branch the
+transaction wrote to, use [`dolt_commit_all`](#dolt_commit_all).
+
 | Error | Cause |
 |---|---|
 | `dolt_commit requires a message: SELECT dolt_commit('-m', 'msg')` | no `-m` unless `--amend`, or empty message |
@@ -65,7 +70,6 @@ commits the SQL transaction and begins a new one; see
 | `you are in the middle of a rebase -- cannot amend` | `--amend` while a rebase is in progress, other than an `edit` pause |
 | `unknown option`, `no value for option` | option parsing; the message names the option |
 | `error: multiple values provided for` an option | the same option was given more than once, including `-m` / `--message` |
-| `Cannot commit changes on more than one branch / database` | another branch of this database has writes in the transaction; use `dolt_commit_all` |
 
 ## dolt_commit_all
 
