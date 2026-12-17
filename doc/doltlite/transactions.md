@@ -27,7 +27,11 @@ nothing to commit has also already committed the transaction, as in Dolt;
 only option and author errors are raised before that point.
 
 Rows written before a `dolt_checkout` in the same transaction stay with the
-branch they were written on.
+branch they were written on. If the transaction writes to several branches
+of the same database, a successful `dolt_commit` saves all their working
+sets together. Only the target branch gets a new commit. Use
+[`dolt_commit_all`](dolt_commit.md#dolt_commit_all) to create a commit on
+each branch the transaction wrote to.
 
 ## Conflicts live only inside a transaction
 
@@ -78,7 +82,6 @@ set `busy_timeout` on connections that only read as well.
 | Statement | Error |
 |---|---|
 | Writing two different file-backed databases in one transaction | `atomic commit across multiple file-backed databases is not supported`; the transaction is rolled back. Two branches of one file attached in the connection are one database and commit together; see [concurrency.md](concurrency.md#several-branches-in-one-transaction). |
-| `dolt_commit` while another attached branch of the database has uncommitted writes in the transaction | `Cannot commit changes on more than one branch / database`, as in Dolt; `dolt_commit_all` commits them all |
 | `dolt_checkout`, or deleting, renaming, or force-updating, a branch attached in the connection | `branch '<branch>' is attached in this connection` |
 | Any `dolt_*` write under `PRAGMA query_only=1` or `immutable=1` | `attempt to write a readonly database` |
 | A `dolt_*` command inside a view, trigger, generated column, or index | `unsafe use of <function>()` at parse time; command functions are direct-only |
