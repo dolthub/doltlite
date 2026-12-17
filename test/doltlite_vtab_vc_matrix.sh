@@ -1155,4 +1155,42 @@ SELECT (SELECT count(*) FROM dolt_status WHERE staged=1 AND table_name='clean')
 ROLLBACK;" "$DB" | tail -n 1)" \
   "1|0|0|ok"
 
+scenario "add/add fts5 rebuilds and add/add rtree refuses when both sides diverge (#6615)"
+newdb
+dltest_run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_branch('side');
+CREATE VIRTUAL TABLE docs USING fts5(body);
+INSERT INTO docs(rowid, body) VALUES(1, 'alpha main');
+SELECT dolt_commit('-Am', 'main fts5');
+SELECT dolt_checkout('side');
+CREATE VIRTUAL TABLE docs USING fts5(body);
+INSERT INTO docs(rowid, body) VALUES(2, 'bravo side');
+SELECT dolt_commit('-Am', 'side fts5');" "$DB" > /dev/null
+dltest_assert_equal "add_add_fts5_rebuilds" \
+  "$(dltest_run_sql "SELECT dolt_checkout('main');
+SELECT length(dolt_merge('side'))=40;
+INSERT INTO docs(docs) VALUES('integrity-check');
+SELECT (SELECT group_concat(rowid) FROM docs WHERE docs MATCH 'alpha')
+    ||'|'||(SELECT group_concat(rowid) FROM docs WHERE docs MATCH 'bravo')
+    ||'|'||(SELECT integrity_check FROM pragma_integrity_check LIMIT 1);" "$DB" | tail -n 2)" \
+  "1
+1|2|ok"
+
+newdb
+dltest_run_sql "CREATE TABLE seed(id INTEGER PRIMARY KEY);
+SELECT dolt_commit('-Am', 'init');
+SELECT dolt_branch('side');
+CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1, y0, y1);
+INSERT INTO boxes VALUES(1, 0, 1, 0, 1);
+SELECT dolt_commit('-Am', 'main rtree');
+SELECT dolt_checkout('side');
+CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1, y0, y1);
+INSERT INTO boxes VALUES(2, 5, 6, 5, 6);
+SELECT dolt_commit('-Am', 'side rtree');" "$DB" > /dev/null
+result=$(dltest_run_sql "SELECT dolt_checkout('main'); SELECT dolt_merge('side');" "$DB")
+dltest_assert_match "add_add_rtree_refused" "$result" "cannot be rebuilt"
+dltest_assert_equal "add_add_rtree_integrity" \
+  "$(dltest_run_sql "PRAGMA integrity_check;" "$DB")" "ok"
+
 dltest_finish
