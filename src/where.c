@@ -3655,7 +3655,6 @@ static int whereLoopAddBtreeIndex(
     int nRecValid = pBuilder->nRecValid;
 #endif
 #ifdef DOLTLITE_PROLLY
-    if( pProbe->bNumericDesc ) continue;
     /* Range and ORDER BY stay off via bUnordered. Equality of a
     ** NUL-free literal still seeks; a probe that may contain a NUL
     ** has to scan so every equal key is returned. */
@@ -4590,7 +4589,6 @@ static int whereLoopAddBtree(
     if( pProbe->idxType!=SQLITE_IDXTYPE_IPK ){
       int iDb = sqlite3SchemaToIndex(db, pProbe->pSchema);
       int hasNocaseNul = 0;
-      int hasNumericDesc = 0;
       int nOrderCol = IsPrimaryKeyIndex(pProbe)
         ? pProbe->nKeyCol : pProbe->nColumn;
       /* A read that runs while this statement writes the same table can
@@ -4601,20 +4599,6 @@ static int whereLoopAddBtree(
            && (pWInfo->wctrlFlags & WHERE_ONEPASS_DESIRED)==0);
       if( iDb>=0 && iDb<db->nDb && db->aDb[iDb].pBt
        && !sqlite3BtreeUsesOrig(db->aDb[iDb].pBt) ){
-        int iCol;
-        for(iCol=1; iCol<nOrderCol; iCol++){
-          if( !pProbe->aSortOrder[iCol-1] && pProbe->aSortOrder[iCol] ){
-            rc = sqlite3BtreeProllyIndexHasWideNumericDesc(
-                db->aDb[iDb].pBt, pProbe->tnum, &hasNumericDesc);
-            if( bOwnWrite ) hasNumericDesc = 1;
-            break;
-          }
-        }
-        if( rc!=SQLITE_OK ){
-          sqlite3ErrorMsg(pWInfo->pParse, "%s", sqlite3ErrStr(rc));
-          pWInfo->pParse->rc = rc;
-          break;
-        }
         /* Ask every time rather than latch the first positive answer: the
         ** key that made it positive can be deleted, and the index is then
         ** ordered again. The btree memoises this, so asking is cheap. */
@@ -4636,9 +4620,8 @@ static int whereLoopAddBtree(
           }
         }
         pProbe->bNocaseNul = hasNocaseNul ? 1 : 0;
-        pProbe->bNumericDesc = hasNumericDesc ? 1 : 0;
       }
-      if( pProbe->bNocaseNul || pProbe->bNumericDesc ){
+      if( pProbe->bNocaseNul ){
         if( !pProbe->bUnordered ){
           pProbe->bUnordered = 1;
           pProbe->bProllyUnordered = 1;

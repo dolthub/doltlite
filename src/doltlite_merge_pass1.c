@@ -174,7 +174,8 @@ static int mergePass1MergeTableData(
   rc = mergePass1CollectIndexes(c, zName, &aIdxInfo, &nIdxInfo);
   if( rc!=SQLITE_OK ) return rc;
 
-  if( canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
+  if( !c->bDefaultsExpanded
+   && canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
     rc = mergePass1TryFastMerge(
         c, zName, pOurs, pAnc, pTheirsRoot, pTheirsEntry,
         ourSchemaChanged, theirSchemaChanged,
@@ -219,7 +220,7 @@ static int mergePass1MergeTableData(
                         pAnc->flags, pTheirsEntry->flags,
                         &mergedTableRoot, &nConflicts, &aConflictRows,
                         aIdxInfo, nIdxInfo, pRowPolicy);
-    if( rc==SQLITE_OK && pRowPolicy ){
+    if( rc==SQLITE_OK && (pRowPolicy || c->bDefaultsExpanded) ){
       rc = mergeCanonicalRows(c->db, pTab, pOurs->flags, &mergedTableRoot);
     }
     if( rc==SQLITE_OK ) rc = mergePass1RecordIndexPatches(c, aIdxInfo, nIdxInfo);
@@ -346,8 +347,8 @@ static int mergePass1ResolveOursEntry(
     }
   }
   if( c->bBranchMerge && !*ppAnc ){
-    struct TableEntry *pByNo = doltliteFindTableByNumber(
-        c->aAnc, c->nAnc, c->aOurs[iOurs].iTable);
+    struct TableEntry *pByNo = doltliteFindSameObject(
+        c->aAnc, c->nAnc, &c->aOurs[iOurs]);
     if( pByNo && pByNo->zName && sqlite3_stricmp(pByNo->zName, zName)!=0
      && !doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, pByNo->zName) ){
       struct TableEntry *pTheirsByNo;
@@ -357,8 +358,8 @@ static int mergePass1ResolveOursEntry(
        && !doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zName) ){
         return SQLITE_OK;
       }
-      pTheirsByNo = doltliteFindTableByNumber(
-          c->aTheirs, c->nTheirs, c->aOurs[iOurs].iTable);
+      pTheirsByNo = doltliteFindSameObject(
+          c->aTheirs, c->nTheirs, &c->aOurs[iOurs]);
       if( pTheirsByNo && !pTheirsByNo->zName ){
         pTheirsByNo = 0;
         pByNo = 0;
@@ -870,8 +871,8 @@ static int mergeSeqLoad(
     const u8 *pVal = 0;
     int nVal = 0;
     DoltliteRecordInfo info = {0};
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = doltliteParseRecordStrict(pVal, nVal, &info);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &info);
     if( rc==SQLITE_OK && info.nField<2 ) rc = SQLITE_CORRUPT;
     if( rc==SQLITE_OK ){
       rc = DOLTLITE_GROW_ARRAY(&a, &nAlloc, n + 1, 16);
@@ -1413,8 +1414,16 @@ static int mergePass1MergeOursEntry(MergeCatalogCtx *c, int iOurs){
     return mergePass1OursModifyTheirsDelete(c, iOurs, zName,
         zSchemaMergeName, zSchemaConflictTable, ancEntry);
   }
-  return mergePass1BothSides(c, iOurs, zName, zLogicalName,
-      zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry);
+  {
+    MergeDefaultsExpand expand;
+    rc = mergeDefaultsExpandSides(c, iOurs, zName, ancEntry, theirsEntry,
+                                  &expand);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = mergePass1BothSides(c, iOurs, zName, zLogicalName,
+        zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry);
+    mergeDefaultsRestoreSides(c, iOurs, ancEntry, theirsEntry, &expand);
+    return rc;
+  }
 }
 
 static int mergePass1TheirsModifyDelete(MergeCatalogCtx *c){
@@ -1432,8 +1441,8 @@ static int mergePass1TheirsModifyDelete(MergeCatalogCtx *c){
       pAncEntry = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zObject);
       pOurEntry = doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, zObject);
       if( !pOurEntry ){
-        struct TableEntry *pByNo = doltliteFindTableByNumber(
-            c->aOurs, c->nOurs, c->aTheirs[i].iTable);
+        struct TableEntry *pByNo = doltliteFindSameObject(
+            c->aOurs, c->nOurs, &c->aTheirs[i]);
         if( pByNo && !pByNo->zName ) pByNo = 0;
         if( pByNo && pByNo->zName
          && doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, pByNo->zName)
@@ -1553,8 +1562,8 @@ static int mergePass1CollectDualRename(
     struct TableEntry *pTheirs;
     const char **azNew;
     if( c->aAnc[i].iTable<=1 || !c->aAnc[i].zName ) continue;
-    pOurs = doltliteFindTableByNumber(c->aOurs, c->nOurs, c->aAnc[i].iTable);
-    pTheirs = doltliteFindTableByNumber(c->aTheirs, c->nTheirs, c->aAnc[i].iTable);
+    pOurs = doltliteFindSameObject(c->aOurs, c->nOurs, &c->aAnc[i]);
+    pTheirs = doltliteFindSameObject(c->aTheirs, c->nTheirs, &c->aAnc[i]);
     if( !pOurs || !pTheirs || !pOurs->zName || !pTheirs->zName ) continue;
     if( sqlite3_stricmp(pOurs->zName, c->aAnc[i].zName)==0 ) continue;
     if( sqlite3_stricmp(pTheirs->zName, c->aAnc[i].zName)==0 ) continue;

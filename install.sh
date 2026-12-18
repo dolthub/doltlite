@@ -62,6 +62,7 @@ VERSION_NUM="${VERSION#v}"
 PREFIX="$(dirname "${INSTALL_DIR}")"
 INCLUDE_DIR="${PREFIX}/include"
 LIB_DIR="${PREFIX}/lib"
+LIBEXEC_DIR="${PREFIX}/libexec/doltlite"
 
 # Fail fast with a helpful message if the user forgot sudo. /usr/local is
 # root-owned on most systems.
@@ -75,7 +76,7 @@ can_write() {
   [ -w "$d" ]
 }
 if [ "$(id -u)" -ne 0 ]; then
-  for d in "$INSTALL_DIR" "$INCLUDE_DIR" "$LIB_DIR"; do
+  for d in "$INSTALL_DIR" "$INCLUDE_DIR" "$LIB_DIR" "$LIBEXEC_DIR"; do
     if ! can_write "$d"; then
       cat >&2 <<EOF
 doltlite: ${d} is not writable as $(id -un). Re-run with sudo:
@@ -117,7 +118,7 @@ LIB_SRC_DIR="${TMP_DIR}/doltlite-lib-${TARGET}-${VERSION_NUM}"
 
 mkdir -p "${INSTALL_DIR}" "${INCLUDE_DIR}" "${LIB_DIR}"
 
-for bin in doltlite doltlite-remotesrv; do
+for bin in doltlite doltlite-remotesrv doltlite-migrate; do
   src="${TOOLS_DIR}/${bin}"
   [ -f "$src" ] || continue
   install -m 0755 "$src" "${INSTALL_DIR}/${bin}"
@@ -139,6 +140,11 @@ fi
 if [ -f "${LIB_SRC_DIR}/libdoltlite${SHARED_EXT}" ]; then
   install -m 0755 "${LIB_SRC_DIR}/libdoltlite${SHARED_EXT}" "${LIB_DIR}/libdoltlite${SHARED_EXT}"
   echo "Installed ${LIB_DIR}/libdoltlite${SHARED_EXT}"
+fi
+if [ -f "${TOOLS_DIR}/libdoltlite-v12${SHARED_EXT}" ]; then
+  mkdir -p "${LIBEXEC_DIR}"
+  install -m 0755 "${TOOLS_DIR}/libdoltlite-v12${SHARED_EXT}" "${LIBEXEC_DIR}/libdoltlite-v12${SHARED_EXT}"
+  echo "Installed ${LIBEXEC_DIR}/libdoltlite-v12${SHARED_EXT}"
 fi
 
 cat <<EOF

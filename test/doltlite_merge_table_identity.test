@@ -55,8 +55,11 @@ foreach tables {ordinary system same-rows} {
       SELECT dolt_checkout('main');
     }
     set prefix merge-table-identity-$tables-$operation
+    # A table's number follows its name, so only a same-named replacement
+    # takes the old table's number.
     do_test $prefix.reused-root {
-      expr {[db one "SELECT rootpage FROM sqlite_schema WHERE name='$other'"] == $oldRoot}
+      expr {([db one "SELECT rootpage FROM sqlite_schema WHERE name='$other'"] == $oldRoot)
+            == ($other eq $old)}
     } 1
     set head [db one {SELECT dolt_hashof('HEAD')}]
     set staged [db one {SELECT dolt_hashof_db('STAGED')}]

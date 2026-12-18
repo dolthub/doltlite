@@ -29,5 +29,13 @@ contents:
     dst: /usr/bin/doltlite-remotesrv
     file_info:
       mode: 0755
+  - src: build/doltlite-migrate
+    dst: /usr/bin/doltlite-migrate
+    file_info:
+      mode: 0755
+  - src: build/libdoltlite-v12.so
+    dst: /usr/libexec/doltlite/libdoltlite-v12.so
+    file_info:
+      mode: 0755
   - src: LICENSE.md
     dst: /usr/share/doc/doltlite/copyright

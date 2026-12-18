@@ -1,0 +1,283 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+set testprefix doltlite-catalog-added-objects
+
+# A commit that only adds tables and indexes extends the committed catalog.
+# That is right only while the committed catalog is numbered from names; one
+# committed after an edit through writable_schema keeps the numbers it had.
+
+proc schema_rows {db} {
+  $db eval {SELECT rowid, type, name, tbl_name, rootpage FROM sqlite_schema ORDER BY rowid}
+}
+
+forcedelete want.db
+sqlite3 want want.db
+want eval {
+  CREATE TABLE base(id INTEGER PRIMARY KEY);
+  CREATE TABLE renamed(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+  CREATE TABLE later(id INTEGER PRIMARY KEY, u UNIQUE);
+  CREATE INDEX ilater ON later(u);
+}
+set want_rows [schema_rows want]
+want close
+
+reset_db
+sqlite3_db_config db DEFENSIVE 0
+do_test 1.0 {
+  db eval {
+    CREATE TABLE base(id INTEGER PRIMARY KEY);
+    CREATE TABLE tmp_name(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+    INSERT INTO tmp_name VALUES('a', 1);
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_schema SET name='renamed', tbl_name='renamed',
+      sql='CREATE TABLE renamed(k TEXT PRIMARY KEY, v) WITHOUT ROWID'
+      WHERE name='tmp_name';
+    UPDATE sqlite_schema SET name='sqlite_autoindex_renamed_1', tbl_name='renamed'
+      WHERE name='sqlite_autoindex_tmp_name_1';
+    PRAGMA writable_schema=RESET;
+  }
+  db eval {SELECT v FROM renamed}
+} 1
+do_test 1.1 {
+  db eval {
+    CREATE TABLE later(id INTEGER PRIMARY KEY, u UNIQUE);
+    CREATE INDEX ilater ON later(u);
+  }
+  schema_rows db
+} $want_rows
+do_test 1.2 {
+  db close
+  sqlite3 db test.db
+  list [schema_rows db] [db eval {SELECT v FROM renamed; PRAGMA integrity_check}]
+} [list $want_rows {1 ok}]
+
+# Objects added one statement at a time, by a connection that has already
+# committed a schema change, match the same objects added in one transaction.
+proc build {db txn} {
+  if {$txn} {$db eval BEGIN}
+  for {set i 0} {$i<40} {incr i} {
+    $db eval "CREATE TABLE t${i}(id INTEGER PRIMARY KEY, u UNIQUE, v);
+              CREATE INDEX i${i} ON t${i}(v);
+              INSERT INTO t${i} VALUES($i,$i,$i);"
+  }
+  $db eval {CREATE TABLE w(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID;
+            CREATE TABLE c AS SELECT * FROM t7;}
+  if {$txn} {$db eval COMMIT}
+}
+do_test 2.0 {
+  reset_db
+  build db 0
+  forcedelete want.db
+  sqlite3 want want.db
+  build want 1
+  set a [list [schema_rows db] [db one {SELECT dolt_hashof_db()}]]
+  set b [list [schema_rows want] [want one {SELECT dolt_hashof_db()}]]
+  want close
+  expr {$a eq $b}
+} 1
+do_execsql_test 2.1 {
+  SELECT v FROM t39 INDEXED BY i39 WHERE v=39;
+  SELECT u FROM t39 WHERE u=39;
+  SELECT v FROM c;
+  PRAGMA integrity_check;
+} {39 39 7 ok}
+
+# The connection that added an object goes on with the catalog it holds, the
+# object under its committed number: running statements, cached statements
+# and a second connection all see the same schema.
+do_test 3.0 {
+  reset_db
+  db eval {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, v);
+    INSERT INTO a VALUES(1,'one'),(2,'two'),(3,'three');
+  }
+  set got {}
+  db eval {SELECT id, v FROM a ORDER BY id} {
+    db eval "CREATE TABLE made${id}(k TEXT PRIMARY KEY, x UNIQUE) WITHOUT ROWID;
+             CREATE INDEX imade${id} ON made${id}(x);
+             INSERT INTO made${id} VALUES('$v', $id);"
+    lappend got $id $v [db one {SELECT count(*) FROM a}]
+  }
+  set got
+} {1 one 3 2 two 3 3 three 3}
+do_execsql_test 3.1 {
+  SELECT k, x FROM made2;
+  SELECT k FROM made3 INDEXED BY imade3 WHERE x=3;
+  SELECT k FROM made1 WHERE x=1;
+  PRAGMA integrity_check;
+} {two 2 three one ok}
+do_test 3.2 {
+  sqlite3 db2 test.db
+  list [expr {[db one {PRAGMA schema_version}]==[db2 one {PRAGMA schema_version}]}] \
+       [expr {[schema_rows db] eq [schema_rows db2]}] \
+       [db2 eval {SELECT k FROM made3 INDEXED BY imade3 WHERE x=3}]
+} {1 1 three}
+do_test 3.3 {
+  db eval {
+    CREATE TABLE q(a, b);
+    ALTER TABLE q ADD COLUMN c DEFAULT 5;
+    INSERT INTO q(a, b) VALUES(1, 2);
+  }
+  list [db eval {SELECT * FROM q}] [db2 eval {SELECT * FROM q}] \
+       [db one {SELECT sql FROM sqlite_schema WHERE name='q'}]
+} {{1 2 5} {1 2 5} {CREATE TABLE q(a, b, c DEFAULT 5)}}
+do_test 3.4 {
+  db eval {
+    BEGIN;
+    CREATE TABLE s1(x);
+    SAVEPOINT p;
+    CREATE TABLE s2(x);
+    ROLLBACK TO p;
+    CREATE TABLE s3(x UNIQUE);
+    INSERT INTO s3 VALUES(3);
+    COMMIT;
+  }
+  list [db eval {SELECT name FROM sqlite_schema WHERE name GLOB 's[0-9]' ORDER BY 1}] \
+       [db2 eval {SELECT x FROM s3 WHERE x=3}] \
+       [expr {[schema_rows db] eq [schema_rows db2]}]
+} {{s1 s3} 3 1}
+do_test 3.5 {
+  forcedelete aux.db
+  db eval {
+    ATTACH 'aux.db' AS aux;
+    CREATE TABLE aux.other(x);
+    CREATE TABLE main.withaux(x PRIMARY KEY);
+    INSERT INTO withaux VALUES('m');
+    INSERT INTO other VALUES('o');
+  }
+  list [db eval {SELECT x FROM withaux; SELECT x FROM other}] \
+       [db2 eval {SELECT x FROM withaux}] \
+       [expr {[db eval {SELECT rootpage FROM main.sqlite_schema ORDER BY name}]
+              eq [db2 eval {SELECT rootpage FROM sqlite_schema ORDER BY name}]}] \
+       [db eval {PRAGMA main.integrity_check}]
+} {{m o} m 1 ok}
+db2 close
+
+# A root left without a table by a schema edited through writable_schema is
+# described anew by a later commit that changes no schema. The catalog in
+# memory is then not the record, and the next CREATE TABLE loads the record.
+do_test 4.0 {
+  reset_db
+  sqlite3_db_config db DEFENSIVE 0
+  db eval {
+    CREATE TABLE t1(a INT, b TEXT);
+    CREATE TABLE t1nn(a INT NOT NULL);
+    CREATE TABLE t2(a, b);
+    INSERT INTO t1 VALUES(1, 'one');
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_schema SET rootpage=(SELECT rootpage FROM sqlite_schema WHERE name='t1');
+  }
+  db close
+  sqlite3 db test.db
+  db eval {
+    DROP TABLE IF EXISTS t2;
+    CREATE TABLE t2(a INT, b ANY);
+    INSERT INTO t2 VALUES(1, 2), (3, 'four');
+    CREATE TABLE t1(id ANY PRIMARY KEY, x TEXT);
+    INSERT INTO t1 VALUES('k', 'v');
+  }
+  db eval {SELECT name FROM sqlite_schema ORDER BY name; SELECT * FROM t2; SELECT * FROM t1}
+} {sqlite_autoindex_t1_1 t1 t1nn t2 1 2 3 four k v}
+do_test 4.1 {
+  db close
+  sqlite3 db test.db
+  db eval {SELECT * FROM t2; SELECT * FROM t1; PRAGMA integrity_check}
+} {1 2 3 four k v ok}
+
+# Rolling back to a savepoint taken before a table was created rebuilds the
+# catalog, which has to come back with the identities its tables had.
+do_test 5.0 {
+  reset_db
+  db eval {
+    CREATE TABLE t1(x PRIMARY KEY, y);
+    CREATE TABLE z(x PRIMARY KEY);
+    INSERT INTO t1 VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'one');
+    ALTER TABLE t1 RENAME TO t2;
+    SELECT dolt_commit('-Am', 'renamed');
+    BEGIN;
+    SAVEPOINT s;
+    CREATE TABLE b(x);
+    ROLLBACK TO s;
+    DROP TABLE z;
+    COMMIT;
+    SELECT dolt_commit('-Am', 'dropped');
+  }
+  db eval {
+    SELECT from_table_name, to_table_name, diff_type
+      FROM dolt_diff_summary('HEAD~2', 'HEAD') ORDER BY 1
+  }
+} {t1 t2 renamed z {} dropped}
+do_test 5.1 {
+  db eval {
+    BEGIN;
+    SAVEPOINT s;
+    CREATE TABLE b(x);
+    ROLLBACK TO s;
+    CREATE TABLE c(x);
+    COMMIT;
+    ALTER TABLE t2 RENAME TO t3;
+    SELECT from_table_name, to_table_name, diff_type
+      FROM dolt_diff_summary('HEAD', 'WORKING') ORDER BY 2
+  }
+} {{} c added t2 t3 renamed}
+
+# A statement left reading a table across the commit that created it is
+# counted against the number the table took at that commit.
+do_test 6.0 {
+  reset_db
+  db eval {
+    CREATE TABLE base(x);
+    BEGIN;
+    CREATE TABLE fresh(a INTEGER PRIMARY KEY, b);
+    INSERT INTO fresh VALUES(1, 'a'), (2, 'b'), (3, 'c');
+  }
+  set got {}
+  db eval {SELECT a, b FROM fresh ORDER BY a} {
+    lappend got $a $b
+    if {$a==1} {
+      db eval {COMMIT}
+      db eval {UPDATE fresh SET b='z' WHERE a=3}
+      db eval {DELETE FROM fresh WHERE a=2}
+    }
+  }
+  list $got [db eval {SELECT a, b FROM fresh ORDER BY a; PRAGMA integrity_check}]
+} {{1 a 3 z} {1 a 3 z ok}}
+
+# Each branch made a table under one name and ours has renamed its own. The
+# merge holds both, and they are told apart afterwards.
+do_test 7.0 {
+  reset_db
+  db eval {
+    CREATE TABLE seed(x PRIMARY KEY);
+    SELECT dolt_commit('-Am', 'seed');
+    SELECT dolt_branch('b');
+    CREATE TABLE t1(x PRIMARY KEY, y);
+    INSERT INTO t1 VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'ours');
+    ALTER TABLE t1 RENAME TO t2;
+    SELECT dolt_commit('-Am', 'ours renamed');
+    SELECT dolt_checkout('b');
+    CREATE TABLE t1(x PRIMARY KEY, y);
+    INSERT INTO t1 VALUES(5, 5);
+    SELECT dolt_commit('-Am', 'theirs');
+    SELECT dolt_checkout('main');
+    SELECT dolt_merge('b');
+    ALTER TABLE t1 RENAME TO t9;
+  }
+  db eval {
+    SELECT from_table_name, to_table_name, diff_type
+      FROM dolt_diff_summary('HEAD', 'WORKING')
+  }
+} {t1 t9 renamed}
+do_test 7.1 {
+  db eval {
+    SELECT dolt_commit('-Am', 'first rename');
+    ALTER TABLE t2 RENAME TO t8;
+    SELECT from_table_name, to_table_name, diff_type
+      FROM dolt_diff_summary('HEAD', 'WORKING')
+  }
+} {/t2 t8 renamed$/}
+
+finish_test

@@ -179,7 +179,7 @@ static int rebaseOrderReplayCommits(
     p = &aAll[nAll++];
     memset(p, 0, sizeof(*p));
     p->hash = cur;
-    p->timestamp = c.timestamp;
+    p->timestamp = c.timestamp*1000 + c.iMillis;
     p->height = -1;
     nParents = doltliteCommitParentCount(&c);
     if( nParents>DOLTLITE_MAX_PARENTS ) nParents = DOLTLITE_MAX_PARENTS;
@@ -761,7 +761,7 @@ int rebaseStripPlanFromCatalog(
     rc = doltliteSerializeCatalogEntries(db, aStaged, nStaged, &buf, &nBuf);
   }
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(cs, buf, nBuf, pCat);
+    rc = chunkStorePutCatalog(cs, buf, nBuf, pCat);
   }
   sqlite3_free(buf);
   doltliteFreeCatalog(aWorking, nWorking);

@@ -116,6 +116,9 @@ static void setFailure(int failAt){
 }
 
 #ifndef _WIN32
+/* Sent with every request when set. */
+static const char *zExtraHeader = "X-Doltlite-Format-Version: 13\r\n";
+
 static int httpExchangeStatus(int port, const char *zMethod, const char *zPath){
   int fd;
   struct sockaddr_in sa;
@@ -134,8 +137,8 @@ static int httpExchangeStatus(int port, const char *zMethod, const char *zPath){
     return -1;
   }
   nReq = snprintf(zReq, sizeof(zReq),
-                  "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
-                  zMethod, zPath);
+                  "%s %s HTTP/1.1\r\nHost: localhost\r\n%sContent-Length: 0\r\n\r\n",
+                  zMethod, zPath, zExtraHeader);
   while( nSent<nReq ){
     ssize_t w = send(fd, zReq + nSent, (size_t)(nReq - nSent), 0);
     if( w<=0 ) break;
@@ -516,6 +519,16 @@ int main(void){
         check("canonical_app_db_creates_one_cache_entry",
               doltliteRemoteSrvDbCacheCountForTest(pSrv)==1);
 
+        zExtraHeader = "X-Doltlite-Format-Version: 12\r\n";
+        check("other_format_version_refused_426",
+              httpExchangeStatus(port, "GET", "/app.db/root")==426);
+        zExtraHeader = "";
+        check("no_format_version_refused_426",
+              httpExchangeStatus(port, "GET", "/app.db/root")==426);
+        zExtraHeader = "X-Doltlite-Format-Version: 13\r\n";
+        check("same_format_version_200",
+              httpExchangeStatus(port, "GET", "/app.db/root")==200);
+
         /* Split-write pending connections exercise both i < nPending (swap)
         ** and i == nPending (skip self-assignment) in serverLoop() (#6503). */
         {
@@ -523,7 +536,9 @@ int main(void){
           int fd2 = httpConnectSendPartial(port, "GET /app.db/root ");
           check("split_pending_connects_ok", fd1>=0 && fd2>=0);
           if( fd1>=0 && fd2>=0 ){
-            const char *zTail = "HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+            const char *zTail = "HTTP/1.1\r\nHost: localhost\r\n"
+                                "X-Doltlite-Format-Version: 13\r\n"
+                                "Content-Length: 0\r\n\r\n";
             usleep(20000);
             check("split_pending_first_200",
                   httpFinishAndReadStatus(fd1, zTail)==200);

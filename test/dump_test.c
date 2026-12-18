@@ -681,62 +681,6 @@ static void materializedAuthorization(void){
 }
 #endif
 
-static void legacyMeta(void){
-  sqlite3 *db=0;
-  int version;
-  sqlite3_open(":memory:",&db);
-  for(version=CATALOG_FORMAT_V3; version<=CATALOG_FORMAT_V5; version++){
-    unsigned char bytes[13]={0};
-    unsigned char *out=0;
-    ProllyHash hash;
-    u32 user=99,app=99;
-    int n, rc;
-    bytes[0]=version;
-    if( version==CATALOG_FORMAT_V5 ){bytes[5]=17; bytes[9]=42;}
-    check("legacy catalog stored",chunkStorePut(doltliteGetChunkStore(db),bytes,
-        version==CATALOG_FORMAT_V5 ? 13 : 5,&hash)==SQLITE_OK);
-    check("legacy meta reader",doltliteCatalogReadMeta(db,&hash,&user,&app)==SQLITE_OK);
-    check("legacy absent metadata",user==(version==CATALOG_FORMAT_V5 ? 17 : 0)
-        && app==(version==CATALOG_FORMAT_V5 ? 42 : 0));
-    rc=doltliteSerializeCatalogEntriesFromCatalog(db,0,0,&hash,&out,&n);
-    check("legacy branch catalog serializes",rc==SQLITE_OK && n>=13);
-    if( rc==SQLITE_OK && n>=13 ){
-      check("legacy metadata preserved",prollyBtreeGetU32LE(out+5)==user
-          && prollyBtreeGetU32LE(out+9)==app);
-    }
-    sqlite3_free(out);
-  }
-  {
-    unsigned char *current=0, *legacy=0, *out=0;
-    ProllyHash hash;
-    int n=0, nOut=0, rc;
-    check("nonempty legacy setup",dlExecSql(db,"CREATE TABLE legacy(id INT PRIMARY KEY);"
-        "INSERT INTO legacy VALUES(1)")==SQLITE_OK);
-    rc=doltliteFlushAndSerializeCatalog(db,&current,&n);
-    check("current catalog serialized",rc==SQLITE_OK && n>13);
-    if( rc==SQLITE_OK && n>13 ){
-      legacy=sqlite3_malloc(n-8);
-      check("legacy allocation",legacy!=0);
-      if( legacy ){
-        memcpy(legacy,current,5); legacy[0]=CATALOG_FORMAT_V4;
-        memcpy(legacy+5,current+13,n-13);
-        rc=chunkStorePut(doltliteGetChunkStore(db),legacy,n-8,&hash);
-        check("nonempty legacy stored",rc==SQLITE_OK);
-        if( rc==SQLITE_OK ){
-          rc=doltliteSerializeCatalogEntriesFromCatalog(db,0,0,&hash,&out,&nOut);
-          check("nonempty legacy reserialized",rc==SQLITE_OK && nOut>=13);
-          if( rc==SQLITE_OK && nOut>=13 ){
-            check("nonempty legacy has no user metadata",
-                prollyBtreeGetU32LE(out+5)==0 && prollyBtreeGetU32LE(out+9)==0);
-          }
-        }
-      }
-    }
-    sqlite3_free(current); sqlite3_free(legacy); sqlite3_free(out);
-  }
-  sqlite3_close(db);
-}
-
 static void existingFiles(void){
   sqlite3 *db = 0;
   const char *formats[] = {"sql", "sqlite"};
@@ -809,7 +753,7 @@ static void commentsDisabled(void){
 }
 
 int main(void){
-  statistics(); danglingSchema(); danglingApplications(); existingFiles(); memoryDestinations(); values(); virtualTables(); destinationScope(); constraintStreams(); lateCancellation(); failures(); snapshot(); movingSnapshots(); legacyMeta(); commentsDisabled();
+  statistics(); danglingSchema(); danglingApplications(); existingFiles(); memoryDestinations(); values(); virtualTables(); destinationScope(); constraintStreams(); lateCancellation(); failures(); snapshot(); movingSnapshots(); commentsDisabled();
 #ifndef SQLITE_OMIT_AUTHORIZATION
   authorization();
   materializedAuthorization();

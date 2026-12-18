@@ -21,11 +21,37 @@ class Doltlite < Formula
 
   uses_from_macos "zlib"
 
+  # Frozen v12 reader library for `doltlite-migrate` (v12 -> v13+).
+  # Installed into libexec/doltlite/ so it stays off the system loader path.
+  on_macos do
+    on_arm do
+      resource "libdoltlite-v12" do
+        url "https://github.com/dolthub/doltlite/releases/download/v0.51.20/doltlite-lib-osx-arm64-0.51.20.zip"
+        sha256 "4d53a506b4bc09322c0289152b976e752dbf006b344915bc33346b62c1edb553"
+      end
+    end
+  end
+
+  on_linux do
+    on_intel do
+      resource "libdoltlite-v12" do
+        url "https://github.com/dolthub/doltlite/releases/download/v0.51.20/doltlite-lib-linux-x64-0.51.20.zip"
+        sha256 "2304826ed93276f5e2e149f5f92a21c53e943f0c565e3bfa147edf89a44a"
+      end
+    end
+    on_arm do
+      resource "libdoltlite-v12" do
+        url "https://github.com/dolthub/doltlite/releases/download/v0.51.20/doltlite-lib-linux-arm64-0.51.20.zip"
+        sha256 "02f08713a333dde128e90deb7f96f0037f2af3c68abe374e9614a8e6f6388b25"
+      end
+    end
+  end
+
   def install
     mkdir "build" do
       system "../configure"
-      system "make", "doltlite", "doltlite-remotesrv", "doltlite-lib"
-      bin.install "doltlite", "doltlite-remotesrv"
+      system "make", "doltlite", "doltlite-remotesrv", "doltlite-migrate", "doltlite-lib"
+      bin.install "doltlite", "doltlite-remotesrv", "doltlite-migrate"
       # Install the embedding header as doltlite.h only. We do NOT
       # ship sqlite3.h: spoofing the canonical SQLite header path
       # collides with the system's sqlite3 packages on the same
@@ -42,11 +68,25 @@ class Doltlite < Formula
         lib.install_symlink "libdoltlite.so.0" => "libdoltlite.so"
       end
     end
+
+    if resources.any? { |r| r.name == "libdoltlite-v12" }
+      resource("libdoltlite-v12").stage do
+        lib_ext = OS.mac? ? "dylib" : "so"
+        src = Dir["**/libdoltlite.#{lib_ext}"].first
+        dst = libexec/"doltlite/libdoltlite-v12.#{lib_ext}"
+        (libexec/"doltlite").install src => "libdoltlite-v12.#{lib_ext}"
+        if OS.mac?
+          system "install_name_tool", "-id", "libdoltlite-v12.dylib", dst
+          system "codesign", "-s", "-", "--force", dst
+        end
+      end
+    end
   end
 
   test do
     assert_match version.to_s,
                  shell_output("#{bin}/doltlite :memory: 'SELECT dolt_version();'")
+    assert_match "--old-lib", shell_output("#{bin}/doltlite-migrate --help")
     (testpath/"hello.c").write <<~EOS
       #include <stdio.h>
       #include "doltlite.h"

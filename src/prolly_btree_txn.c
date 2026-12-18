@@ -476,9 +476,14 @@ int commitPhaseTwoStageCatalog(
   rc = serializeCatalogForCommit(p, ppCatData, pnCatData);
   pBt->inCatalogSerialize = 0;
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(pBt->pStore, *ppCatData, *pnCatData, pCatHash);
+    rc = chunkStorePutCatalog(pBt->pStore, *ppCatData, *pnCatData, pCatHash);
   }
   if( rc!=SQLITE_OK ) return rc;
+  if( p->eCatalogSerialize==1
+   || (p->eCatalogSerialize==0
+       && prollyHashCompare(&p->canonCatalogHash, &p->committedCatalogHash)==0) ){
+    p->canonCatalogHash = *pCatHash;
+  }
   zBr = p->zBranch ? p->zBranch : "main";
   btreeSessionWorkingSetState(p, pCatHash, &p->headCommit, &ws);
   rc = btreeStoreWorkingSetState(pBt->pStore, zBr, &ws);
@@ -494,11 +499,13 @@ int commitPhaseTwoPrepSchemaReload(
 ){
   BtCursor *pC;
   int rc;
-  memcpy(pReload->aMeta, p->aMeta, sizeof(pReload->aMeta));
-  rc = deserializeCatalog(pReload, catData, nCatData);
-  if( rc!=SQLITE_OK ){
-    catFree(&pReload->cat);
-    return rc;
+  if( catData ){
+    memcpy(pReload->aMeta, p->aMeta, sizeof(pReload->aMeta));
+    rc = deserializeCatalog(pReload, catData, nCatData);
+    if( rc!=SQLITE_OK ){
+      catFree(&pReload->cat);
+      return rc;
+    }
   }
   for(pC = pBt->pCursor; pC; pC = pC->pNext){
     if( pC->pBtree==p ){
@@ -527,7 +534,7 @@ static void commitPhaseTwoRemapReaders(Btree *p, Btree *pReload){
         if( pOp->opcode!=OP_OpenRead && pOp->opcode!=OP_ReopenIdx ) continue;
         if( pV->db->aDb[pOp->p3].pBt!=p ) continue;
         pTE = findTable(p, (Pgno)pOp->p2);
-        if( pTE && findTable(pReload, pTE->iCommitTable) ){
+        if( pTE && (!pReload || findTable(pReload, pTE->iCommitTable)) ){
           pOp->p2 = (int)pTE->iCommitTable;
         }else{
           pV->expired = 1;
@@ -548,109 +555,14 @@ static void commitPhaseTwoRemapReaders(Btree *p, Btree *pReload){
     TableEntry *pTE;
     if( pC->pBtree!=p || pC->eState==CURSOR_FAULT ) continue;
     pTE = findTable(p, pC->pgnoRoot);
-    if( pTE && findTable(pReload, pTE->iCommitTable) ){
+    if( pTE && (!pReload || findTable(pReload, pTE->iCommitTable)) ){
       pC->pgnoRoot = pTE->iCommitTable;
     }else{
       faultBtreeCursor(pC, SQLITE_ABORT, 0, 0);
     }
   }
 }
-/* Remap main's in-memory Schema tnums in place across canonical DDL commits
-** instead of discarding and reparsing sqlite_master; fall back on any hazard. */
-static int commitPhaseTwoRemapSchemaInPlace(Btree *p, Btree *pReload){
-  sqlite3 *db = p->db;
-  Schema *pSchema;
-  HashElem *pElem;
-  u8 aSeen[256];
-  int nMatched = 0, nReloadRoots = 0, i;
-  if( !db || db->nDb!=2 || db->aDb[0].pBt!=p
-   || (pSchema = db->aDb[0].pSchema)==0
-   || db->nSchemaLock!=0 || db->bPendingSchemaReset!=0 || db->init.busy!=0
-   || db->pVcCommand!=0 || db->pDisconnect!=0 || p->bTxnCheckout
-   || p->bJoinedPublish || p->bCommandTxn
-   || (db->flags & (SQLITE_WriteSchema|SQLITE_ResetDatabase))!=0
-   || !DbHasProperty(db, 0, DB_SchemaLoaded)
-   || DbHasProperty(db, 0, DB_ResetWanted)
-   || pSchema->schema_cookie!=(int)p->aMeta[BTREE_SCHEMA_VERSION]
-   || pSchema->file_format!=(u8)pReload->aMeta[BTREE_FILE_FORMAT]
-   || pSchema->enc!=(u8)pReload->aMeta[BTREE_TEXT_ENCODING]
-   || pReload->cat.n>(int)sizeof(aSeen) ){
-    return 0;
-  }
-  memset(aSeen, 0, (size_t)pReload->cat.n);
-  for(i=0; i<pReload->cat.n; i++){
-    if( pReload->cat.a[i].iTable>=2 ) nReloadRoots++;
-  }
-  for(pElem=sqliteHashFirst(&pSchema->tblHash); pElem; pElem=sqliteHashNext(pElem)){
-    Table *pTab = (Table*)sqliteHashData(pElem);
-    TableEntry *pOld, *pNew;
-    Index *pIdx;
-    int idx;
-    if( IsVirtual(pTab) ) return 0;
-    if( IsView(pTab) ){ if( pTab->tnum!=0 ) return 0; continue; }
-    if( pTab->tnum==1 && sqlite3_stricmp(pTab->zName, "sqlite_master")==0 ) continue;
-    if( pTab->tnum<2 || (pOld = findTable(p, pTab->tnum))==0
-     || pOld->iCommitTable<2 || pOld->iRenameTable==(Pgno)0xffffffffU
-     || (pNew = findTable(pReload, pOld->iCommitTable))==0 ){
-      return 0;
-    }
-    idx = (int)(pNew - pReload->cat.a);
-    if( aSeen[idx] ) return 0;
-    aSeen[idx] = 1; nMatched++;
-    for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
-      if( sqlite3HashFind(&pSchema->idxHash, pIdx->zName)!=pIdx ) return 0;
-    }
-  }
-  for(pElem=sqliteHashFirst(&pSchema->idxHash); pElem; pElem=sqliteHashNext(pElem)){
-    Index *pIdx = (Index*)sqliteHashData(pElem);
-    TableEntry *pOld, *pNew;
-    int idx;
-    if( pIdx->tnum<2 || (pOld = findTable(p, pIdx->tnum))==0
-     || pOld->iCommitTable<2 || (pNew = findTable(pReload, pOld->iCommitTable))==0 ){
-      return 0;
-    }
-    idx = (int)(pNew - pReload->cat.a);
-    if( pIdx->pTable && !HasRowid(pIdx->pTable) && IsPrimaryKeyIndex(pIdx) ){
-      if( pIdx->tnum!=pIdx->pTable->tnum || !aSeen[idx] ) return 0;
-    }else{
-      if( aSeen[idx] ) return 0;
-      aSeen[idx] = 1; nMatched++;
-    }
-  }
-  if( nMatched!=nReloadRoots ) return 0;
-  for(pElem=sqliteHashFirst(&pSchema->idxHash); pElem; pElem=sqliteHashNext(pElem)){
-    Index *pIdx = (Index*)sqliteHashData(pElem);
-    pIdx->tnum = findTable(p, pIdx->tnum)->iCommitTable;
-  }
-  for(pElem=sqliteHashFirst(&pSchema->tblHash); pElem; pElem=sqliteHashNext(pElem)){
-    Table *pTab = (Table*)sqliteHashData(pElem);
-    if( IsOrdinaryTable(pTab) && pTab->tnum>=2 ){
-      TableEntry *pOld = findTable(p, pTab->tnum);
-      pTab->tnum = pOld->iCommitTable;
-      if( pOld->iRenameTable ) pTab->u.tab.addColOffset = (int)pOld->iRenameTable;
-    }
-  }
-  pSchema->schema_cookie = (int)pReload->aMeta[BTREE_SCHEMA_VERSION];
-  pSchema->iGeneration++;
-  db->mDbFlags &= ~(DBFLAG_SchemaChange|DBFLAG_SchemaKnownOk);
-  return 1;
-}
-void commitPhaseTwoAdoptReloadedCatalog(Btree *p, Btree *pReload, int *pbHaveReload){
-  int bRemappedSchema = 0;
-  u64 aNewTrusted[BTREE_TRUSTED_CLEAN_WORDS];
-  if( p->db ) sqlite3ExpirePreparedStatements(p->db, 1);
-  if( *pbHaveReload ){
-    btreeRemapTrustedCleanForReload(p, pReload, aNewTrusted);
-    commitPhaseTwoRemapReaders(p, pReload);
-    if( p->db ) bRemappedSchema = commitPhaseTwoRemapSchemaInPlace(p, pReload);
-    btreeFreeCatalogTables(p);
-    p->cat = pReload->cat;
-    memcpy(p->aTrustedClean, aNewTrusted, sizeof(p->aTrustedClean));
-    memcpy(p->aMeta, pReload->aMeta, sizeof(p->aMeta));
-    p->committedAMeta[BTREE_SCHEMA_VERSION] = p->aMeta[BTREE_SCHEMA_VERSION];
-    memset(&pReload->cat, 0, sizeof(pReload->cat));
-    *pbHaveReload = 0;
-  }
+static void commitPhaseTwoRefreshSchema(Btree *p, int bRemappedSchema){
   if( p->db ){
     if( !bRemappedSchema ){
       doltliteResetSchemasPreserveExpiry(p->db);
@@ -663,6 +575,61 @@ void commitPhaseTwoAdoptReloadedCatalog(Btree *p, Btree *pReload, int *pbHaveRel
   }else{
     invalidateSchema(p);
   }
+}
+void commitPhaseTwoAdoptReloadedCatalog(Btree *p, Btree *pReload, int *pbHaveReload){
+  int bRemappedSchema = 0;
+  Pgno aNewTrusted[BTREE_TRUSTED_CLEAN_MAX];
+  if( p->db ) sqlite3ExpirePreparedStatements(p->db, 1);
+  if( *pbHaveReload ){
+    btreeRemapTrustedCleanForReload(p, pReload, aNewTrusted);
+    commitPhaseTwoRemapReaders(p, pReload);
+    if( p->db ) bRemappedSchema = commitPhaseTwoRemapSchemaInPlace(p, pReload);
+    btreeFreeCatalogTables(p);
+    p->cat = pReload->cat;
+    memcpy(p->aTrustedClean, aNewTrusted, sizeof(p->aTrustedClean));
+    memcpy(p->aMeta, pReload->aMeta, sizeof(p->aMeta));
+    memcpy(p->committedAMeta, p->aMeta, sizeof(p->committedAMeta));
+    memset(&pReload->cat, 0, sizeof(pReload->cat));
+    *pbHaveReload = 0;
+  }
+  commitPhaseTwoRefreshSchema(p, bRemappedSchema);
+}
+/* What commitPhaseTwoAdoptReloadedCatalog does, for a record that only added
+** objects: every other entry and number is the one already in memory. */
+static void commitPhaseTwoAdoptAddedCatalog(
+  Btree *p, const u8 *pRec, int nRec, const ProllyHash *pHash
+){
+  Pgno aNewTrusted[BTREE_TRUSTED_CLEAN_MAX];
+  u32 aMeta[16];
+  u64 sum = p->catalogAddedCookieSum;
+  u32 cookie = p->bCatalogAddedCookieSum
+      ? catalogCookieOfSum(pRec, sum)
+      : catalogRecordCookie(pRec, nRec, pHash, &sum);
+  int bRemappedSchema;
+  sqlite3ExpirePreparedStatements(p->db, 1);
+  btreeRemapTrustedCleanForReload(p, 0, aNewTrusted);
+  commitPhaseTwoRemapReaders(p, 0);
+  bRemappedSchema = catalogAddedRemapSchema(p, cookie);
+  catalogAddedRenumber(p);
+  btreeDetachCatalogCursors(p);
+  p->catalogCookieSum = sum;
+  p->catalogCookieSumHash = *pHash;
+  memcpy(p->aTrustedClean, aNewTrusted, sizeof(p->aTrustedClean));
+  memset(aMeta, 0, sizeof(aMeta));
+  aMeta[BTREE_FILE_FORMAT] = 4;
+  aMeta[BTREE_TEXT_ENCODING] = SQLITE_UTF8;
+  aMeta[BTREE_DEFAULT_CACHE_SIZE] = p->aMeta[BTREE_DEFAULT_CACHE_SIZE];
+  aMeta[BTREE_INCR_VACUUM] = p->aMeta[BTREE_INCR_VACUUM];
+  aMeta[BTREE_USER_VERSION] = p->aMeta[BTREE_USER_VERSION];
+  aMeta[BTREE_APPLICATION_ID] = p->aMeta[BTREE_APPLICATION_ID];
+  aMeta[BTREE_SCHEMA_VERSION] = cookie;
+  aMeta[BTREE_LARGEST_ROOT_PAGE] = p->cat.iNextTable - 1;
+  memcpy(p->aMeta, aMeta, sizeof(p->aMeta));
+  memcpy(p->committedAMeta, p->aMeta, sizeof(p->committedAMeta));
+#ifdef DOLTLITE_PROLLY_CHECK
+  catalogAddedAdoptCheck(p, pRec, nRec, bRemappedSchema);
+#endif
+  commitPhaseTwoRefreshSchema(p, bRemappedSchema);
 }
 void commitPhaseTwoEndWriteTxn(Btree *p){
   /* Nested VC SQL must release its snapshot for later steps to refresh,
@@ -730,6 +697,7 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   Btree reloadBtree;
   int bReloadSchema = 0;
   int bHaveReloadCatalog = 0;
+  int bAdded = 0;
   memset(&reloadBtree, 0, sizeof(reloadBtree));
   if( p->bJoinedPublish ){
     return btreeCommitJoinedWrite(p, pBt);
@@ -761,13 +729,14 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   /* Schema commits adopt the canonical catalog (live == persisted). */
   bReloadSchema = p->bSchemaChangedTxn;
   if( bReloadSchema ){
+    bAdded = p->aCatalogAdded!=0;
     rc = commitPhaseTwoPrepSchemaReload(
-        p, pBt, catData, nCatData, &reloadBtree);
+        p, pBt, bAdded ? 0 : catData, nCatData, &reloadBtree);
     if( rc!=SQLITE_OK ){
       commitPhaseTwoAbort(p, pBt, &catData, 0, 0, rc);
       return rc;
     }
-    bHaveReloadCatalog = 1;
+    bHaveReloadCatalog = !bAdded;
   }
   /* Nested dolt_* statement commit: leave conflicted chunks pending. */
   if( !prollyHashIsEmpty(&p->vc.conflictsCatalogHash) ){
@@ -795,7 +764,9 @@ static SQLITE_NOINLINE int commitPhaseTwoWrite(Btree *p, BtShared *pBt){
   memcpy(p->committedAMeta, p->aMeta, sizeof(p->committedAMeta));
   btreeMarkWorkingStateChanged(p, 1);
   if( !btreeCommitKeepsTrustedClean(p) ) btreeClearTrustedClean(p);
-  if( bReloadSchema ){
+  if( bAdded ){
+    commitPhaseTwoAdoptAddedCatalog(p, catData, nCatData, &catHash);
+  }else if( bReloadSchema ){
     commitPhaseTwoAdoptReloadedCatalog(
         p, &reloadBtree, &bHaveReloadCatalog);
   }
@@ -882,25 +853,21 @@ int restoreFromCommitted(Btree *p){
                           &p->committedCatalogHash)==0 ){
       const u8 *q;
       int nTables = 0;
-      int iFormat = 0;
       int i;
-      if( catalogParseHeaderEx(p->pCatalogCache, p->nCatalogCache,
-                               &iFormat, &nTables, &q)
+      if( catalogParseHeader(p->pCatalogCache, p->nCatalogCache, &nTables, &q)
        && nTables==p->cat.n ){
         const u8 *pEnd = p->pCatalogCache + p->nCatalogCache;
         rc = SQLITE_OK;
         for(i=0; i<nTables; i++){
           CatalogRawEntry e;
           struct TableEntry *pTE;
-          if( !catalogReadEntry(&q, pEnd, iFormat, &e) ){
+          if( !catalogReadEntry(&q, pEnd, &e) ){
             rc = SQLITE_CORRUPT;
             break;
           }
-          pTE = &p->cat.a[i];
-          if( pTE->iTable!=(Pgno)e.iTable ){
-            rc = SQLITE_NOTFOUND;
-            break;
-          }
+          /* The record is in name order and the catalog in number order. */
+          pTE = catFind(&p->cat, (Pgno)e.iTable);
+          if( !pTE ){ rc = SQLITE_NOTFOUND; break; }
           tableEntryFreePending(pTE);
           pTE->flags = e.flags;
           memcpy(pTE->root.data, e.pRoot, PROLLY_HASH_SIZE);
@@ -913,7 +880,7 @@ int restoreFromCommitted(Btree *p){
       }
     }
     if( rc==SQLITE_NOTFOUND ){
-      rc = chunkStoreGet(p->pBt->pStore, &p->committedCatalogHash,
+      rc = chunkStoreGetCatalog(p->pBt->pStore, &p->committedCatalogHash,
                          &catData, &nCatData);
       if( rc!=SQLITE_OK ) return rc;
       rc = deserializeCatalog(p, catData, nCatData);
@@ -971,7 +938,10 @@ static int stageRolledBackSessionState(
     rc = serializeCatalog(p, &catData, &nCatData);
     pBt->inCatalogSerialize = 0;
     if( rc!=SQLITE_OK ) return rc;
-    prollyHashCompute(catData, nCatData, &catHash);
+    /* Stored here to learn its address. An unchanged catalog is chunks the
+    ** store already has, so the early return below leaves nothing behind. */
+    rc = chunkStorePutCatalog(pBt->pStore, catData, nCatData, &catHash);
+    if( rc!=SQLITE_OK ){ sqlite3_free(catData); return rc; }
   }
   btreeSessionWorkingSetState(p, &catHash, &p->headCommit, &ws);
   rc = btreeFillWorkingSetState(wsBuf, &ws);
@@ -987,7 +957,7 @@ static int stageRolledBackSessionState(
     return SQLITE_OK;
   }
   if( catData ){
-    rc = chunkStorePut(pBt->pStore, catData, nCatData, &catHash);
+    rc = chunkStorePutCatalog(pBt->pStore, catData, nCatData, &catHash);
     ws.catalog = catHash;
   }
   sqlite3_free(catData);

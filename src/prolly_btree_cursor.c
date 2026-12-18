@@ -17,9 +17,6 @@ u8 prollyComputeKeyInfoFlags(const KeyInfo *pKeyInfo){
     if( isDesc ){
       flags |= CUR_KI_HAS_DESC;
       flags &= (u8)~CUR_KI_ALL_BINARY_ASC;
-    }else if( i+1<nAll && pKeyInfo->aSortFlags
-           && (pKeyInfo->aSortFlags[i+1] & KEYINFO_ORDER_DESC)!=0 ){
-      flags |= CUR_KI_ASC_BEFORE_DESC;
     }
     if( pColl && !sqlite3IsBinary(pColl) ){
       flags &= (u8)~CUR_KI_ALL_BINARY_ASC;
@@ -48,7 +45,7 @@ void cacheCurrentTreeStoredPayloadNonIntKey(BtCursor *pCur){
   }else{
     prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
   }
-  if( nVal > 0 && nAvail==nVal ){
+  if( nVal > 0 && nAvail==nVal && pVal[0]!=0 ){
     pCur->pCachedPayload = (u8*)pVal;
     pCur->nCachedPayload = nVal;
     pCur->cachedPayloadOwned = 0;
@@ -144,16 +141,21 @@ static SQLITE_INLINE int prollyBtCursorNextFastIntLeaf(BtCursor *pCur){
   if( pLevel->idx>=pNode->nItems-1 ) return SQLITE_NOTFOUND;
   idx = ++pLevel->idx;
   if( pNode->nValuePrefix==0 && pNode->nDataPhys==pNode->nData ){
-    u32 off0 = prollyNodeOffset(pNode->pValOff, idx);
-    u32 off1 = prollyNodeOffset(pNode->pValOff, idx+1);
+    u32 off0 = prollyNodeOffset(pNode->pValOff, idx, PROLLY_OFFW(pNode->flags));
+    u32 off1 = prollyNodeOffset(pNode->pValOff, idx+1, PROLLY_OFFW(pNode->flags));
     int nVal = (int)(off1 - off0);
-    pCur->pCachedPayload = nVal>0 ? (u8*)(pNode->pValData + off0) : 0;
-    pCur->nCachedPayload = nVal;
+    if( nVal>0 && pNode->pValData[off0]!=0 ){
+      pCur->pCachedPayload = (u8*)(pNode->pValData + off0);
+      pCur->nCachedPayload = nVal;
+    }else{
+      pCur->pCachedPayload = 0;
+      pCur->nCachedPayload = 0;
+    }
   }else{
     const u8 *pVal;
     int nVal, nAvail;
     prollyNodeValueSpanInline(pNode, idx, &pVal, &nVal, &nAvail);
-    if( nVal>0 && nAvail==nVal ){
+    if( nVal>0 && nAvail==nVal && pVal[0]!=0 ){
       pCur->pCachedPayload = (u8*)pVal;
       pCur->nCachedPayload = nVal;
     }else{
@@ -189,16 +191,21 @@ static SQLITE_INLINE int prollyBtCursorNextFastBlobLeaf(BtCursor *pCur){
     pCur->nCachedPayload = 0;
   }else if( pNode->nValuePrefix==0 && pNode->nDataPhys==pNode->nData
          && (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)==0 ){
-    u32 off0 = prollyNodeOffset(pNode->pValOff, idx);
-    u32 off1 = prollyNodeOffset(pNode->pValOff, idx+1);
+    u32 off0 = prollyNodeOffset(pNode->pValOff, idx, PROLLY_OFFW(pNode->flags));
+    u32 off1 = prollyNodeOffset(pNode->pValOff, idx+1, PROLLY_OFFW(pNode->flags));
     int nVal = (int)(off1 - off0);
-    pCur->pCachedPayload = nVal>0 ? (u8*)(pNode->pValData + off0) : 0;
-    pCur->nCachedPayload = nVal;
+    if( nVal>0 && pNode->pValData[off0]!=0 ){
+      pCur->pCachedPayload = (u8*)(pNode->pValData + off0);
+      pCur->nCachedPayload = nVal;
+    }else{
+      pCur->pCachedPayload = 0;
+      pCur->nCachedPayload = 0;
+    }
   }else if( (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)==0 ){
     const u8 *pVal;
     int nVal, nAvail;
     prollyNodeValueSpanInline(pNode, idx, &pVal, &nVal, &nAvail);
-    if( nVal>0 && nAvail==nVal ){
+    if( nVal>0 && nAvail==nVal && pVal[0]!=0 ){
       pCur->pCachedPayload = (u8*)pVal;
       pCur->nCachedPayload = nVal;
     }else{
@@ -277,7 +284,10 @@ static SQLITE_INLINE int prollyBtCursorNextFastMergedLeaf(BtCursor *pCur){
     const u8 *pVal;
     int nVal, nAvail;
     prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-    if( nAvail!=nVal || (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)!=0 ) nVal = 0;
+    if( nAvail!=nVal || (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)!=0
+     || (nVal>0 && pVal[0]==0) ){
+      nVal = 0;
+    }
     pCur->pCachedPayload = nVal>0 ? (u8*)pVal : 0;
     pCur->nCachedPayload = nVal>0 ? nVal : 0;
   }

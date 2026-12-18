@@ -768,7 +768,12 @@ SRC += \
   $(TOP)/src/prolly_mutmap.h \
   $(TOP)/src/prolly_chunker.c \
   $(TOP)/src/prolly_chunker.h \
+  $(TOP)/src/prolly_overflow.c \
+  $(TOP)/src/prolly_overflow.h \
+  $(TOP)/src/prolly_addrmap.c \
+  $(TOP)/src/prolly_addrmap.h \
   $(TOP)/src/prolly_mutate.c \
+  $(TOP)/src/prolly_mutate_flush.c \
   $(TOP)/src/prolly_mutate.h \
   $(TOP)/src/prolly_diff.c \
   $(TOP)/src/prolly_diff.h \
@@ -782,6 +787,7 @@ SRC += \
   $(TOP)/src/prolly_btree_catalog.c \
   $(TOP)/src/prolly_btree_catalog_serialize.c \
   $(TOP)/src/prolly_btree_catalog_stage.c \
+  $(TOP)/src/prolly_btree_catalog_number.c \
   $(TOP)/src/prolly_btree_cursor.c \
   $(TOP)/src/prolly_btree_cursor_seek.c \
   $(TOP)/src/prolly_btree_cursor_payload.c \
@@ -1048,6 +1054,8 @@ HDR += \
    $(TOP)/src/prolly_cursor.h \
    $(TOP)/src/prolly_mutmap.h \
    $(TOP)/src/prolly_chunker.h \
+   $(TOP)/src/prolly_overflow.h \
+   $(TOP)/src/prolly_addrmap.h \
    $(TOP)/src/prolly_mutate.h \
    $(TOP)/src/prolly_diff.h \
    $(TOP)/src/prolly_three_way_diff.h \
@@ -1479,6 +1487,18 @@ chunk_wal.o:	$(TOP)/src/chunk_wal.c $(DEPS_OBJ_COMMON)
 chunk_refs.o:	$(TOP)/src/chunk_refs.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_refs.c
 
+chunk_recmap.o:	$(TOP)/src/chunk_recmap.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_recmap.c
+
+chunk_refs_map.o:	$(TOP)/src/chunk_refs_map.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_refs_map.c
+
+chunk_refs_track.o:	$(TOP)/src/chunk_refs_track.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_refs_track.c
+
+chunk_catalog_map.o:	$(TOP)/src/chunk_catalog_map.c $(TOP)/src/chunk_recmap.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_catalog_map.c
+
 chunk_index_spool.o:	$(TOP)/src/chunk_index_spool.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_index_spool.c
 
@@ -1503,8 +1523,17 @@ prolly_chunker.o:	$(TOP)/src/prolly_chunker.c $(DEPS_OBJ_COMMON)
 prolly_mutate.o:	$(TOP)/src/prolly_mutate.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_mutate.c
 
+prolly_mutate_flush.o:	$(TOP)/src/prolly_mutate_flush.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_mutate_flush.c
+
 prolly_check.o:	$(TOP)/src/prolly_check.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_check.c
+
+prolly_overflow.o:	$(TOP)/src/prolly_overflow.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_overflow.c
+
+prolly_addrmap.o:	$(TOP)/src/prolly_addrmap.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_addrmap.c
 
 prolly_diff.o:	$(TOP)/src/prolly_diff.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_diff.c
@@ -1532,6 +1561,9 @@ prolly_btree_catalog_serialize.o:	$(TOP)/src/prolly_btree_catalog_serialize.c $(
 
 prolly_btree_catalog_stage.o:	$(TOP)/src/prolly_btree_catalog_stage.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog_stage.c
+
+prolly_btree_catalog_number.o:	$(TOP)/src/prolly_btree_catalog_number.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog_number.c
 
 prolly_btree_cursor.o:	$(TOP)/src/prolly_btree_cursor.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor.c
@@ -1624,6 +1656,9 @@ doltlite_clean.o:	$(TOP)/src/doltlite_clean.c $(TOP)/src/doltlite_register.h $(T
 doltlite_commit_cmd.o:	$(TOP)/src/doltlite_commit_cmd.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_add_int.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_commit_cmd.c
 
+doltlite_sign.o:	$(TOP)/src/doltlite_sign.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_sign.c
+
 doltlite_reset.o:	$(TOP)/src/doltlite_reset.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_reset.c
 
@@ -1687,6 +1722,9 @@ doltlite_tag.o:	$(TOP)/src/doltlite_tag.c $(TOP)/src/doltlite_register.h $(TOP)/
 
 doltlite_ancestor.o:	$(TOP)/src/doltlite_ancestor.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_ancestor.c
+
+doltlite_closure.o:	$(TOP)/src/doltlite_closure.c $(TOP)/src/doltlite_closure.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_closure.c
 
 doltlite_conflicts.o:	$(TOP)/src/doltlite_conflicts.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts.c
@@ -1827,6 +1865,9 @@ doltlite_merge_index_key.o:	$(TOP)/src/doltlite_merge_index_key.c $(TOP)/src/dol
 
 doltlite_merge_generated.o:	$(TOP)/src/doltlite_merge_generated.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_generated.c
+
+doltlite_merge_defaults.o:	$(TOP)/src/doltlite_merge_defaults.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_defaults.c
 
 doltlite_merge_schema.o:	$(TOP)/src/doltlite_merge_schema.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_schema.c
@@ -3010,11 +3051,13 @@ DOLTLITE_C_TESTS = \
 	prepared_stmt_reuse_test$(T.exe) \
 	catalog_serialize_determinism_test$(T.exe) \
 	clone_error_code_test$(T.exe) \
+	refs_scale_test$(T.exe) \
 	three_way_diff_test$(T.exe) \
 	three_way_merge_fast_test$(T.exe) \
 	prolly_cache_budget_test$(T.exe) \
 	prolly_hashset_test$(T.exe) \
 	prolly_chunker_boundary_test$(T.exe) \
+	prolly_addrmap_test$(T.exe) \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \
@@ -3069,6 +3112,7 @@ DOLTLITE_C_TESTS_INTERNAL_ARCHIVE = \
 	prolly_cache_budget_test$(T.exe) \
 	prolly_hashset_test$(T.exe) \
 	prolly_chunker_boundary_test$(T.exe) \
+	prolly_addrmap_test$(T.exe) \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \
@@ -3178,7 +3222,7 @@ libdoltlite.def: $(LIBOBJS0)
 		| sed -n 's/^.*[[:space:]]T[[:space:]]_\{0,1\}\(doltliteServe[A-Za-z0-9_]*\)$$/\1/p' \
 		| sort -u >> $@
 	nm -g --defined-only $(LIBOBJS0) \
-		| sed -n 's/^.*[[:space:]]T[[:space:]]_\{0,1\}\(doltlite_\(init_lazy\|set_chunk_source\)\)$$/\1/p' \
+		| sed -n 's/^.*[[:space:]]T[[:space:]]_\{0,1\}\(doltlite_\(init_lazy\|set_chunk_source\|commit_signer\|commit_verifier\|dump_sql\|export_sqlite\)\)$$/\1/p' \
 		| sort -u >> $@
 
 libdoltlite.deffile = $(if $(filter .dll,$(T.dll)),libdoltlite.def,)
@@ -3198,6 +3242,10 @@ doltlite-remotesrv$(T.exe):	$(TOP)/src/remotesrv_main.c \
 	$(T.link) -o $@ $(TOP)/src/remotesrv_main.c $(LIBOBJS0) \
 		$(LDFLAGS.libsqlite3)
 all: doltlite-remotesrv$(T.exe)
+
+doltlite-migrate$(T.exe):	$(TOP)/tool/doltlite_migrate.c
+	$(T.link) -o $@ $(TOP)/tool/doltlite_migrate.c $(LDFLAGS.dlopen)
+all: doltlite-migrate$(T.exe)
 
 # The Linux shared library carries SONAME libdoltlite.so.0, so that is the name
 # a consumer resolves at runtime, not libdoltlite.so. Install it under the
@@ -3227,8 +3275,8 @@ install-doltlite-headers: doltlite.h $(install-dir.include)
 		"$(install-dir.include)"
 install: install-doltlite-headers
 
-install-shell-0: doltlite$(T.exe) doltlite-remotesrv$(T.exe) $(install-dir.bin)
-	$(INSTALL) doltlite$(T.exe) doltlite-remotesrv$(T.exe) "$(install-dir.bin)"
+install-shell-0: doltlite$(T.exe) doltlite-remotesrv$(T.exe) doltlite-migrate$(T.exe) $(install-dir.bin)
+	$(INSTALL) doltlite$(T.exe) doltlite-remotesrv$(T.exe) doltlite-migrate$(T.exe) "$(install-dir.bin)"
 install-shell-1:
 install: install-shell-$(HAVE_WASI_SDK) install-doltlite-lib
 

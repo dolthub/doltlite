@@ -409,6 +409,10 @@ int sqlite3InitOne(sqlite3 *db, int iDb, char **pzErrMsg, u32 mFlags){
   */
   assert( db->init.busy );
   initData.mxPage = sqlite3BtreeLastPage(pDb->pBt);
+#ifdef DOLTLITE_PROLLY
+  /* Table numbers come from names, not from a count of pages. */
+  if( sqlite3BtreeIsDoltliteFormat(pDb->pBt) ) initData.mxPage = 0xfffffffe;
+#endif
   {
     char *zSql;
     zSql = sqlite3MPrintf(db, 

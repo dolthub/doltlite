@@ -20,7 +20,7 @@ static SQLITE_INLINE void cacheCurrentTreePayloadInline(BtCursor *pCur){
     int nVal;
     int nAvail;
     prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-    if( nVal>0 && nAvail==nVal ){
+    if( nVal>0 && nAvail==nVal && pVal[0]!=0 ){
       pCur->pCachedPayload = (u8*)pVal;
       pCur->nCachedPayload = nVal;
       pCur->cachedPayloadOwned = 0;
@@ -445,7 +445,7 @@ static int scanTreeForCustomCollation(
   *pFound = 0; *pCmp = 0;
   rc = dir<0 ? prollyCursorLast(&pCur->pCur, &res) : prollyCursorFirst(&pCur->pCur, &res);
   while( rc==SQLITE_OK && res==0 && prollyCursorIsValid(&pCur->pCur) ){
-    const u8 *pKey = 0, *pRec = 0;
+    const u8 *pKey = 0, *pRec = 0; u8 *pOverflow = 0;
     int nKey = 0, nRec = 0, cmp, isShadowed = 0;
     rc = prollyCursorCheckInterrupt(pCur);
     if( rc!=SQLITE_OK ) break;
@@ -462,9 +462,11 @@ static int scanTreeForCustomCollation(
       rc = prollyLoadNode(pCur->pCur.pStore, pCur->pCur.pCache, &pLevel->pEntry->hash, &pFull);
       if( rc!=SQLITE_OK ) break;
       prollyNodeValue(&pFull->node, pLevel->idx, &pRec, &nRec);
-      rc = cursorCompareRecordOrSortKey(pCur->pKeyInfo, pKey, nKey, pRec, nRec, pIdxKey,
-                                        &pRecBuf, &nRecBufAlloc, &cmp);
+      rc = prollyOverflowResolve(pCur->pCur.pStore, pRec, nRec, &pRec, &nRec, &pOverflow);
+      if( rc==SQLITE_OK ) rc = cursorCompareRecordOrSortKey(pCur->pKeyInfo, pKey, nKey, pRec, nRec,
+                                        pIdxKey, &pRecBuf, &nRecBufAlloc, &cmp);
       prollyCacheRelease(pCur->pCur.pCache, pFull);
+      sqlite3_free(pOverflow); pOverflow = 0;
       if( rc!=SQLITE_OK ) break;
       if( cmp==0 || pIdxKey->eqSeen ){ *pFound = 1; *pCmp = cmp; break; }
     }
@@ -628,14 +630,12 @@ static int indexMovetoCustomCollation(
   *pDone = 0;
   if( !pCur->pKeyInfo ) return SQLITE_OK;
   kiFlags = cursorKeyInfoFlags(pCur);
-  if( (kiFlags & (CUR_KI_HAS_UNSUPPORTED_COLL|CUR_KI_HAS_NOCASE|CUR_KI_ASC_BEFORE_DESC))==0 ){
+  if( (kiFlags & (CUR_KI_HAS_UNSUPPORTED_COLL|CUR_KI_HAS_NOCASE))==0 ){
     return SQLITE_OK;
   }
   hasNocaseNul = (kiFlags & CUR_KI_HAS_NOCASE)!=0
       && unpackedRecordHasNocaseNul(pCur->pKeyInfo, pIdxKey);
   if( !hasNocaseNul
-   && !((kiFlags & CUR_KI_ASC_BEFORE_DESC)!=0
-        && sortKeyUnpackedHasWideNumericDesc(pCur->pKeyInfo, pIdxKey))
    && (!((kiFlags & CUR_KI_HAS_UNSUPPORTED_COLL)!=0
          && (exactMutMapKey || pIdxKey->nField >= pCur->pKeyInfo->nAllField))
        || !keyInfoHasUnsupportedCollation(pCur->pKeyInfo,
@@ -687,6 +687,14 @@ static int indexMovetoLeafValue(
     pCur->pCur.aLevel[pCur->pCur.iLevel].pEntry = pLeaf;
   }
   prollyNodeValue(&pLeaf->node, i, ppVal, pnVal);
+  if( prollyValueIsOverflow(*ppVal, *pnVal) ){
+    u8 *pFree = 0;
+    int rc = prollyOverflowResolve(pCur->pCur.pStore, *ppVal, *pnVal,
+                                   ppVal, pnVal, &pFree);
+    if( rc!=SQLITE_OK ) return rc;
+    sqlite3_free(pCur->pCur.pFullVal);
+    pCur->pCur.pFullVal = pFree;
+  }
   return SQLITE_OK;
 }
 
@@ -1025,8 +1033,8 @@ static int positionBeforeBound(
 ** key inside the b-tree search; here the same position is the predecessor
 ** of the prefix's successor. An exact numeric prefix is also a byte prefix
 ** of the 18-byte inexact neighbours that sort right after its matches, so
-** when the landing is one of those the bound moves to prefix+0x80, which
-** every neighbour starts with and no field start does. */
+** when the landing is one of those the bound moves to prefix plus the
+** extension marker, which every neighbour starts with and no field does. */
 static int indexMovetoPrefixLast(
   BtCursor *pCur, UnpackedRecord *pIdxKey, const u8 *pSortKey, int nSortKey,
   int nSeekKeyField, int *pRes
@@ -1070,7 +1078,7 @@ static int indexMovetoPrefixLast(
     pBound = sqlite3_malloc(nSortKey+1);
     if( !pBound ) return SQLITE_NOMEM;
     memcpy(pBound, pSortKey, nSortKey);
-    pBound[nSortKey] = 0x80;
+    pBound[nSortKey] = SORTKEY_NUM_EXT;
     nBound = nSortKey+1;
   }
   /* First/Last/Previous cleared the cached seek key the following
@@ -1364,18 +1372,18 @@ static int indexMovetoSingleLeafInt1(BtCursor *pCur, UnpackedRecord *pIdxKey, in
         assert( !bMatch || fixedLen==9 || sortKeyByteStartsField(pSK[9]) );
       }
     }else{
-      const u8 *pKeyOff = pNode->pKeyOff;
+      const u8 *pKeyOff = pNode->pKeyOff; const int ow = PROLLY_OFFW(pNode->flags);
       while( lo<hi ){
         int mid = lo + ((hi - lo) >> 1);
-        if( prollyLoadBE64(pKeyData + prollyNodeOffset(pKeyOff, mid) + 1)<targetU64 ) lo = mid + 1;
+        if( prollyLoadBE64(pKeyData + prollyNodeOffset(pKeyOff, mid, ow) + 1)<targetU64 ) lo = mid + 1;
         else hi = mid;
       }
       if( lo<nItems ){
-        const u8 *pSK = pKeyData + prollyNodeOffset(pKeyOff, lo);
+        const u8 *pSK = pKeyData + prollyNodeOffset(pKeyOff, lo, ow);
         bMatch = (prollyLoadBE64(pSK + 1)==targetU64);
 #ifdef SQLITE_DEBUG
         {
-          int nSK = (int)(prollyNodeOffset(pKeyOff, lo+1) - prollyNodeOffset(pKeyOff, lo));
+          int nSK = (int)(prollyNodeOffset(pKeyOff, lo+1, ow) - prollyNodeOffset(pKeyOff, lo, ow));
           assert( !bMatch || nSK==9 || sortKeyByteStartsField(pSK[9]) );
         }
 #endif
@@ -1455,7 +1463,7 @@ static int prollyIndexMoveto(BtCursor *pCur, UnpackedRecord *pIdxKey, int *pRes,
         pCur, pIdxKey, &nSeekKeyField, &nSortKey, &pSortKey, &exactMutMapKey);
     if( rc!=SQLITE_OK ) return rc;
     if( pCur->pKeyInfo && (cursorKeyInfoFlags(pCur)
-        & (CUR_KI_HAS_UNSUPPORTED_COLL|CUR_KI_HAS_NOCASE|CUR_KI_ASC_BEFORE_DESC))!=0 ){
+        & (CUR_KI_HAS_UNSUPPORTED_COLL|CUR_KI_HAS_NOCASE))!=0 ){
       rc = indexMovetoCustomCollation(
           pCur, pTE, pIdxKey, nSeekKeyField, exactMutMapKey, pRes, &done);
       if( rc!=SQLITE_OK || done ) return rc;

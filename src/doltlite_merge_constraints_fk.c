@@ -244,7 +244,8 @@ static int fkParentLookupInit(
     int nRecord = 0;
     DoltliteRecordInfo info = {0};
     BtreePayload payload;
-    prollyCursorValue(&p->cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&p->cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     if( nVal==0 && !bHasRowid ){
       const u8 *pKey;
       int nKey;
@@ -451,7 +452,7 @@ static int fkParentExistedInAncestor(
   pA = doltliteFindTableByNameNoCase(aAnc, nAnc, zParentTable);
   pC = doltliteFindTableByNameNoCase(aCur, nCur, zParentTable);
   if( !pA && pC && pC->iTable>1 ){
-    pA = doltliteFindTableByNumber(aAnc, nAnc, pC->iTable);
+    pA = doltliteFindSameObject(aAnc, nAnc, pC);
   }
   if( !pA ){
     *pExisted = 0;

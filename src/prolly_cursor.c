@@ -2,6 +2,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "prolly_cursor.h"
+#include "prolly_overflow.h"
 #include <string.h>
 #include <assert.h>
 #include <limits.h>
@@ -329,7 +330,7 @@ static SQLITE_INLINE int descendToChild(ProllyCursor *cur, int childSlot,
 
   assert( pParent->node.level>0 );
   assert( childSlot>=0 && childSlot<(int)pParent->node.nItems );
-  assert( prollyNodeOffset(pParent->node.pValOff, childSlot)
+  assert( prollyNodeOffset(pParent->node.pValOff, childSlot, PROLLY_OFFW(pParent->node.flags))
           == (u32)childSlot * PROLLY_HASH_SIZE );
 
   if( cur->iLevel+1>=PROLLY_CURSOR_MAX_DEPTH ){
@@ -448,6 +449,7 @@ void prollyCursorInit(ProllyCursor *cur, ChunkStore *pStore,
   cur->iLevel = 0;
   cur->aLevel[0].pEntry = 0;
   cur->aLevel[0].idx = 0;
+  cur->pFullVal = 0;
   cur->eState = PROLLY_CURSOR_INVALID;
 }
 
@@ -682,7 +684,7 @@ static int cursorSeekDescend(
 
     if( cur->iLevel < oldLevel ){
       ProllyCacheEntry *pNext = cur->aLevel[cur->iLevel + 1].pEntry;
-      assert( prollyNodeOffset(pEntry->node.pValOff, idx)
+      assert( prollyNodeOffset(pEntry->node.pValOff, idx, PROLLY_OFFW(pEntry->node.flags))
               == (u32)idx * PROLLY_HASH_SIZE );
       if( pNext
        && ((pEntry->childGen==cur->pCache->evictGen
@@ -827,6 +829,20 @@ void prollyCursorValue(ProllyCursor *cur, const u8 **ppVal, int *pnVal){
   prollyNodeValue(&pLeaf->node, idx, ppVal, pnVal);
 }
 
+int prollyCursorValueFull(ProllyCursor *cur, const u8 **ppVal, int *pnVal){
+  const u8 *pVal;
+  int nVal;
+  u8 *pFree = 0;
+  int rc;
+  prollyCursorValue(cur, &pVal, &nVal);
+  rc = prollyOverflowResolve(cur->pStore, pVal, nVal, ppVal, pnVal, &pFree);
+  if( pFree ){
+    sqlite3_free(cur->pFullVal);
+    cur->pFullVal = pFree;
+  }
+  return rc;
+}
+
 void prollyCursorReleaseAll(ProllyCursor *cur){
   int i;
   for(i=0; i<PROLLY_CURSOR_MAX_DEPTH && cur->aLevel[i].pEntry; i++){
@@ -845,6 +861,8 @@ void prollyCursorReleaseAll(ProllyCursor *cur){
 
 void prollyCursorClose(ProllyCursor *cur){
   prollyCursorReleaseAll(cur);
+  sqlite3_free(cur->pFullVal);
+  cur->pFullVal = 0;
 }
 
 #endif

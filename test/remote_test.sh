@@ -2778,7 +2778,10 @@ c2
 c1" "$result"
 "$DB" "$SR/c.db" "SELECT dolt_remote('add','backup','file://$SR/o.db');" >/dev/null
 result=$("$DB" "$SR/c.db" "SELECT dolt_pull();" 2>&1)
-check_match "bare pull with two non-origin remotes still needs a name" \
+check "bare pull with two non-origin remotes follows the clone's upstream" "0" "$result"
+"$DB" "$SR/c.db" "SELECT dolt_branch('--unset-upstream');" >/dev/null
+result=$("$DB" "$SR/c.db" "SELECT dolt_pull();" 2>&1)
+check_match "bare pull with two non-origin remotes and no upstream needs a name" \
   "remote not found" "$result"
 "$DB" "$SR/both.db" "SELECT dolt_clone('file://$SR/o.db'); SELECT dolt_remote('add','backup','file://$SR/missing.db');" >/dev/null
 "$DB" "$SR/o.db" "INSERT INTO t VALUES(3); SELECT dolt_commit('-am','c3');" >/dev/null
@@ -2926,6 +2929,29 @@ ENDSQL
 )
 check_match "removing origin after hydrating tracking branch runs dolt_gc cleanly" "chunks kept" "$result"
 check "removing origin after hydrating tracking branch keeps vacuum and integrity_check ok" "ok" "$(echo "$result" | tail -1)"
+
+echo "=== Lazy clone fetches commit closures when origin is removed, not per commit ==="
+{
+  echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES(1,1);"
+  echo "SELECT dolt_commit('-Am','c0');"
+  for i in $(seq 1 400); do echo "SELECT dolt_commit('--allow-empty','-m','c$i');"; done
+} | "$DB" "$TMPDIR/lazy_closure_origin.db" >/dev/null
+"$DB" "$TMPDIR/lazy_closure_clone.db" "SELECT dolt_clone('--lazy', '$R/lazy_closure_origin.db');" >/dev/null
+result=$("$DB" "file:$TMPDIR/lazy_closure_clone.db?lazy_origin=1" "SELECT count(*) FROM dolt_log; SELECT count(*) FROM t;")
+check "lazy clone walks the log" "402
+1" "$result"
+walked=$(wc -c < "$TMPDIR/lazy_closure_clone.db")
+check "log walk of a lazy clone leaves the closures at the origin" "1" "$((walked < 400000))"
+result=$("$DB" "$TMPDIR/lazy_closure_clone.db" <<ENDSQL
+SELECT dolt_remote('remove', 'origin');
+SELECT dolt_gc();
+SELECT dolt_merge_base('HEAD', 'HEAD~200') = dolt_hashof('HEAD~200');
+PRAGMA integrity_check;
+ENDSQL
+)
+check_match "removing origin fetches the closures it needs" "chunks kept" "$result"
+check "closures are readable after origin is removed" "1
+ok" "$(echo "$result" | tail -2)"
 
 echo "=== Single-branch clone pull does not leak lazy_origin corrupt error (#6147) ==="
 "$DB" "$TMPDIR/tag_leak_origin.db" <<ENDSQL >/dev/null

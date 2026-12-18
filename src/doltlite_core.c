@@ -9,6 +9,7 @@
 #include "prolly_cache.h"
 #include "prolly_diff.h"
 #include "doltlite_commit.h"
+#include "doltlite_closure.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
 #include "doltlite_cmd.h"
@@ -737,7 +738,7 @@ static int mutateRefsLockAndRun(
   DoltliteRefsMutation xMutate,
   void *pArg,
   int bMask,
-  ChunkStoreRefsSnapshot *pSnapshot,
+  ChunkStoreRefsUndo *pSnapshot,
   int *pHaveSnapshot,
   CsWorkingSetMask **paMask,
   int *pnMask
@@ -775,7 +776,7 @@ static int mutateRefsLockAndRun(
     }
   }
 
-  rc = chunkStoreSnapshotRefs(cs, pSnapshot);
+  rc = chunkStoreRefsUndoBegin(cs, pSnapshot);
   if( rc==SQLITE_OK ) *pHaveSnapshot = 1;
   for(i=0; rc==SQLITE_OK && i<nExpected; i++){
     ProllyHash tip;
@@ -807,7 +808,7 @@ static int mutateRefsLockAndRun(
       *pnMask = 0;
     }
     if( *pHaveSnapshot ){
-      chunkStoreRestoreRefsSnapshot(cs, pSnapshot);
+      chunkStoreRefsUndoEnd(cs, pSnapshot, 1);
       *pHaveSnapshot = 0;
     }
     chunkStoreUnlock(cs);
@@ -823,7 +824,7 @@ int doltliteMutateRefsExpected(
   void *pArg
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ChunkStoreRefsSnapshot snapshot;
+  ChunkStoreRefsUndo snapshot;
   CsWorkingSetMask *aMask = 0;
   int nMask = 0;
   int nMasked = 0;
@@ -855,13 +856,7 @@ int doltliteMutateRefsExpected(
     rc = chunkStoreSerializeRefs(cs);
   }
   chunkStoreFreeWorkingSetMask(aMask, nMask);
-  if( haveSnapshot ){
-    if( rc==SQLITE_OK ){
-      chunkStoreDiscardRefsSnapshot(&snapshot);
-    }else{
-      chunkStoreRestoreRefsSnapshot(cs, &snapshot);
-    }
-  }
+  if( haveSnapshot ) chunkStoreRefsUndoEnd(cs, &snapshot, rc!=SQLITE_OK);
 
   chunkStoreUnlock(cs);
   return rc;
@@ -923,7 +918,7 @@ static int doltlitePrecheckRefMutation(
 ){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ChunkStoreRefsSnapshot snapshot;
+  ChunkStoreRefsUndo snapshot;
   int haveSnapshot = 0;
   int rc;
   if( pbHookApproved ) *pbHookApproved = 0;
@@ -932,7 +927,7 @@ static int doltlitePrecheckRefMutation(
   rc = mutateRefsLockAndRun(db, cs, 0, 0, xValidate, pArg,
                             0, &snapshot, &haveSnapshot, 0, 0);
   if( rc==SQLITE_OK ){
-    if( haveSnapshot ) chunkStoreRestoreRefsSnapshot(cs, &snapshot);
+    if( haveSnapshot ) chunkStoreRefsUndoEnd(cs, &snapshot, 1);
     chunkStoreUnlock(cs);
   }
   if( rc!=SQLITE_OK ) return rc;
@@ -1002,7 +997,7 @@ static int doltliteFlushBtreeCatalogToHash(Btree *pBtree, ProllyHash *pHash){
     sqlite3_free(catData);
     return rc;
   }
-  rc = chunkStorePut(cs, catData, nCatData, pHash);
+  rc = chunkStorePutCatalog(cs, catData, nCatData, pHash);
   sqlite3_free(catData);
   return rc;
 }
@@ -1118,6 +1113,7 @@ static int doltliteCreateAndStoreCommitOnStore(
     rc = sqlite3OsCurrentTimeInt64(db->pVfs, &now);
     if( rc!=SQLITE_OK ) goto create_commit_done;
     c.timestamp = now/1000 - 210866760000LL;
+    c.iMillis = (int)(now%1000);
   }
   c.zName  = sqlite3_mprintf("%s", zAuthorName  ? zAuthorName  : doltliteGetAuthorName(db));
   if( c.zName==0 ){
@@ -1144,8 +1140,13 @@ static int doltliteCreateAndStoreCommitOnStore(
                        ? nExtraParents : DOLTLITE_MAX_PARENTS-1);
   }
 
+  rc = doltliteClosureBuild(
+      cs, cs==doltliteGetChunkStore(db) ? doltliteGetCache(db) : 0, &c);
+  if( rc!=SQLITE_OK ) goto create_commit_done;
   for(;;){
     int exists = 0;
+    rc = doltliteCommitSignIfAsked(db, &c);
+    if( rc!=SQLITE_OK ) break;
     rc = doltliteCommitSerialize(&c, &commitData, &nCommitData);
     if( rc!=SQLITE_OK || hasExplicitTimestamp ) break;
     prollyHashCompute(commitData, nCommitData, pCommitHash);

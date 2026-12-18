@@ -426,9 +426,6 @@ void sqlite3AlterFinishAddColumn(Parse *pParse, Token *pColDef){
   sqlite3 *db;              /* The database connection; */
   Vdbe *v;                  /* The prepared statement under construction */
   int r1;                   /* Temporary registers */
-#ifdef DOLTLITE_PROLLY
-  int bNullDflt = 0;
-#endif
 
   db = pParse->db;
   assert( db->pParse==pParse );
@@ -488,9 +485,6 @@ void sqlite3AlterFinishAddColumn(Parse *pParse, Token *pColDef){
         sqlite3ErrorIfNotEmpty(pParse, zDb, zTab,
            "Cannot add a column with non-constant default");
       }else if( sqlite3_value_type(pVal)==SQLITE_NULL ){
-#ifdef DOLTLITE_PROLLY
-        bNullDflt = pDflt->pLeft->op!=TK_NULL;
-#endif
         pDflt = 0;
       }
       sqlite3ValueFree(pVal);
@@ -596,20 +590,6 @@ void sqlite3AlterFinishAddColumn(Parse *pParse, Token *pColDef){
         zDb, zTab, pCol->zCnName, azTypeof[pCol->eCType-1]
       );
     }
-#ifdef DOLTLITE_PROLLY
-    if( (pDflt || bNullDflt) && (pCol->colFlags & COLFLAG_GENERATED)==0 ){
-      FuncDef *pFunc = sqlite3FindFunction(
-          db, "doltlite_internal_materialize_default_column", 3, ENC(db), 0);
-      if( pFunc ){
-        int regArg = sqlite3GetTempRange(pParse, 4);
-        sqlite3VdbeLoadString(v, regArg, zDb);
-        sqlite3VdbeLoadString(v, regArg+1, zTab);
-        sqlite3VdbeLoadString(v, regArg+2, pCol->zCnName);
-        sqlite3VdbeAddFunctionCall(pParse, 0, regArg, regArg+3, 3, pFunc, 0);
-        sqlite3ReleaseTempRange(pParse, regArg, 4);
-      }
-    }
-#endif
   }
 }
 
