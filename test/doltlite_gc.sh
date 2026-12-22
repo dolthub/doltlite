@@ -337,7 +337,7 @@ dltest_expect_integrity "$DB" 'skip:deliberately damaged WAL tag'
 echo "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','seed');" | $DOLTLITE "$DB" > /dev/null 2>&1
-printf '\xff' | dd of="$DB" bs=1 seek=168 conv=notrunc 2>/dev/null
+printf '\xff' | dd of="$DB" bs=1 seek=192 conv=notrunc 2>/dev/null
 
 run_test_error_match "gc_mark_failure_names_missing_chunk" \
   "SELECT dolt_gc();" \

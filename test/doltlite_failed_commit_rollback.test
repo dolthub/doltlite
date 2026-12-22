@@ -185,7 +185,7 @@ do_test 4.5 {
 
 # Partial write failure of the initial offset-0 manifest on a brand-new empty
 # database must truncate the file back to 0 bytes rather than leaving a
-# corrupt <168-byte stub on disk.
+# corrupt <192-byte stub on disk.
 tvfs script tvfs_cb
 do_test 5.1 {
   catch {db close}

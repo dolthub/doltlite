@@ -340,7 +340,7 @@ fn main() -> std::process::ExitCode {
         .expect("create saved");
     drop(db);
     let valid = std::fs::read(&db_path).unwrap();
-    for cut in [168, 500, 1000] {
+    for cut in [192, 500, 1000] {
         for flags in [
             OpenFlags::READ_ONLY,
             OpenFlags::READ_WRITE,

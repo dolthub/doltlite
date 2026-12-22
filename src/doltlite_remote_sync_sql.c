@@ -555,6 +555,30 @@ static int pushEveryLocalBranch(
   return rc;
 }
 
+static int pushSetUpstream(
+  sqlite3_context *ctx,
+  sqlite3 *db,
+  const DoltliteCmdArgs *pArgs
+){
+  const char *zSpec = pArgs->azPositional[1];
+  const char *zColon = strchr(zSpec, ':');
+  char *zLocal = zColon ? sqlite3_mprintf("%.*s", (int)(zColon-zSpec), zSpec) : 0;
+  int rc;
+  if( zColon && !zLocal ){
+    rc = SQLITE_NOMEM;
+  }else{
+    rc = doltliteSetBranchUpstream(db, zLocal ? zLocal : zSpec,
+        pArgs->azPositional[0], zColon ? zColon+1 : zSpec);
+  }
+  sqlite3_free(zLocal);
+  if( rc!=SQLITE_OK ){
+    (void)doltliteVcSealSavepointError(db);
+    remoteSqlResultError(ctx, rc,
+        rc==SQLITE_NOTFOUND ? "--set-upstream needs a local branch" : 0);
+  }
+  return rc;
+}
+
 static void doltPushFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
   DoltliteCmdArgs args;
@@ -562,27 +586,36 @@ static void doltPushFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   int bLease = 0;
   int bTags = 0;
   int bAll = 0;
+  int bSetUpstream = 0;
   DoltliteCmdOption aOption[] = {
     { "force", 0, DOLTLITE_CMD_OPTION_FLAG, &bForce, 0 },
     { "force-with-lease", 0, DOLTLITE_CMD_OPTION_FLAG, &bLease, 0 },
     { "tags", 0, DOLTLITE_CMD_OPTION_FLAG, &bTags, 0 },
-    { "all", 0, DOLTLITE_CMD_OPTION_FLAG, &bAll, 0 }
+    { "all", 0, DOLTLITE_CMD_OPTION_FLAG, &bAll, 0 },
+    { "set-upstream", 'u', DOLTLITE_CMD_OPTION_FLAG, &bSetUpstream, 0 }
   };
+  char *zUpRemote = 0;
+  char *zUpSpec = 0;
   const char *zArgErr = 0;
   int rc;
 
   if( remoteSqlCmdPreamble(ctx, "push", 0, 0) ) return;
-  if( argc<1 ){
-    doltliteVcResultError(ctx, db,
-        "usage: dolt_push(remote, branch [, '--force' or '--force-with-lease']) or "
-        "dolt_push('--all', remote) or "
-        "dolt_push(remote, '--tags')");
-    return;
-  }
   rc = doltliteCmdParseArgs(ctx, argc, argv, aOption, ArraySize(aOption),
                             0, &args);
   if( rc!=SQLITE_OK ){
     (void)doltliteVcSealSavepointError(db);
+    return;
+  }
+  if( bSetUpstream && (bAll || bTags || args.nPositional!=2
+                       || args.azPositional[1][0]==':') ){
+    doltliteCmdArgsClear(&args);
+    doltliteVcResultError(ctx, db,
+        "--set-upstream requires a remote and one branch");
+    return;
+  }
+  if( !bAll && !bTags && args.nPositional<2
+   && doltlitePushResolveUpstream(ctx, db, &args, &zUpRemote, &zUpSpec) ){
+    doltliteCmdArgsClear(&args);
     return;
   }
   if( bAll && bTags ) zArgErr = "--all cannot be combined with --tags";
@@ -590,18 +623,22 @@ static void doltPushFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
     zArgErr = "fatal: --all can't be combined with refspecs";
   }else if( bAll && args.nPositional<1 ){
     zArgErr = "remote required";
-  }else if( !bAll && args.nPositional<(bTags ? 1 : 2) ){
+  }else if( !bAll && !zUpSpec && args.nPositional<(bTags ? 1 : 2) ){
     zArgErr = bTags ? "remote required" : "remote and branch required";
   }else if( bTags && args.nPositional>1 ){
     zArgErr = "--tags cannot be combined with a branch";
   }
   if( zArgErr ){
     doltliteCmdArgsClear(&args);
+    sqlite3_free(zUpRemote);
+    sqlite3_free(zUpSpec);
     doltliteVcResultError(ctx, db, zArgErr);
     return;
   }
   if( bForce ) bLease = 0;
-  if( bAll ){
+  if( zUpSpec ){
+    rc = doltPushParsedFunc(ctx, zUpRemote, zUpSpec, bForce, bLease, 0, 0);
+  }else if( bAll ){
     rc = pushEveryLocalBranch(ctx, args.azPositional[0], bForce, bLease);
   }else if( bTags ){
     rc = doltPushParsedFunc(ctx, args.azPositional[0], 0,
@@ -611,6 +648,9 @@ static void doltPushFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
                      args.azPositional + 1, args.nPositional - 1,
                      bForce, bLease);
   }
+  if( rc==SQLITE_OK && bSetUpstream ) rc = pushSetUpstream(ctx, db, &args);
+  sqlite3_free(zUpRemote);
+  sqlite3_free(zUpSpec);
   if( rc==SQLITE_OK ) remoteSqlSealAutocommitResult(ctx, db);
   doltliteCmdArgsClear(&args);
 }
@@ -1618,6 +1658,8 @@ static void doltPullFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   const char *zBranch = 0;
   const char *zRemote;
   char *zRemoteOwned = 0;
+  char *zUpRemote = 0;
+  char *zUpBranch = 0;
   const char *zArgErr = 0;
   int rc;
 
@@ -1634,25 +1676,47 @@ static void doltPullFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
   }else if( bSquash && bNoFf ){
     zArgErr = "flags '--squash' and '--no-ff' cannot be used together";
   }else{
-    /* No upstream is stored. Prefer origin; otherwise use the only configured
-    ** remote, which is what dolt_clone('--remote', name) recorded. With no
-    ** branch argument every remote branch is fetched first. */
+    /* The current branch's upstream decides an unnamed remote and branch.
+    ** Without one, prefer origin; otherwise use the only configured remote,
+    ** which is what dolt_clone('--remote', name) recorded. With no branch
+    ** argument every remote branch is fetched first. */
+    if( args.nPositional<2 ){
+      rc = doltliteCopyBranchUpstream(db, doltliteGetSessionBranch(db),
+                                 &zUpRemote, &zUpBranch);
+      if( rc==SQLITE_NOMEM ){
+        doltliteCmdArgsClear(&args);
+        sqlite3_result_error_nomem(ctx);
+        return;
+      }
+      if( rc==SQLITE_OK && args.nPositional==1
+       && strcmp(zUpRemote, args.azPositional[0])!=0 ){
+        sqlite3_free(zUpRemote);
+        sqlite3_free(zUpBranch);
+        zUpRemote = 0;
+        zUpBranch = 0;
+      }
+    }
     zBranch = args.nPositional>1 ? args.azPositional[1]
-                                 : doltliteGetSessionBranch(db);
+            : zUpBranch ? zUpBranch : doltliteGetSessionBranch(db);
     if( !zBranch ) zArgErr = "cannot pull in detached head";
   }
   if( zArgErr ){
     doltliteCmdArgsClear(&args);
+    sqlite3_free(zUpRemote);
+    sqlite3_free(zUpBranch);
     doltliteVcResultError(ctx, db, zArgErr);
     return;
   }
   if( remoteSqlRefreshAndResolveRemote(
-        ctx, db, cs, args.nPositional>0 ? args.azPositional[0] : 0,
+        ctx, db, cs,
+        args.nPositional>0 ? args.azPositional[0] : zUpRemote,
         &zRemote, &zRemoteOwned)==SQLITE_OK ){
     doltPullParsed(ctx, zRemote, zBranch, bFfOnly, bNoFf, bSquash,
                    args.nPositional<=1, bPrune);
     sqlite3_free(zRemoteOwned);
   }
+  sqlite3_free(zUpRemote);
+  sqlite3_free(zUpBranch);
   doltliteCmdArgsClear(&args);
 }
 

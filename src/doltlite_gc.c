@@ -75,11 +75,9 @@ static const char *gcChunkTypeName(DoltliteChunkType type){
   switch( type ){
     case CHUNK_COMMIT: return "commit";
     case CHUNK_PROLLY_NODE: return "prolly-node";
-    case CHUNK_CATALOG: return "catalog";
     case CHUNK_WORKING_SET: return "working-set";
-    case CHUNK_REFS: return "refs";
-    case CHUNK_CONFLICTS: return "conflicts";
-    case CHUNK_CONSTRAINT_VIOLATIONS: return "constraint-violations";
+    case CHUNK_OVERFLOW_DATA: return "overflow-data";
+    case CHUNK_OVERFLOW_INDEX: return "overflow-index";
     case CHUNK_UNKNOWN:
     default: return "unknown";
   }
@@ -343,6 +341,20 @@ static int gcChildCb(void *ctx, const ProllyHash *pHash){
                      iChild);
 }
 
+/* A chunk with no children needs no read to mark; one the index lacks
+** still goes through the queue so the drain reports it. */
+static int gcLeafCb(void *ctx, const ProllyHash *pHash){
+  GcChildCtx *p = (GcChildCtx*)ctx;
+  int i = -1;
+  int rc, seen;
+  if( prollyHashIsEmpty(pHash) ) return SQLITE_OK;
+  rc = csIndexSpoolFind(p->q->marked->pIndex, pHash, &i);
+  if( rc!=SQLITE_OK ) return rc;
+  if( i<0 ) return gcChildCb(ctx, pHash);
+  p->iNextChild++;
+  return gcMarksAdd(p->q->marked, pHash, &seen);
+}
+
 static int gcSessionChildCb(void *ctx, const ProllyHash *pHash){
   GcChildCtx *p = (GcChildCtx*)ctx;
   int bHas = 0;
@@ -476,7 +488,8 @@ static int gcMarkDrain(
         childCtx.nParentItems = (int)node.nItems;
       }
     }
-    rc = doltliteEnumerateChunkChildren(data, nData, gcChildCb, &childCtx);
+    rc = doltliteEnumerateChunkChildrenEx(data, nData, gcChildCb, gcLeafCb,
+                                          &childCtx);
 
     sqlite3_free(data);
     if( rc!=SQLITE_OK ) break;
@@ -842,12 +855,13 @@ static int gcStreamCompactedChunks(
   const u8 *manifest,
   int kept,
   i64 nDataBytes,
-  i64 finalSize,
-  ChunkIndexEntry *aNewIndex,
-  int *pnNewIndex
+  ChunkStore *pLayout,
+  i64 *pFinalSize
 ){
-  GcFileWriter w, indexWriter;
+  GcFileWriter w;
+  CsIndexTreeWriter *pTree = 0;
   GcSlots offsets;
+  i64 finalSize = CHUNK_MANIFEST_SIZE+nDataBytes;
   i64 iPos = CHUNK_MANIFEST_SIZE;
   int nNewIndex = 0;
   int i, rc;
@@ -855,15 +869,11 @@ static int gcStreamCompactedChunks(
   memset(&w, 0, sizeof(w));
   memset(&offsets, 0, sizeof(offsets));
   w.pFile = pTmpFile;
-  w.aBuf = sqlite3_malloc(2*GC_WRITER_BUF);
+  w.aBuf = sqlite3_malloc(GC_WRITER_BUF);
   if( !w.aBuf ) return SQLITE_NOMEM;
 
   rc = gcWriterAppend(&w, manifest, CHUNK_MANIFEST_SIZE);
-
-  indexWriter.pFile = pTmpFile;
-  indexWriter.iOff = CHUNK_MANIFEST_SIZE+nDataBytes;
-  indexWriter.nBuf = 0;
-  indexWriter.aBuf = w.aBuf+GC_WRITER_BUF;
+  if( rc==SQLITE_OK ) rc = csIndexTreeWriterOpen(pTmpFile, finalSize, &pTree);
   /* Data goes out in mark order, the index in hash order. Marking is FIFO
   ** and pushes a node's children together, so siblings land adjacent and
   ** readahead fetches them in one read; hash order scatters them. */
@@ -886,18 +896,13 @@ static int gcStreamCompactedChunks(
   for(i=0; rc==SQLITE_OK && i<marked->nEntries; i++){
     ChunkIndexEntry e;
     i64 iOffset = 0;
-    u8 aEntry[CHUNK_INDEX_ENTRY_SIZE];
     if( !gcMarksTest(marked, i) ) continue;
     rc = csIndexSpoolGet(marked->pIndex, i, &e);
     if( rc==SQLITE_OK ) rc = gcSlotsGet(&offsets, i, &iOffset);
     if( rc!=SQLITE_OK ) break;
     e.offset = iOffset;
-    if( aNewIndex ) aNewIndex[nNewIndex] = e;
     nNewIndex++;
-    memcpy(aEntry, e.hash.data, PROLLY_HASH_SIZE);
-    CS_WRITE_I64(aEntry+PROLLY_HASH_SIZE, e.offset);
-    CS_WRITE_U32(aEntry+PROLLY_HASH_SIZE+8, e.size);
-    rc = gcWriterAppend(&indexWriter, aEntry, sizeof(aEntry));
+    rc = csIndexTreeWriterAdd(pTree, &e);
   }
   gcSlotsFree(&offsets);
   if( rc==SQLITE_OK
@@ -905,7 +910,10 @@ static int gcStreamCompactedChunks(
     rc = SQLITE_CORRUPT;
   }
   if( rc==SQLITE_OK ) rc = gcWriterFlush(&w);
-  if( rc==SQLITE_OK ) rc = gcWriterFlush(&indexWriter);
+  if( rc==SQLITE_OK && kept>0 ){
+    rc = csIndexTreeWriterFinish(pTree, pLayout, &finalSize);
+  }
+  sqlite3_free(pTree);
   if( rc==SQLITE_OK ){
     GC_CRASH_CHECK();
     rc = sqlite3OsTruncate(pTmpFile, finalSize);
@@ -916,7 +924,7 @@ static int gcStreamCompactedChunks(
         cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
   }
   sqlite3_free(w.aBuf);
-  if( rc==SQLITE_OK ) *pnNewIndex = nNewIndex;
+  if( rc==SQLITE_OK ) *pFinalSize = finalSize;
   return rc;
 }
 
@@ -928,18 +936,12 @@ int doltliteGcWriteCompactedTo(
   int bDeleteExisting,
   int *pbTargetNonEmpty,
   sqlite3_file **ppFileOut,
-  i64 *pFinalSize,
-  ChunkIndexEntry **ppNewIndex,
-  int *pnNewIndex,
-  i64 *pnNewData
+  GcCompacted *pOut
 ){
   int i;
   int kept = 0;
   i64 nDataBytes = 0;
-  i64 indexSize;
-  i64 finalSize;
-  ChunkIndexEntry *aNewIndex = 0;
-  int nNewIndex = 0;
+  i64 finalSize = 0;
   u8 manifest[CHUNK_MANIFEST_SIZE];
   ChunkStore manifestCs;
   sqlite3_vfs *pOutVfs;
@@ -951,10 +953,7 @@ int doltliteGcWriteCompactedTo(
   int rc = SQLITE_OK;
 
   *ppFileOut = 0;
-  *pFinalSize = 0;
-  *ppNewIndex = 0;
-  *pnNewIndex = 0;
-  *pnNewData = 0;
+  memset(pOut, 0, sizeof(*pOut));
   /* NULL keeps in-place GC on the source VFS. VACUUM INTO passes the
   ** target VFS so a memdb (or other) destination is not opened on unix. */
   pOutVfs = pVfs ? pVfs : chunkFileGetVfs(&cs->file);
@@ -971,21 +970,17 @@ int doltliteGcWriteCompactedTo(
     kept++;
     nDataBytes += 4+(i64)e.size;
   }
-  if( kept > INT_MAX / CHUNK_INDEX_ENTRY_SIZE ) return SQLITE_TOOBIG;
-  indexSize = (i64)kept * CHUNK_INDEX_ENTRY_SIZE;
-  finalSize = CHUNK_MANIFEST_SIZE + nDataBytes + indexSize;
 
   manifestCs = *cs;
+  /* A copy at another path is another store; a rewrite in place is not. */
+  if( pVfs ) sqlite3_randomness(CS_STORE_ID_SIZE, manifestCs.aStoreId);
   chunkIndexSetMetadata(&manifestCs.index, kept,
-                        CHUNK_MANIFEST_SIZE + nDataBytes, indexSize);
-  walStateSetOffset(&manifestCs.wal, finalSize);
+                        CHUNK_MANIFEST_SIZE + nDataBytes, 0);
+  memset(&manifestCs.index.lazy, 0, sizeof(manifestCs.index.lazy));
+  walStateSetOffset(&manifestCs.wal, CHUNK_MANIFEST_SIZE + nDataBytes);
+  walStateSetDataSize(&manifestCs.wal, 0);
   csSerializeManifest(&manifestCs, manifest);
   csManifestSeal(manifest, 0);
-
-  if( kept<=8192 ){
-    aNewIndex = sqlite3_malloc64((sqlite3_uint64)MAX(kept,1)*sizeof(*aNewIndex));
-    if( !aNewIndex ) return SQLITE_NOMEM;
-  }
 
   if( bDeleteExisting ){
     /* Best-effort stale-tmp removal; failure here must not fail GC. */
@@ -1034,39 +1029,32 @@ int doltliteGcWriteCompactedTo(
         cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
     if( rc!=SQLITE_OK ) goto write_fail;
     *ppFileOut = pTmpFile;
-    *pFinalSize = 0;
-    *ppNewIndex = aNewIndex;
-    *pnNewIndex = 0;
-    *pnNewData = 0;
     return SQLITE_OK;
   }
 
   rc = gcStreamCompactedChunks(cs, marked, pTmpFile, manifest, kept,
-                               nDataBytes, finalSize, aNewIndex, &nNewIndex);
+                               nDataBytes, &manifestCs, &finalSize);
   if( rc!=SQLITE_OK ) goto write_fail;
 
   *ppFileOut = pTmpFile;
-  *pFinalSize = finalSize;
-  *ppNewIndex = aNewIndex;
-  *pnNewIndex = nNewIndex;
-  *pnNewData = nDataBytes;
+  pOut->nKept = kept;
+  pOut->nData = nDataBytes;
+  pOut->finalSize = finalSize;
+  pOut->wal = manifestCs.wal;
+  pOut->lazy = manifestCs.index.lazy;
   return SQLITE_OK;
 
 write_fail:
   gcCloseAndDeleteTmp(pOutVfs, zPath, &pTmpFile, bDeleteOnFail);
-  sqlite3_free(aNewIndex);
   return rc;
 }
 
 static int gcRewriteFile(
   ChunkStore *cs,
   GcMarks *marked,
-  ChunkIndexEntry **ppNewIndex,
-  int *pnNewIndex,
-  i64 *pnNewData,
+  GcCompacted *pOut,
   int *pReplaced
 ){
-  i64 finalSize = 0;
   char *zRaw;
   char *zTmp = 0;
   sqlite3_file *pTmpFile = 0;
@@ -1074,9 +1062,6 @@ static int gcRewriteFile(
   int retainTmp = 0;
 
   *pReplaced = 0;
-  *ppNewIndex = 0;
-  *pnNewIndex = 0;
-  *pnNewData = 0;
 
   zRaw = sqlite3_mprintf("%s-gc-tmp", chunkFileGetFilename(&cs->file));
   if( !zRaw ) return SQLITE_NOMEM;
@@ -1085,9 +1070,7 @@ static int gcRewriteFile(
   sqlite3_free(zRaw);
   if( rc!=SQLITE_OK ) return rc;
 
-  rc = doltliteGcWriteCompactedTo(cs, marked, 0, zTmp, 1, 0, &pTmpFile,
-                                  &finalSize, ppNewIndex, pnNewIndex,
-                                  pnNewData);
+  rc = doltliteGcWriteCompactedTo(cs, marked, 0, zTmp, 1, 0, &pTmpFile, pOut);
   if( rc!=SQLITE_OK ){
     sqlite3_free(zTmp);
     return rc;
@@ -1157,7 +1140,7 @@ static int gcRewriteFile(
         }
         if( reopenRc==SQLITE_OK ){
           chunkFileSetHandle(&cs->file, pNewFile);
-          chunkFileSetSize(&cs->file, finalSize);
+          chunkFileSetSize(&cs->file, pOut->finalSize);
           pNewFile = 0;
         }else{
           if( rc==SQLITE_OK ) rc = reopenRc;
@@ -1178,6 +1161,20 @@ static int gcRewriteFile(
   return rc;
 }
 
+/* Whether the WAL holds nothing but the index a compaction leaves there. */
+static int gcWalIsCompactedIndex(const ChunkStore *cs, int bFile){
+  const WalState *w = &cs->wal;
+  /* Chunks before an empty WAL have lost the checkpoint that indexes them. */
+  if( w->nWalData==0 ){
+    return !bFile || cs->index.iIndexOffset<=CHUNK_MANIFEST_SIZE;
+  }
+  return w->checkpointMagic==CS_WAL_CHECKPOINT_MAGIC && w->nCheckpointRun==1
+      && w->iCheckpointDataEnd==w->iWalOffset
+      && w->iWalOffset + w->nWalData==w->iCheckpointOffset
+           + CS_WAL_CHUNK_HDR_SIZE + w->nCheckpointIndex
+           + 1 + CHUNK_MANIFEST_SIZE;
+}
+
 static int gcSweep(
   ChunkStore *cs,
   GcMarks *marked,
@@ -1188,38 +1185,46 @@ static int gcSweep(
   ChunkIndexEntry *aNewIndex = 0;
   int nNewIndex = 0;
   i64 nNewData = 0;
+  GcCompacted out;
   int rc = SQLITE_OK;
   int replaced = 0;
+  int bFile = chunkFileGetFilename(&cs->file)
+           && strcmp(chunkFileGetFilename(&cs->file), ":memory:")!=0;
 
   for(i=0; i<marked->nEntries; i++){
     if( gcMarksTest(marked, i) ) kept++;
     else removed++;
   }
 
-  if( removed==0 && chunkStagingRecentCount(&cs->staging)==0
-   && walStateGetDataSize(&cs->wal)==0 ){
+  /* A manifest with neither chunks nor refs does not reopen. */
+  if( (bFile && kept==0 && prollyHashIsEmpty(&cs->refs.refsHash))
+   || (removed==0 && chunkStagingRecentCount(&cs->staging)==0
+       && gcWalIsCompactedIndex(cs, bFile)) ){
     *pKept = kept;
     *pRemoved = 0;
     return SQLITE_OK;
   }
 
-  if( chunkFileGetFilename(&cs->file)
-   && strcmp(chunkFileGetFilename(&cs->file), ":memory:")!=0 ){
-    rc = gcRewriteFile(cs, marked, &aNewIndex, &nNewIndex, &nNewData,
-                       &replaced);
+  if( bFile ){
+    rc = gcRewriteFile(cs, marked, &out, &replaced);
+    nNewIndex = out.nKept;
+    nNewData = out.nData;
   }else{
     rc = gcBuildCompactedIndex(cs, marked, 0, &nNewData, &aNewIndex,
                                &nNewIndex);
   }
 
   if( rc==SQLITE_OK || replaced ){
-    i64 indexSize = (i64)nNewIndex * CHUNK_INDEX_ENTRY_SIZE;
     csIndexCacheFree(cs);
     chunkIndexSetMetadata(&cs->index, nNewIndex,
-                          CHUNK_MANIFEST_SIZE + nNewData, indexSize);
-    if( aNewIndex ) chunkIndexReplaceEntries(&cs->index, aNewIndex, nNewIndex);
-    else csIndexInstallFlat(&cs->index);
-    walStateSetOffset(&cs->wal, CHUNK_MANIFEST_SIZE + nNewData + indexSize);
+                          CHUNK_MANIFEST_SIZE + nNewData, 0);
+    chunkIndexReplaceEntries(&cs->index, aNewIndex, aNewIndex ? nNewIndex : 0);
+    if( bFile ){
+      cs->index.lazy = out.lazy;
+      cs->wal = out.wal;
+    }else{
+      walStateSetOffset(&cs->wal, CHUNK_MANIFEST_SIZE + nNewData);
+    }
     aNewIndex = 0;
 
     chunkStagingResetAfterSweep(&cs->staging);

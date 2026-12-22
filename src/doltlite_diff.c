@@ -77,7 +77,8 @@ static int masterCollectViewTriggerRows(
   }
   while( prollyCursorIsValid(&cur) ){
     const u8 *pVal; int nVal; char *z = 0;
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     rc = masterRowCanonical(pVal, nVal, &z);
     if( rc!=SQLITE_OK ) break;
     if( z ){
@@ -219,7 +220,8 @@ int doltliteMasterHasViewOrTrigger(sqlite3 *db,
   }
   while( prollyCursorIsValid(&cur) ){
     const u8 *pVal; int nVal;
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     if( doltliteSchemaRecordIsViewOrTrigger(pVal, nVal) ){
       *pFound = 1;
       break;
@@ -554,6 +556,19 @@ static int diffClassifyTablePair(
                 pParentView->aSchema, pParentView->nSchema, zName);
       if( bIdxDiff ) schemaChange = 1;
     }
+    if( !dataChange && schemaChange && !prollyHashIsEmpty(pChildRoot) ){
+      SchemaEntry *pTo = findSchemaEntry(pChildView->aSchema,
+                                         pChildView->nSchema, zName);
+      SchemaEntry *pFrom = findSchemaEntry(pParentView->aSchema,
+                                           pParentView->nSchema, zName);
+      int bAlter = 0;
+      if( pTo && pFrom ){
+        rc = doltliteSchemaDefaultsAlterRows(zName, pFrom->zSql,
+                                             zName, pTo->zSql, &bAlter);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+      dataChange = (u8)bAlter;
+    }
     if( !dataChange && !schemaChange ) return SQLITE_OK;
     return batchAppend(pCur, zHex, zName, pCommit, dataChange, schemaChange);
   }
@@ -567,6 +582,20 @@ static int diffClassifyTablePair(
     if( pRen && !doltliteFindShadowOwner(db, pParentView->aVtab,
                                          pParentView->nVtab, pRen->zName) ){
       dataChange = prollyHashCompare(&pChild->root, &pRen->root)!=0;
+      if( !dataChange ){
+        SchemaEntry *pTo = findSchemaEntry(pChildView->aSchema,
+                                           pChildView->nSchema, pChild->zName);
+        SchemaEntry *pFrom = findSchemaEntry(pParentView->aSchema,
+                                             pParentView->nSchema, pRen->zName);
+        int bAlter = 0;
+        if( pTo && pFrom ){
+          rc = doltliteSchemaDefaultsAlterRows(pRen->zName, pFrom->zSql,
+                                               pChild->zName, pTo->zSql,
+                                               &bAlter);
+          if( rc!=SQLITE_OK ) return rc;
+        }
+        dataChange = (u8)bAlter;
+      }
       return batchAppend(pCur, zHex, pChild->zName, pCommit, dataChange, 1);
     }
     if( pCur->ignoreUntracked ){

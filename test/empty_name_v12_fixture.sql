@@ -1,4 +1,3 @@
--- Run with the engine at 2c91083da1 to retain its table-key encoding.
 CREATE TABLE seed(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-Am','seed');
 SELECT dolt_checkout('-b','integer','main');

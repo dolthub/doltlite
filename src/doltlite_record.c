@@ -323,6 +323,24 @@ static int recordColValuesEqual(
   return doltliteSerialValuesEqual(&vFrom, &vTo);
 }
 
+/* A field the record lacks still holds a value when its column has a
+** default: the row reads as that default. */
+static int recordFieldHoldsValue(
+  const DoltliteColInfo *ci, int iCol,
+  const DoltliteRecordInfo *ri, int iRec
+){
+  if( iRec<ri->nField ) return 1;
+  return ci->aDefault && ci->aDefault[iCol].eType!=SQLITE_NULL;
+}
+
+static int recordFieldIsNonNull(
+  const DoltliteColInfo *ci, int iCol,
+  const DoltliteRecordInfo *ri, int iRec
+){
+  if( iRec<ri->nField ) return ri->aType[iRec]!=0;
+  return ci->aDefault && ci->aDefault[iCol].eType!=SQLITE_NULL;
+}
+
 /* -2: VIRTUAL (present, unstored). -1: not stored on this side. */
 static int recordColSlot(const DoltliteColInfo *ci, int i){
   if( doltliteColIsVirtual(ci, i) ) return -2;
@@ -426,14 +444,15 @@ void doltliteCompareSchemaRecords(
     if( fromCol<0 ){
       if( toRec<0 ) continue;
       nModified++;
-      if( toRec<toRi.nField ){
+      if( recordFieldHoldsValue(pToCi, i, &toRi, toRec) ){
         nDiffer++;
         if( bShortCircuit ) goto done;
       }
       continue;
     }
     if( toRec<0 ){
-      if( bShortCircuit && fromRec<fromRi.nField && fromRi.aType[fromRec]!=0 ){
+      if( bShortCircuit
+       && recordFieldIsNonNull(pFromCi, fromCol, &fromRi, fromRec) ){
         nDiffer++;
         goto done;
       }
@@ -441,13 +460,13 @@ void doltliteCompareSchemaRecords(
     }
     if( fromRec<0 ){
       if( bShortCircuit ){
-        if( toRec<toRi.nField && toRi.aType[toRec]!=0 ){
+        if( recordFieldIsNonNull(pToCi, i, &toRi, toRec) ){
           nDiffer++;
           goto done;
         }
       }else{
         nModified++;
-        if( toRec<toRi.nField ) nDiffer++;
+        if( recordFieldHoldsValue(pToCi, i, &toRi, toRec) ) nDiffer++;
       }
       continue;
     }
@@ -469,7 +488,9 @@ void doltliteCompareSchemaRecords(
       if( recordFindColByName(pToCi, pFromCi->azName[i])>=0 ) continue;
       fromRec = recordColSlot(pFromCi, i);
     }
-    if( fromRec<0 || fromRec>=fromRi.nField ) continue;
+    if( fromRec<0 || !recordFieldHoldsValue(pFromCi, i, &fromRi, fromRec) ){
+      continue;
+    }
     nDiffer++;
     if( bShortCircuit ) goto done;
   }

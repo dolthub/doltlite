@@ -27,3 +27,4 @@ vc_oracle_tags_test.sh
 vc_oracle_txn_commit_test.sh
 vc_oracle_version_test.sh
 vc_oracle_workspace_test.sh
+vc_oracle_commit_sign_test.sh

@@ -230,8 +230,8 @@ static int loadSchemaFromCatalogMode(
     SchemaEntry row;
     int matched = 0;
 
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = parseMasterSchemaRow(pVal, nVal, &ri, 0, 0, &row, &matched);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = parseMasterSchemaRow(pVal, nVal, &ri, 0, 0, &row, &matched);
     if( rc!=SQLITE_OK ) goto load_schema_done;
     if( matched ){
       rc = appendSchemaEntry(&aEntries, &nEntries, &nAlloc,
@@ -359,8 +359,8 @@ int loadSchemaEntryFromMaster(
     int nVal;
     int matched = 0;
 
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = parseMasterSchemaRow(pVal, nVal, &ri, zName, 1, pEntry, &matched);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = parseMasterSchemaRow(pVal, nVal, &ri, zName, 1, pEntry, &matched);
     if( rc!=SQLITE_OK ) break;
     if( matched ){
       *pFound = 1;
@@ -848,8 +848,8 @@ static int sdAppendSchemaEntryByName(
     SchemaEntry row;
     int matched = 0;
 
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = parseMasterSchemaRow(pVal, nVal, &ri, zName, 0, &row, &matched);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = parseMasterSchemaRow(pVal, nVal, &ri, zName, 0, &row, &matched);
     if( rc!=SQLITE_OK ) break;
     if( matched ){
       int dup = 0, i;

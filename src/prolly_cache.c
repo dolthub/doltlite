@@ -493,7 +493,7 @@ int prollyCacheInitSplicedLeafNode(
   int nNew = isIns ? nOld + 1 : nOld - 1;
   u8 nodeFlags = (u8)(flags & (u8)~PROLLY_NODE_SUBTREE_COUNTS);
   u16 fixedKeyLen, minKeyLen;
-  u32 nOff, totalKeyBytes;
+  u32 totalKeyBytes;
 
   if( nNew<=0 || !pData ) return 0;
   if( pOld->fixedKeyLen>0 && (!isIns || nInsKey==(int)pOld->fixedKeyLen) ){
@@ -509,7 +509,8 @@ int prollyCacheInitSplicedLeafNode(
   }
 
   memset(pOut, 0, sizeof(*pOut));
-  nOff = (u32)(nNew + 1) * 4;
+  assert( prollyNodeSameKind(nodeFlags, pData[7]) );
+  nodeFlags = pData[7];
   pOut->pData = pData;
   pOut->nData = nData;
   pOut->nDataPhys = nData;
@@ -518,10 +519,8 @@ int prollyCacheInitSplicedLeafNode(
   pOut->nItems = (u16)nNew;
   pOut->fixedKeyLen = fixedKeyLen;
   pOut->minKeyLen = minKeyLen;
-  pOut->pKeyOff = pData + 8;
-  pOut->pValOff = pData + 8 + nOff;
-  pOut->pKeyData = pData + 8 + nOff * 2;
-  totalKeyBytes = prollyNodeOffset(pOut->pKeyOff, nNew);
+  prollyNodeLocateTables(pOut);
+  totalKeyBytes = prollyNodeOffset(pOut->pKeyOff, nNew, PROLLY_OFFW(pOut->flags));
   pOut->pValData = pOut->pKeyData + totalKeyBytes;
   if( (nodeFlags & PROLLY_NODE_BLOBKEY) && nNew>=2 && minKeyLen>0 ){
     int bEndsUnchanged = (!isIns && idx>0 && idx<nOld - 1)
@@ -529,9 +528,13 @@ int prollyCacheInitSplicedLeafNode(
     if( bEndsUnchanged && minKeyLen>=pOld->commonPrefixLen ){
       pOut->commonPrefixLen = pOld->commonPrefixLen;
     }else{
-      u32 lastOff = prollyNodeOffset(pOut->pKeyOff, nNew - 1);
+      u32 lastOff = prollyNodeOffset(pOut->pKeyOff, nNew - 1, PROLLY_OFFW(pOut->flags));
       pOut->commonPrefixLen = cacheComputeCommonPrefix(
           pOut->pKeyData, pOut->pKeyData + lastOff, minKeyLen);
+    }
+    if( pOut->commonPrefixLen>0 ){
+      pOut->firstKeyByte = pOut->pKeyData[0];
+      pOut->auxFlags |= PROLLY_NODE_AUX_FIRST_BYTE;
     }
   }
   return 1;
@@ -546,7 +549,7 @@ const ProllyNode *prollyCacheInitPatchedInternalNode(
   *pTmp = *pOld;
   if( pOld->nItems>=2 && pOld->minKeyLen>0
    && (idx1==0 || idx1==(int)pOld->nItems - 1) ){
-    u32 lastOff = prollyNodeOffset(pOld->pKeyOff, pOld->nItems - 1);
+    u32 lastOff = prollyNodeOffset(pOld->pKeyOff, pOld->nItems - 1, PROLLY_OFFW(pOld->flags));
     const u8 *pK0 = (idx1==0) ? pReplaceKey : pOld->pKeyData;
     const u8 *pKL = (idx1==(int)pOld->nItems - 1)
                   ? pReplaceKey : (pOld->pKeyData + lastOff);
@@ -871,7 +874,6 @@ static int cacheKeepPrefixes(ProllyCache *cache, ProllyCacheEntry *pEntry){
     return 0;
   }
   nBasePrefix = pNode->nValuePrefix ? PROLLY_NODE_VALUE_PREFIX/2
-              : nAverage>=4096 ? PROLLY_NODE_VALUE_PREFIX
               : nAverage>=512 ? 32 : 16;
   /* A write scan drops the text key below instead of sharing a raw prefix.
   ** The shorter slot then reaches the column that scan reads next. */
@@ -997,11 +999,9 @@ static int cacheKeepPrefixes(ProllyCache *cache, ProllyCacheEntry *pEntry){
   }
   cacheWideForget(cache, pEntry);
   cacheClearChunkCVs(cache, pEntry);
-  pNode->pKeyOff = pData + (pNode->pKeyOff-pNode->pData);
-  pNode->pValOff = pData + (pNode->pValOff-pNode->pData);
-  pNode->pKeyData = pData + (pNode->pKeyData-pNode->pData);
   pNode->pValData = pData + nHead;
   pNode->pData = pData;
+  prollyNodeLocateTables(pNode);
   pNode->nDataPhys = nCompact;
   if( !pNode->nValuePrefix && nAverage>=PROLLY_CACHE_WIDE_VALUE ){
     pEntry->bWideRow = 1;
@@ -1040,8 +1040,7 @@ i64 prollyCacheCompactBytes(const ProllyNode *pNode){
   if( nAverage>=128 && nAverage<=1024 ){
     nCompact = nHead + 4 + PROLLY_CACHE_SHARED_PREFIX;
   }else{
-    nPrefix = nAverage>=4096 ? PROLLY_NODE_VALUE_PREFIX
-            : nAverage>=512 ? 32 : 16;
+    nPrefix = nAverage>=512 ? 32 : 16;
     if( nAverage<PROLLY_CACHE_WIDE_VALUE
      && (pNode->flags & PROLLY_NODE_BLOBKEY) ) nPrefix = 16;
     nCompact = nHead + (i64)pNode->nItems*(nPrefix
@@ -1316,21 +1315,26 @@ static SQLITE_INLINE void cacheApplyParsedNode(
   int nData
 ){
   const u8 *pBase = pSrc->pData;
+  if( pSrc->flags!=pData[7] ){
+    prollyNodeInitFromTrusted(pDst, pData, nData);
+    return;
+  }
   *pDst = *pSrc;
   pDst->pData = pData;
   pDst->nData = nData;
   pDst->nDataPhys = nData;
   pDst->nValuePrefix = 0;
-  pDst->pKeyOff = pSrc->pKeyOff
-    ? pData + (pSrc->pKeyOff - pBase) : 0;
-  pDst->pValOff = pSrc->pValOff
-    ? pData + (pSrc->pValOff - pBase) : 0;
-  pDst->pKeyData = pSrc->pKeyData
-    ? (pData + (pSrc->pKeyData - pBase)) : 0;
+  prollyNodeLocateTables(pDst);
   pDst->pValData = pSrc->pValData
     ? (pData + (pSrc->pValData - pBase)) : 0;
   pDst->pSubtreeCounts = pSrc->pSubtreeCounts
     ? (pData + (pSrc->pSubtreeCounts - pBase)) : 0;
+  if( pDst->nItems ){
+    pDst->auxFlags &= (u8)~(PROLLY_NODE_AUX_ZERO_VALUES|PROLLY_NODE_AUX_NONZERO_VALS);
+    pDst->auxFlags |= prollyNodeOffset(pDst->pValOff, pDst->nItems,
+                                       PROLLY_OFFW(pDst->flags))==0
+        ? PROLLY_NODE_AUX_ZERO_VALUES : PROLLY_NODE_AUX_NONZERO_VALS;
+  }
 #ifdef SQLITE_DEBUG
   {
     ProllyNode dbg;
@@ -1350,6 +1354,8 @@ static SQLITE_INLINE void cacheApplyParsedNode(
     assert( dbg.pKeyData==pDst->pKeyData );
     assert( dbg.pValData==pDst->pValData );
     assert( dbg.pSubtreeCounts==pDst->pSubtreeCounts );
+    assert( ((dbg.auxFlags ^ pDst->auxFlags)
+        & (PROLLY_NODE_AUX_ZERO_VALUES|PROLLY_NODE_AUX_NONZERO_VALS))==0 );
   }
 #endif
 }

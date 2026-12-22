@@ -9,11 +9,9 @@ typedef enum {
   CHUNK_UNKNOWN = 0,
   CHUNK_COMMIT,
   CHUNK_PROLLY_NODE,
-  CHUNK_CATALOG,
   CHUNK_WORKING_SET,
-  CHUNK_REFS,
-  CHUNK_CONFLICTS,
-  CHUNK_CONSTRAINT_VIOLATIONS
+  CHUNK_OVERFLOW_DATA,
+  CHUNK_OVERFLOW_INDEX
 } DoltliteChunkType;
 
 typedef int (*DoltliteChildCb)(void *ctx, const ProllyHash *pHash);
@@ -24,6 +22,16 @@ int doltliteEnumerateChunkChildren(
   const u8 *data,
   int nData,
   DoltliteChildCb xChild,
+  void *ctx
+);
+
+/* As above, with xLeaf called in place of xChild for a child the parent
+** says has no children of its own. */
+int doltliteEnumerateChunkChildrenEx(
+  const u8 *data,
+  int nData,
+  DoltliteChildCb xChild,
+  DoltliteChildCb xLeaf,
   void *ctx
 );
 

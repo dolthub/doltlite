@@ -623,7 +623,7 @@ want_eq "H3b_add_column_default_reads_the_default" \
 
 ND=$TMP/notadb.db
 seed_stock "$ND" "CREATE TABLE t(a INTEGER PRIMARY KEY, b); INSERT INTO t VALUES(1, zeroblob(4000));"
-dd if=/dev/zero of="$ND" bs=168 count=1 conv=notrunc 2>/dev/null
+dd if=/dev/zero of="$ND" bs=192 count=1 conv=notrunc 2>/dev/null
 dltest_expect_integrity "$ND" 'skip:header zeroed so neither engine recognizes the file'
 rm -f "$TMP/.notadb.db-lock"
 want_eq "L1_not_a_database_open_reports_like_sqlite" \

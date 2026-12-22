@@ -6,6 +6,7 @@
 #include "chunk_index.h"
 #include "prolly_hash.h"
 #include "prolly_encoding.h"
+#include "../ext/blake3/blake3.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -263,18 +264,13 @@ i64 csIndexCacheSetBudget(ChunkStore *cs, i64 nByte){
 ** needs, up to four fifths of the budget. */
 i64 csIndexCacheBudgetFor(ChunkStore *cs, i64 nByte){
   i64 nWant = 0;
-  if( cs->index.lazy.active==1 ){
+  if( cs->index.lazy.active ){
     i64 nLeaf = cs->index.lazy.nEntries
         / ((CS_INDEX_PAGE_SIZE-CS_INDEX_PAGE_HEADER_SIZE)/CHUNK_INDEX_ENTRY_SIZE)
         + cs->index.lazy.nRun;
     i64 nPage = nLeaf
         + nLeaf/((CS_INDEX_PAGE_SIZE-CS_INDEX_PAGE_HEADER_SIZE)/CS_INDEX_CHILD_SIZE)
         + cs->index.lazy.nRun;
-    nPage += nPage/8;
-    nWant = sizeof(ChunkIndexCache)
-          + nPage*(CS_INDEX_PAGE_SIZE + sizeof(ChunkIndexCachePage));
-  }else if( cs->index.lazy.active==2 ){
-    i64 nPage = cs->index.lazy.nEntries/128 + 1;
     nPage += nPage/8;
     nWant = sizeof(ChunkIndexCache)
           + nPage*(CS_INDEX_PAGE_SIZE + sizeof(ChunkIndexCachePage));
@@ -501,137 +497,13 @@ int csSearchIndex(
   return -1;
 }
 
-int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e){
+static int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e){
   u32 sz = CS_READ_U32(aBuf + PROLLY_HASH_SIZE + 8);
   if( sz > (u32)0x7fffffff ) return SQLITE_CORRUPT;
   memcpy(e->hash.data, aBuf, PROLLY_HASH_SIZE);
   e->offset = CS_READ_I64(aBuf + PROLLY_HASH_SIZE);
   e->size = (int)sz;
   return SQLITE_OK;
-}
-
-static int csVisitFlat(ChunkStore *cs, CsIndexVisitor xVisit, void *pCtx){
-  u8 a[4096];
-  ProllyHash previous;
-  int i = 0;
-  int nEntries = (int)(cs->index.nIndexSize/CHUNK_INDEX_ENTRY_SIZE);
-  while( i<nEntries ){
-    int j;
-    int n = MIN(nEntries-i, (int)sizeof(a)/CHUNK_INDEX_ENTRY_SIZE);
-    int rc = csReadSliced(cs, a, n*CHUNK_INDEX_ENTRY_SIZE,
-                         cs->index.iIndexOffset+(i64)i*CHUNK_INDEX_ENTRY_SIZE);
-    if( rc!=SQLITE_OK ) return rc;
-    for(j=0; j<n; j++, i++){
-      ChunkIndexEntry e;
-      rc = csDeserializeIndexEntry(a+j*CHUNK_INDEX_ENTRY_SIZE, &e);
-      if( rc!=SQLITE_OK
-       || !csIndexEntryInBounds(&e, CHUNK_MANIFEST_SIZE, cs->index.iIndexOffset)
-       || (i>0 && prollyHashCompare(&previous, &e.hash)>=0) ){
-        return SQLITE_CORRUPT;
-      }
-      previous = e.hash;
-      if( xVisit ){
-        rc = xVisit(pCtx, &e);
-        if( rc!=SQLITE_OK ) return rc;
-      }
-    }
-  }
-  return SQLITE_OK;
-}
-
-static u64 csHashPrefix64(const u8 *p){
-  u64 v = 0;
-  int i;
-  for(i=0; i<8; i++) v = (v<<8) | p[i];
-  return v;
-}
-
-/* Flat blocks carry no content hash; the cache key is a mix of the offset,
-** and the cache never outlives the file it was filled from. */
-static int csReadFlatBlock(
-  ChunkStore *cs, const ChunkIndexRun *pRun, int first, int n,
-  u8 *aBuf, const u8 **pa
-){
-  i64 iOffset = pRun->iRootOffset+(i64)first*CHUNK_INDEX_ENTRY_SIZE;
-  int nBody = n*CHUNK_INDEX_ENTRY_SIZE;
-  u64 mix = (u64)iOffset*0x9E3779B97F4A7C15ULL;
-  ProllyHash key;
-  const u8 *aHit;
-  int rc;
-  memset(&key, 0, sizeof(key));
-  memcpy(key.data, &mix, sizeof(mix));
-  aHit = csIndexCacheFind(cs, pRun, iOffset, nBody, &key);
-  if( aHit ){
-    *pa = aHit;
-    return SQLITE_OK;
-  }
-  rc = csReadSliced(cs, aBuf, nBody, iOffset);
-  if( rc!=SQLITE_OK ) return rc;
-  csIndexCachePut(cs, pRun, iOffset, nBody, &key, aBuf);
-  *pa = aBuf;
-  return SQLITE_OK;
-}
-
-/* Each probe is a 4 KB block. Hashes are uniform, so interpolating
-** on the hash prefix lands on the right block in about one read; bisect
-** after a few probes so a skewed index stays logarithmic. */
-static int csFlatLookup(
-  ChunkStore *cs, const ProllyHash *h, ChunkIndexEntry *e, int *pFound
-){
-  u8 aBuf[4096];
-  const ChunkIndexRun *pRun = &cs->index.lazy.aRun[0];
-  int lo = 0, hi = pRun->nEntries-1;
-  u64 k = csHashPrefix64(h->data);
-  u64 kLo = 0, kHi = ~(u64)0;
-  int nProbe = 0;
-  while( lo<=hi ){
-    int guess = lo+(hi-lo)/2;
-    const u8 *a;
-    int first, n, l, r, rc;
-    if( nProbe++<4 && k>=kLo && k<=kHi && kHi>kLo ){
-      double f = (double)(k-kLo)/((double)(kHi-kLo)+1.0);
-      guess = lo + (int)(f*(double)(hi-lo+1));
-      if( guess<lo ) guess = lo;
-      if( guess>hi ) guess = hi;
-    }
-    first = (guess/128)*128;
-    n = MIN(128, pRun->nEntries-first);
-    l = 0;
-    r = n-1;
-    rc = csReadFlatBlock(cs, pRun, first, n, aBuf, &a);
-    if( rc!=SQLITE_OK ) return rc;
-    while( l<=r ){
-      int mid = l+(r-l)/2;
-      int cmp = memcmp(a+mid*CHUNK_INDEX_ENTRY_SIZE, h->data, PROLLY_HASH_SIZE);
-      if( cmp==0 ){
-        rc = csDeserializeIndexEntry(a+mid*CHUNK_INDEX_ENTRY_SIZE, e);
-        if( rc==SQLITE_OK ) *pFound = 1;
-        return rc;
-      }
-      if( cmp<0 ) l = mid+1;
-      else r = mid-1;
-    }
-    if( l==0 ){
-      hi = first-1;
-      kHi = csHashPrefix64(a);
-    }else if( l==n ){
-      lo = first+n;
-      kLo = csHashPrefix64(a+(n-1)*CHUNK_INDEX_ENTRY_SIZE);
-    }else{
-      break;
-    }
-  }
-  return SQLITE_OK;
-}
-
-void csIndexInstallFlat(ChunkIndex *p){
-  chunkIndexReplaceEntries(p, 0, 0);
-  p->lazy.active = p->nIndexSize>0 ? 2 : 0;
-  p->lazy.nRun = p->lazy.active ? 1 : 0;
-  p->lazy.aRun[0].iRootOffset = p->iIndexOffset;
-  p->lazy.aRun[0].iDataEnd = p->iIndexOffset;
-  p->lazy.aRun[0].nEntries = (int)(p->nIndexSize/CHUNK_INDEX_ENTRY_SIZE);
-  p->lazy.nEntries = p->lazy.aRun[0].nEntries;
 }
 
 static int csLazyPageShape(
@@ -938,7 +810,6 @@ int csIndexLookup(
   }
   if( !pLazy->active ) return SQLITE_OK;
   if( !cs->file.pFile ) return SQLITE_CANTOPEN;
-  if( pLazy->active==2 ) return csFlatLookup(cs, pHash, pEntry, pFound);
   for(i=pLazy->nRun-1; i>=0; i--){
     int rc = csRunLookup(cs, &pLazy->aRun[i], pHash, pEntry, pFound);
     if( rc!=SQLITE_OK || *pFound ) return rc;
@@ -1100,11 +971,7 @@ int csVisitIndexFrom(
   filter.iMinOffset = iMinOffset;
   filter.xVisit = xVisit;
   filter.pCtx = pCtx;
-  if( p->active==2 ){
-    if( p->aRun[0].iDataEnd>iMinOffset ){
-      rc = csVisitFlat(cs, csIndexFilterVisit, &filter);
-    }
-  }else if( p->active ){
+  if( p->active ){
     for(i=0; rc==SQLITE_OK && i<p->nRun; i++){
       if( p->aRun[i].iDataEnd<=iMinOffset ) continue;
       rc = csCollectRun(cs, &p->aRun[i], 0, csIndexFilterVisit, &filter);
@@ -1118,17 +985,6 @@ int csVisitIndexFrom(
 
 int csVisitIndex(ChunkStore *cs, CsIndexVisitor xVisit, void *pCtx){
   return csVisitIndexFrom(cs, 0, xVisit, pCtx);
-}
-
-typedef struct CsIndexCollect CsIndexCollect;
-struct CsIndexCollect {
-  ChunkIndexEntry *a;
-  int n;
-};
-static int csIndexCollect(void *pCtx, const ChunkIndexEntry *e){
-  CsIndexCollect *p = pCtx;
-  p->a[p->n++] = *e;
-  return SQLITE_OK;
 }
 
 static int csIndexEntryOffsetCmp(const void *a, const void *b){
@@ -1158,13 +1014,7 @@ int csMaterializeIndex(ChunkStore *cs){
   aLazy = sqlite3_malloc64(
       (sqlite3_uint64)lazy.nEntries*sizeof(ChunkIndexEntry));
   if( !aLazy ) return SQLITE_NOMEM;
-  if( lazy.active==2 ){
-    CsIndexCollect collect;
-    collect.a = aLazy;
-    collect.n = 0;
-    rc = csVisitFlat(cs, csIndexCollect, &collect);
-    i = collect.n;
-  }else{
+  {
     int r;
     rc = SQLITE_OK;
     for(r=0; rc==SQLITE_OK && r<lazy.nRun; r++){
@@ -1216,106 +1066,6 @@ int csMaterializeIndex(ChunkStore *cs){
   while( j<cs->index.nIndex ) aMerged[k++] = cs->index.aIndex[j++];
   sqlite3_free(aLazy);
   chunkIndexReplaceEntries(&cs->index, aMerged, k);
-  return SQLITE_OK;
-}
-
-static int csValidateIndexEntries(
-  const ChunkIndexEntry *aIndex,
-  int nIndex,
-  i64 iIndexOffset
-){
-  int i;
-  for( i=0; i<nIndex; i++ ){
-    const ChunkIndexEntry *e = &aIndex[i];
-    if( !csIndexEntryInBounds(e, CHUNK_MANIFEST_SIZE, iIndexOffset) ){
-      return SQLITE_CORRUPT;
-    }
-    if( i>0 && prollyHashCompare(&aIndex[i-1].hash, &e->hash) >= 0 ){
-      return SQLITE_CORRUPT;
-    }
-  }
-  return SQLITE_OK;
-}
-
-int csReadIndex(ChunkStore *cs){
-  int rc;
-  i64 nEntries64;
-  int nEntries;
-  int i;
-  i64 fileSize = 0;
-
-  memset(&cs->index.lazy, 0, sizeof(cs->index.lazy));
-  csIndexBloomInvalidate(&cs->index);
-  csIndexDirInvalidate(&cs->index);
-  if( cs->index.nIndexSize == 0 ){
-    cs->index.nIndex = 0;
-    csIndexBloomFree(&cs->index);
-    csIndexDirFree(&cs->index);
-    return SQLITE_OK;
-  }
-  if( cs->index.nChunks == 0 ){
-    return SQLITE_CORRUPT;
-  }
-
-  nEntries64 = cs->index.nIndexSize / CHUNK_INDEX_ENTRY_SIZE;
-  if( nEntries64 * CHUNK_INDEX_ENTRY_SIZE != cs->index.nIndexSize ){
-    return SQLITE_CORRUPT;
-  }
-  if( nEntries64 > INT_MAX ){
-    return SQLITE_TOOBIG;
-  }
-  nEntries = (int)nEntries64;
-  /* nChunks includes WAL; index compacted. */
-  if( nEntries > cs->index.nChunks ){
-    return SQLITE_CORRUPT;
-  }
-
-  if( cs->index.iIndexOffset < 0 || cs->index.nIndexSize < 0 ){
-    return SQLITE_CORRUPT;
-  }
-  if( cs->file.pFile==0 ) return SQLITE_IOERR;
-  rc = sqlite3OsFileSize(cs->file.pFile, &fileSize);
-  if( rc != SQLITE_OK ) return rc;
-  if( fileSize > 0
-   && (cs->index.iIndexOffset > fileSize
-       || cs->index.nIndexSize > fileSize - cs->index.iIndexOffset) ){
-    return SQLITE_CORRUPT;
-  }
-
-  if( nEntries>8192 ){
-    rc = csVisitFlat(cs, 0, 0);
-    if( rc==SQLITE_OK ) csIndexInstallFlat(&cs->index);
-    return rc;
-  }
-
-  cs->index.aIndex = (ChunkIndexEntry *)sqlite3_malloc(
-    nEntries * (int)sizeof(ChunkIndexEntry)
-  );
-  if( cs->index.aIndex == 0 ) return SQLITE_NOMEM;
-  cs->index.nIndex = nEntries;
-
-  assert( sizeof(ChunkIndexEntry)>=CHUNK_INDEX_ENTRY_SIZE );
-  rc = csReadSliced(cs, cs->index.aIndex, cs->index.nIndexSize,
-                   cs->index.iIndexOffset);
-  /* Decode backwards so padding cannot overwrite unread entries. */
-  for(i=nEntries-1; rc==SQLITE_OK && i>=0; i--){
-    ChunkIndexEntry e;
-    rc = csDeserializeIndexEntry(
-        (u8*)cs->index.aIndex+(i64)i*CHUNK_INDEX_ENTRY_SIZE, &e);
-    if( rc==SQLITE_OK ) cs->index.aIndex[i] = e;
-  }
-
-  if( rc==SQLITE_OK ){
-    rc = csValidateIndexEntries(cs->index.aIndex, nEntries,
-                               cs->index.iIndexOffset);
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(cs->index.aIndex);
-    cs->index.aIndex = 0;
-    cs->index.nIndex = 0;
-    return rc;
-  }
-
   return SQLITE_OK;
 }
 
@@ -1398,6 +1148,74 @@ static int csDedupSortedEntries(ChunkIndexEntry *a, int n){
     }
   }
   return nUnique;
+}
+
+/* The index of a compacted file is the checkpoint its WAL opens with. When
+** no checkpoint could be loaded, the chunks before the WAL are indexed by
+** reading and hashing each one. */
+int csReadIndex(ChunkStore *cs){
+  i64 iOff = CHUNK_MANIFEST_SIZE, iEnd = cs->index.iIndexOffset;
+  ChunkIndexEntry *a = 0;
+  u8 *aBuf = 0;
+  int n = 0, nAlloc = 0, rc = SQLITE_OK;
+
+  chunkIndexReplaceEntries(&cs->index, 0, 0);
+  if( cs->index.nIndexSize!=0 ) return SQLITE_CORRUPT;
+  if( iOff<iEnd && (aBuf = sqlite3_malloc(CS_SCAN_WINDOW))==0 ){
+    return SQLITE_NOMEM;
+  }
+  while( rc==SQLITE_OK && iOff<iEnd ){
+    u8 aLen[4];
+    u32 sz;
+    if( iEnd-iOff<4 ){ rc = SQLITE_CORRUPT; break; }
+    rc = csReadSliced(cs, aLen, 4, iOff);
+    if( rc!=SQLITE_OK ) break;
+    sz = CS_READ_U32(aLen);
+    if( sz>(u32)0x7fffffff || (i64)sz>iEnd-iOff-4 || n==INT_MAX ){
+      rc = SQLITE_CORRUPT;
+      break;
+    }
+    if( n==nAlloc ){
+      int nNew = nAlloc>INT_MAX/2 ? INT_MAX : nAlloc ? nAlloc*2 : 256;
+      ChunkIndexEntry *aNew = sqlite3_realloc64(a,
+          (sqlite3_uint64)nNew*sizeof(*a));
+      if( !aNew ){ rc = SQLITE_NOMEM; break; }
+      a = aNew;
+      nAlloc = nNew;
+    }
+    if( sz<=(u32)CS_SCAN_WINDOW ){
+      if( sz>0 ) rc = csReadSliced(cs, aBuf, (int)sz, iOff+4);
+      if( rc!=SQLITE_OK ) break;
+      prollyHashCompute(aBuf, (int)sz, &a[n].hash);
+    }else{
+      blake3_hasher hasher;
+      u32 nRem = sz;
+      blake3_hasher_init(&hasher);
+      while( nRem>0 ){
+        u32 nRead = nRem>(u32)CS_SCAN_WINDOW ? (u32)CS_SCAN_WINDOW : nRem;
+        rc = csReadSliced(cs, aBuf, (int)nRead, iOff+4+(i64)(sz-nRem));
+        if( rc!=SQLITE_OK ) break;
+        blake3_hasher_update(&hasher, aBuf, (size_t)nRead);
+        nRem -= nRead;
+      }
+      if( rc!=SQLITE_OK ) break;
+      blake3_hasher_finalize(&hasher, a[n].hash.data, PROLLY_HASH_SIZE);
+    }
+    a[n].offset = iOff;
+    a[n].size = (int)sz;
+    n++;
+    iOff += 4+(i64)sz;
+  }
+  sqlite3_free(aBuf);
+  if( rc==SQLITE_IOERR_SHORT_READ ) rc = SQLITE_CORRUPT;
+  if( rc!=SQLITE_OK || n==0 ){
+    sqlite3_free(a);
+    return rc;
+  }
+  qsort(a, n, sizeof(*a), csIndexEntryCmp);
+  n = csDedupSortedEntries(a, n);
+  chunkIndexReplaceEntries(&cs->index, a, n);
+  return SQLITE_OK;
 }
 
 static int csIndexLowerBound(

@@ -11,7 +11,7 @@ run_test "fresh_select_shows_default_agent" \
   "AGENT.md|1" "$DB"
 
 run_test "fresh_agent_documents_beta_contracts" \
-  "SELECT instr(doc_text, 'storage format version 12') > 0,
+  "SELECT instr(doc_text, 'storage format version 13') > 0,
           instr(doc_text, 'dolt_push') > 0,
           instr(doc_text, 'dolt_constraint_violations') > 0,
           instr(doc_text, 'one transaction may write only one file-backed') > 0,

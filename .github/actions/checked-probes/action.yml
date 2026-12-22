@@ -77,11 +77,11 @@ runs:
       set -o pipefail
       {
         make -j$(nproc) DOLTLITE_PROLLY_CHECK=1 \
-          doltlite.exe doltlite-remotesrv.exe doltlite-lib
-        rm -f doltlite.exe
+          doltlite.exe doltlite-remotesrv.exe doltlite-migrate.exe doltlite-lib
+        rm -f doltlite.exe doltlite-migrate.exe
         make -j$(nproc) DOLTLITE_PROLLY_CHECK=1 \
-          'T.link=$(T.cc.sqlite) -static' doltlite.exe
-        bash ../test/windows_runtime_dependencies.sh doltlite.exe libdoltlite.dll
+          'T.link=$(T.cc.sqlite) -static' doltlite.exe doltlite-migrate.exe
+        bash ../test/windows_runtime_dependencies.sh doltlite.exe doltlite-migrate.exe libdoltlite.dll
         make DOLTLITE_PROLLY=1 DOLTLITE_PROLLY_CHECK=1 sqlite3.c sqlite3.h
         cc $CFLAGS -I. -I../src \
           -o doltlite_regression_test_c \

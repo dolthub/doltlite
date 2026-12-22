@@ -36,7 +36,7 @@ case "$(uname -s)" in
   *)
     module="$tmp/vec1.so"
     "$cc_bin" -O2 -fPIC -shared -I"$build_dir" \
-      "$repo_dir/ext/vec1/vec1.c" -o "$module"
+      "$repo_dir/ext/vec1/vec1.c" -lm -o "$module"
     ;;
 esac
 "$tmp/default" load "$module"

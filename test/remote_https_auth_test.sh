@@ -162,7 +162,7 @@ token=$("$TMP/creds_token" "$TMP/cc" localhost) || {
 
 tls_request() {
   local header_name="$1"
-  printf 'GET /repo.db/refs HTTP/1.1\r\nHost: localhost\r\n%s: Bearer %s\r\nConnection: close\r\n\r\n' \
+  printf 'GET /repo.db/refs HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n%s: Bearer %s\r\nConnection: close\r\n\r\n' \
     "$header_name" "$token" | \
     openssl s_client -quiet -connect "localhost:$PORT" -servername localhost \
       -CAfile "$TMP/cert.pem" 2>/dev/null || true
@@ -170,7 +170,7 @@ tls_request() {
 
 tls_auth_value_request() {
   local auth_value="$1"
-  printf 'GET /repo.db/refs HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nConnection: close\r\n\r\n' \
+  printf 'GET /repo.db/refs HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\nAuthorization: %s\r\nConnection: close\r\n\r\n' \
     "$auth_value" | \
     openssl s_client -quiet -connect "localhost:$PORT" -servername localhost \
       -CAfile "$TMP/cert.pem" 2>/dev/null || true

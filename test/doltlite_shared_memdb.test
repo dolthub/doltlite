@@ -26,7 +26,7 @@ do_test 1.4 {
 do_test 1.5 {
   db2 eval { INSERT INTO t VALUES(2,'b'); SELECT dolt_branch('f') }
   db eval { SELECT id FROM t ORDER BY id; SELECT group_concat(name) FROM dolt_branches }
-} {1 2 main,f}
+} {1 2 f,main}
 do_test 1.6 {
   db eval { BEGIN; INSERT INTO t VALUES(3,'c') }
   set r [catchsql { INSERT INTO t VALUES(4,'d') } db2]

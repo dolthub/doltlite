@@ -384,20 +384,16 @@ static void test_gc_live_allocation_budget(void){
           strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
     sqlite3_close(db);
     db = 0;
-    rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), resultPath,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB);
-    check("live_allocation_open_compacted_index", rc==SQLITE_OK);
-    if( rc!=SQLITE_OK ) break;
-    chunkIndexReplaceEntries(&cs.index, 0, 0);
     oldLimit = sqlite3_hard_heap_limit64(
         sqlite3_memory_used()+256*1024);
-    rc = csReadIndex(&cs);
+    rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), resultPath,
+                        SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB);
     sqlite3_hard_heap_limit64(oldLimit);
-    check("live_allocation_read_index_without_full_copy", rc==SQLITE_OK);
-    if( rc==SQLITE_OK ){
-      rc = chunkStoreHas(&cs, &dead, &has);
-      check("live_allocation_lazy_lookup", rc==SQLITE_OK && !has);
-    }
+    check("live_allocation_open_index_without_full_copy",
+          rc==SQLITE_OK && cs.index.lazy.active && cs.index.nIndex==0);
+    if( rc!=SQLITE_OK ) break;
+    rc = chunkStoreHas(&cs, &dead, &has);
+    check("live_allocation_lazy_lookup", rc==SQLITE_OK && !has);
     chunkStoreClose(&cs);
     rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), resultPath,
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
@@ -410,7 +406,7 @@ static void test_gc_live_allocation_budget(void){
         rc = csWriteWalCheckpoint(&cs, 1, &wrote);
         sqlite3_hard_heap_limit64(oldLimit);
       }
-      check("live_allocation_checkpoint_with_1mib_headroom", rc==SQLITE_OK && wrote);
+      check("live_allocation_no_checkpoint_owed", rc==SQLITE_OK && !wrote);
       chunkStoreUnlock(&cs);
       chunkStoreClose(&cs);
     }
@@ -665,62 +661,6 @@ static void test_index_spool_read_error(void){
   }
   failNextSpoolRead = 0;
   csIndexSpoolFree(p);
-}
-
-#define LARGE_INDEX_COUNT (67108864+129)
-#define LARGE_INDEX_OFFSET (CHUNK_MANIFEST_SIZE+5)
-static int largeIndexRead(sqlite3_file *f, void *buf, int n, sqlite3_int64 off){
-  u8 *a = buf;
-  int i;
-  (void)f;
-  if( off<LARGE_INDEX_OFFSET || (off-LARGE_INDEX_OFFSET)%32 || n%32 ){
-    return SQLITE_IOERR;
-  }
-  for(i=0; i<n; i+=32){
-    ProllyHash h;
-    int key = (int)((off-LARGE_INDEX_OFFSET+i)/32);
-    indexTestHash(&h, key);
-    memcpy(a+i, h.data, PROLLY_HASH_SIZE);
-    CS_WRITE_I64(a+i+20, CHUNK_MANIFEST_SIZE);
-    CS_WRITE_U32(a+i+28, 1);
-  }
-  return SQLITE_OK;
-}
-static int largeIndexSize(sqlite3_file *f, sqlite3_int64 *size){
-  (void)f;
-  *size = LARGE_INDEX_OFFSET+(sqlite3_int64)LARGE_INDEX_COUNT*32;
-  return SQLITE_OK;
-}
-static void test_index_over_2gib(void){
-  sqlite3_io_methods methods;
-  sqlite3_file file;
-  ChunkStore cs;
-  ChunkIndexEntry e;
-  ProllyHash h;
-  sqlite3_int64 oldLimit;
-  int found = 0, rc;
-  memset(&methods, 0, sizeof(methods));
-  methods.iVersion = 1;
-  methods.xRead = largeIndexRead;
-  methods.xFileSize = largeIndexSize;
-  file.pMethods = &methods;
-  memset(&cs, 0, sizeof(cs));
-  cs.file.pFile = &file;
-  chunkIndexSetMetadata(&cs.index, LARGE_INDEX_COUNT, LARGE_INDEX_OFFSET,
-                       (sqlite3_int64)LARGE_INDEX_COUNT*32);
-  oldLimit = sqlite3_hard_heap_limit64(sqlite3_memory_used()+256*1024);
-  rc = csReadIndex(&cs);
-  check("flat_index_over_2gib_with_256kib", rc==SQLITE_OK);
-  if( rc==SQLITE_OK ){
-    indexTestHash(&h, LARGE_INDEX_COUNT-1);
-    rc = csIndexLookup(&cs, &h, &e, &found);
-    check("flat_index_lookup_beyond_2gib", rc==SQLITE_OK && found && e.size==1);
-    indexTestHash(&h, LARGE_INDEX_COUNT);
-    rc = csIndexLookup(&cs, &h, &e, &found);
-    check("flat_index_absent_beyond_2gib", rc==SQLITE_OK && !found);
-  }
-  chunkIndexReplaceEntries(&cs.index, 0, 0);
-  sqlite3_hard_heap_limit64(oldLimit);
 }
 
 static void test_gc_active_statements(void){
@@ -998,7 +938,6 @@ int main(void){
   test_index_spool_bounds();
   test_index_spool_in_ram();
   test_index_spool_read_error();
-  test_index_over_2gib();
 
   return dlTestSummary();
 }

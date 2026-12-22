@@ -48,8 +48,8 @@ nrows=$(echo "$out" | sed -n '4p' | tr -d '\r')
 # First line is the commit hash (content-addressed commit object; may include
 # author/timestamp and is not pinned here). Table and DB content hashes are.
 check "row_count" "500" "$nrows"
-check "hashof_table" "fe688e6266b01f5643b9cb17d4a51f4c9283d422" "$table_hash"
-check "hashof_db" "200d68603844d3d6b9bc4d5ec69da5bf6c12190a" "$db_hash"
+check "hashof_table" "c02c1b5826ed5f3a197539d70d6140793e7c7ef4" "$table_hash"
+check "hashof_db" "d9d68f9883217c4b83a2c5d5746cad5092439a43" "$db_hash"
 
 # Rebuild the same logical content and re-check; content-addressed roots must
 # match even across a fresh file.

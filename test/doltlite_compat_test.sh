@@ -121,11 +121,16 @@ build_old() {  # build_old <tag> -> echoes binary path, rc!=0 on failure
   rm -rf "$wt"
   git -C "$REPO_ROOT" worktree add --force --detach "$wt" "$tag" \
       >"$CACHE_DIR/$tag/build.log" 2>&1 || return 1
-  ( cd "$wt" && ./configure && make -j"$JOBS" doltlite ) \
+  ( cd "$wt" && ./configure && make -j"$JOBS" doltlite && ( make -j"$JOBS" doltlite-lib || true ) ) \
       >>"$CACHE_DIR/$tag/build.log" 2>&1
   local rc=$?
   if [ $rc -eq 0 ] && [ -x "$wt/doltlite" ]; then
     cp "$wt/doltlite" "$bin"
+    for ext in so dylib; do
+      if [ -f "$wt/libdoltlite.$ext" ]; then
+        cp "$wt/libdoltlite.$ext" "$CACHE_DIR/$tag/libdoltlite.$ext"
+      fi
+    done
   else
     rc=1
   fi

@@ -1,9 +1,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#if !defined(_WIN32)
-#include <pthread.h>
-#endif
 #include "sqliteInt.h"
 #include "prolly_hash.h"
 #include "prolly_xxhash.h"
@@ -70,7 +67,7 @@ static const struct { int key; u32 h; } aXxh[] = {
   {31, 0xf5b8a0e0u},
 };
 
-/* Weibull grid, float bit-for-bit. */
+/* Split grid, pinned: a different answer is a different format. */
 static const struct {
   u32 size;
   u32 thisSize;
@@ -780,31 +777,31 @@ static const struct {
   {12000u, 8u, 0x00000000u, 1},
   {12000u, 8u, 0x00000001u, 1},
   {12000u, 8u, 0x00000100u, 1},
-  {12000u, 8u, 0x7fffffffu, 1},
-  {12000u, 8u, 0x80000000u, 1},
-  {12000u, 8u, 0xffffffffu, 1},
+  {12000u, 8u, 0x7fffffffu, 0},
+  {12000u, 8u, 0x80000000u, 0},
+  {12000u, 8u, 0xffffffffu, 0},
   {12000u, 8u, 0x12345678u, 1},
-  {12000u, 8u, 0xabcdef01u, 1},
-  {12000u, 8u, 0x55aa55aau, 1},
+  {12000u, 8u, 0xabcdef01u, 0},
+  {12000u, 8u, 0x55aa55aau, 0},
   {12000u, 8u, 0x0f0f0f0fu, 1},
   {12000u, 16u, 0x00000000u, 1},
   {12000u, 16u, 0x00000001u, 1},
   {12000u, 16u, 0x00000100u, 1},
-  {12000u, 16u, 0x7fffffffu, 1},
-  {12000u, 16u, 0x80000000u, 1},
-  {12000u, 16u, 0xffffffffu, 1},
+  {12000u, 16u, 0x7fffffffu, 0},
+  {12000u, 16u, 0x80000000u, 0},
+  {12000u, 16u, 0xffffffffu, 0},
   {12000u, 16u, 0x12345678u, 1},
-  {12000u, 16u, 0xabcdef01u, 1},
-  {12000u, 16u, 0x55aa55aau, 1},
+  {12000u, 16u, 0xabcdef01u, 0},
+  {12000u, 16u, 0x55aa55aau, 0},
   {12000u, 16u, 0x0f0f0f0fu, 1},
   {12000u, 24u, 0x00000000u, 1},
   {12000u, 24u, 0x00000001u, 1},
   {12000u, 24u, 0x00000100u, 1},
-  {12000u, 24u, 0x7fffffffu, 1},
-  {12000u, 24u, 0x80000000u, 1},
-  {12000u, 24u, 0xffffffffu, 1},
+  {12000u, 24u, 0x7fffffffu, 0},
+  {12000u, 24u, 0x80000000u, 0},
+  {12000u, 24u, 0xffffffffu, 0},
   {12000u, 24u, 0x12345678u, 1},
-  {12000u, 24u, 0xabcdef01u, 1},
+  {12000u, 24u, 0xabcdef01u, 0},
   {12000u, 24u, 0x55aa55aau, 1},
   {12000u, 24u, 0x0f0f0f0fu, 1},
   {12000u, 32u, 0x00000000u, 1},
@@ -812,9 +809,9 @@ static const struct {
   {12000u, 32u, 0x00000100u, 1},
   {12000u, 32u, 0x7fffffffu, 1},
   {12000u, 32u, 0x80000000u, 1},
-  {12000u, 32u, 0xffffffffu, 1},
+  {12000u, 32u, 0xffffffffu, 0},
   {12000u, 32u, 0x12345678u, 1},
-  {12000u, 32u, 0xabcdef01u, 1},
+  {12000u, 32u, 0xabcdef01u, 0},
   {12000u, 32u, 0x55aa55aau, 1},
   {12000u, 32u, 0x0f0f0f0fu, 1},
   {12000u, 64u, 0x00000000u, 1},
@@ -822,7 +819,7 @@ static const struct {
   {12000u, 64u, 0x00000100u, 1},
   {12000u, 64u, 0x7fffffffu, 1},
   {12000u, 64u, 0x80000000u, 1},
-  {12000u, 64u, 0xffffffffu, 1},
+  {12000u, 64u, 0xffffffffu, 0},
   {12000u, 64u, 0x12345678u, 1},
   {12000u, 64u, 0xabcdef01u, 1},
   {12000u, 64u, 0x55aa55aau, 1},
@@ -832,7 +829,7 @@ static const struct {
   {12000u, 100u, 0x00000100u, 1},
   {12000u, 100u, 0x7fffffffu, 1},
   {12000u, 100u, 0x80000000u, 1},
-  {12000u, 100u, 0xffffffffu, 1},
+  {12000u, 100u, 0xffffffffu, 0},
   {12000u, 100u, 0x12345678u, 1},
   {12000u, 100u, 0xabcdef01u, 1},
   {12000u, 100u, 0x55aa55aau, 1},
@@ -842,7 +839,7 @@ static const struct {
   {12000u, 128u, 0x00000100u, 1},
   {12000u, 128u, 0x7fffffffu, 1},
   {12000u, 128u, 0x80000000u, 1},
-  {12000u, 128u, 0xffffffffu, 1},
+  {12000u, 128u, 0xffffffffu, 0},
   {12000u, 128u, 0x12345678u, 1},
   {12000u, 128u, 0xabcdef01u, 1},
   {12000u, 128u, 0x55aa55aau, 1},
@@ -852,7 +849,7 @@ static const struct {
   {12000u, 256u, 0x00000100u, 1},
   {12000u, 256u, 0x7fffffffu, 1},
   {12000u, 256u, 0x80000000u, 1},
-  {12000u, 256u, 0xffffffffu, 1},
+  {12000u, 256u, 0xffffffffu, 0},
   {12000u, 256u, 0x12345678u, 1},
   {12000u, 256u, 0xabcdef01u, 1},
   {12000u, 256u, 0x55aa55aau, 1},
@@ -862,7 +859,7 @@ static const struct {
   {12000u, 400u, 0x00000100u, 1},
   {12000u, 400u, 0x7fffffffu, 1},
   {12000u, 400u, 0x80000000u, 1},
-  {12000u, 400u, 0xffffffffu, 1},
+  {12000u, 400u, 0xffffffffu, 0},
   {12000u, 400u, 0x12345678u, 1},
   {12000u, 400u, 0xabcdef01u, 1},
   {12000u, 400u, 0x55aa55aau, 1},
@@ -872,7 +869,7 @@ static const struct {
   {12000u, 512u, 0x00000100u, 1},
   {12000u, 512u, 0x7fffffffu, 1},
   {12000u, 512u, 0x80000000u, 1},
-  {12000u, 512u, 0xffffffffu, 1},
+  {12000u, 512u, 0xffffffffu, 0},
   {12000u, 512u, 0x12345678u, 1},
   {12000u, 512u, 0xabcdef01u, 1},
   {12000u, 512u, 0x55aa55aau, 1},
@@ -880,11 +877,11 @@ static const struct {
   {16383u, 8u, 0x00000000u, 1},
   {16383u, 8u, 0x00000001u, 1},
   {16383u, 8u, 0x00000100u, 1},
-  {16383u, 8u, 0x7fffffffu, 1},
-  {16383u, 8u, 0x80000000u, 1},
-  {16383u, 8u, 0xffffffffu, 1},
+  {16383u, 8u, 0x7fffffffu, 0},
+  {16383u, 8u, 0x80000000u, 0},
+  {16383u, 8u, 0xffffffffu, 0},
   {16383u, 8u, 0x12345678u, 1},
-  {16383u, 8u, 0xabcdef01u, 1},
+  {16383u, 8u, 0xabcdef01u, 0},
   {16383u, 8u, 0x55aa55aau, 1},
   {16383u, 8u, 0x0f0f0f0fu, 1},
   {16383u, 16u, 0x00000000u, 1},
@@ -892,9 +889,9 @@ static const struct {
   {16383u, 16u, 0x00000100u, 1},
   {16383u, 16u, 0x7fffffffu, 1},
   {16383u, 16u, 0x80000000u, 1},
-  {16383u, 16u, 0xffffffffu, 1},
+  {16383u, 16u, 0xffffffffu, 0},
   {16383u, 16u, 0x12345678u, 1},
-  {16383u, 16u, 0xabcdef01u, 1},
+  {16383u, 16u, 0xabcdef01u, 0},
   {16383u, 16u, 0x55aa55aau, 1},
   {16383u, 16u, 0x0f0f0f0fu, 1},
   {16383u, 24u, 0x00000000u, 1},
@@ -902,7 +899,7 @@ static const struct {
   {16383u, 24u, 0x00000100u, 1},
   {16383u, 24u, 0x7fffffffu, 1},
   {16383u, 24u, 0x80000000u, 1},
-  {16383u, 24u, 0xffffffffu, 1},
+  {16383u, 24u, 0xffffffffu, 0},
   {16383u, 24u, 0x12345678u, 1},
   {16383u, 24u, 0xabcdef01u, 1},
   {16383u, 24u, 0x55aa55aau, 1},
@@ -912,7 +909,7 @@ static const struct {
   {16383u, 32u, 0x00000100u, 1},
   {16383u, 32u, 0x7fffffffu, 1},
   {16383u, 32u, 0x80000000u, 1},
-  {16383u, 32u, 0xffffffffu, 1},
+  {16383u, 32u, 0xffffffffu, 0},
   {16383u, 32u, 0x12345678u, 1},
   {16383u, 32u, 0xabcdef01u, 1},
   {16383u, 32u, 0x55aa55aau, 1},
@@ -922,7 +919,7 @@ static const struct {
   {16383u, 64u, 0x00000100u, 1},
   {16383u, 64u, 0x7fffffffu, 1},
   {16383u, 64u, 0x80000000u, 1},
-  {16383u, 64u, 0xffffffffu, 1},
+  {16383u, 64u, 0xffffffffu, 0},
   {16383u, 64u, 0x12345678u, 1},
   {16383u, 64u, 0xabcdef01u, 1},
   {16383u, 64u, 0x55aa55aau, 1},
@@ -932,7 +929,7 @@ static const struct {
   {16383u, 100u, 0x00000100u, 1},
   {16383u, 100u, 0x7fffffffu, 1},
   {16383u, 100u, 0x80000000u, 1},
-  {16383u, 100u, 0xffffffffu, 1},
+  {16383u, 100u, 0xffffffffu, 0},
   {16383u, 100u, 0x12345678u, 1},
   {16383u, 100u, 0xabcdef01u, 1},
   {16383u, 100u, 0x55aa55aau, 1},
@@ -942,7 +939,7 @@ static const struct {
   {16383u, 128u, 0x00000100u, 1},
   {16383u, 128u, 0x7fffffffu, 1},
   {16383u, 128u, 0x80000000u, 1},
-  {16383u, 128u, 0xffffffffu, 1},
+  {16383u, 128u, 0xffffffffu, 0},
   {16383u, 128u, 0x12345678u, 1},
   {16383u, 128u, 0xabcdef01u, 1},
   {16383u, 128u, 0x55aa55aau, 1},
@@ -952,7 +949,7 @@ static const struct {
   {16383u, 256u, 0x00000100u, 1},
   {16383u, 256u, 0x7fffffffu, 1},
   {16383u, 256u, 0x80000000u, 1},
-  {16383u, 256u, 0xffffffffu, 1},
+  {16383u, 256u, 0xffffffffu, 0},
   {16383u, 256u, 0x12345678u, 1},
   {16383u, 256u, 0xabcdef01u, 1},
   {16383u, 256u, 0x55aa55aau, 1},
@@ -980,11 +977,11 @@ static const struct {
   {16384u, 8u, 0x00000000u, 1},
   {16384u, 8u, 0x00000001u, 1},
   {16384u, 8u, 0x00000100u, 1},
-  {16384u, 8u, 0x7fffffffu, 1},
-  {16384u, 8u, 0x80000000u, 1},
-  {16384u, 8u, 0xffffffffu, 1},
+  {16384u, 8u, 0x7fffffffu, 0},
+  {16384u, 8u, 0x80000000u, 0},
+  {16384u, 8u, 0xffffffffu, 0},
   {16384u, 8u, 0x12345678u, 1},
-  {16384u, 8u, 0xabcdef01u, 1},
+  {16384u, 8u, 0xabcdef01u, 0},
   {16384u, 8u, 0x55aa55aau, 1},
   {16384u, 8u, 0x0f0f0f0fu, 1},
   {16384u, 16u, 0x00000000u, 1},
@@ -992,9 +989,9 @@ static const struct {
   {16384u, 16u, 0x00000100u, 1},
   {16384u, 16u, 0x7fffffffu, 1},
   {16384u, 16u, 0x80000000u, 1},
-  {16384u, 16u, 0xffffffffu, 1},
+  {16384u, 16u, 0xffffffffu, 0},
   {16384u, 16u, 0x12345678u, 1},
-  {16384u, 16u, 0xabcdef01u, 1},
+  {16384u, 16u, 0xabcdef01u, 0},
   {16384u, 16u, 0x55aa55aau, 1},
   {16384u, 16u, 0x0f0f0f0fu, 1},
   {16384u, 24u, 0x00000000u, 1},
@@ -1002,7 +999,7 @@ static const struct {
   {16384u, 24u, 0x00000100u, 1},
   {16384u, 24u, 0x7fffffffu, 1},
   {16384u, 24u, 0x80000000u, 1},
-  {16384u, 24u, 0xffffffffu, 1},
+  {16384u, 24u, 0xffffffffu, 0},
   {16384u, 24u, 0x12345678u, 1},
   {16384u, 24u, 0xabcdef01u, 1},
   {16384u, 24u, 0x55aa55aau, 1},
@@ -1012,7 +1009,7 @@ static const struct {
   {16384u, 32u, 0x00000100u, 1},
   {16384u, 32u, 0x7fffffffu, 1},
   {16384u, 32u, 0x80000000u, 1},
-  {16384u, 32u, 0xffffffffu, 1},
+  {16384u, 32u, 0xffffffffu, 0},
   {16384u, 32u, 0x12345678u, 1},
   {16384u, 32u, 0xabcdef01u, 1},
   {16384u, 32u, 0x55aa55aau, 1},
@@ -1022,7 +1019,7 @@ static const struct {
   {16384u, 64u, 0x00000100u, 1},
   {16384u, 64u, 0x7fffffffu, 1},
   {16384u, 64u, 0x80000000u, 1},
-  {16384u, 64u, 0xffffffffu, 1},
+  {16384u, 64u, 0xffffffffu, 0},
   {16384u, 64u, 0x12345678u, 1},
   {16384u, 64u, 0xabcdef01u, 1},
   {16384u, 64u, 0x55aa55aau, 1},
@@ -1032,7 +1029,7 @@ static const struct {
   {16384u, 100u, 0x00000100u, 1},
   {16384u, 100u, 0x7fffffffu, 1},
   {16384u, 100u, 0x80000000u, 1},
-  {16384u, 100u, 0xffffffffu, 1},
+  {16384u, 100u, 0xffffffffu, 0},
   {16384u, 100u, 0x12345678u, 1},
   {16384u, 100u, 0xabcdef01u, 1},
   {16384u, 100u, 0x55aa55aau, 1},
@@ -1042,7 +1039,7 @@ static const struct {
   {16384u, 128u, 0x00000100u, 1},
   {16384u, 128u, 0x7fffffffu, 1},
   {16384u, 128u, 0x80000000u, 1},
-  {16384u, 128u, 0xffffffffu, 1},
+  {16384u, 128u, 0xffffffffu, 0},
   {16384u, 128u, 0x12345678u, 1},
   {16384u, 128u, 0xabcdef01u, 1},
   {16384u, 128u, 0x55aa55aau, 1},
@@ -1052,7 +1049,7 @@ static const struct {
   {16384u, 256u, 0x00000100u, 1},
   {16384u, 256u, 0x7fffffffu, 1},
   {16384u, 256u, 0x80000000u, 1},
-  {16384u, 256u, 0xffffffffu, 1},
+  {16384u, 256u, 0xffffffffu, 0},
   {16384u, 256u, 0x12345678u, 1},
   {16384u, 256u, 0xabcdef01u, 1},
   {16384u, 256u, 0x55aa55aau, 1},
@@ -1079,19 +1076,51 @@ static const struct {
   {16384u, 512u, 0x0f0f0f0fu, 1},
 };
 
+/* The lowest hash that does not end a chunk, from an independent
+** implementation of the calculation; 4294967296 when every hash ends it. */
+static const struct {
+  u32 size;
+  u32 thisSize;
+  u64 firstNo;
+} aWeibullEdge[] = {
+  {512u, 8u, 63518u},
+  {512u, 512u, 1040426u},
+  {1000u, 1000u, 15140198u},
+  {1024u, 24u, 1506625u},
+  {2048u, 40u, 20206804u},
+  {3000u, 2047u, 1064502244u},
+  {4096u, 8u, 33196234u},
+  {4096u, 64u, 254324028u},
+  {4096u, 2048u, 2613033936u},
+  {5000u, 100u, 680044826u},
+  {6000u, 6000u, 4251979809u},
+  {6144u, 33u, 439227205u},
+  {8192u, 100u, 2300467799u},
+  {8192u, 17u, 532500854u},
+  {10080u, 8u, 471432324u},
+  {12000u, 50u, 3027160248u},
+  {12000u, 8u, 765243787u},
+  {14000u, 1u, 164113785u},
+  {16383u, 8u, 1688736540u},
+  {16384u, 8u, 1688976778u},
+  {16384u, 1u, 260195645u},
+  {16384u, 64u, 4214439189u},
+  {16384u, 512u, 4294967296u},
+};
+
 /* Chunker roots, N intkey rows. */
 static const struct { int n; const char *zRoot; } aRoots[] = {
   {0, "0000000000000000000000000000000000000000"},
-  {1, "98f292686c25a82ec24688a20fc9b9a7b63483f8"},
-  {2, "799d4a707e8e69102252ce978f539f8484f29b2b"},
-  {10, "82690a7d1a73a1d699ab8b6c253eccf95a4fa1b2"},
-  {50, "9caeb31eaa26dcf7db5dda7644a7e64aa9b9e934"},
-  {100, "c63aa536ce523cbd01f0019df5765d27e3fd4482"},
-  {200, "270633c83111cc1734581ebf2e8015fc740fe8b4"},
-  {500, "ec910c2cb4ed3e437c64742e8d77dad0ee9ebcb1"},
-  {1000, "1473220361cee2c16f077ec4a7976ba5c50f719a"},
-  {2000, "2322be9bc59995147ae8c69e62155cf7dca65f2e"},
-  {5000, "8710988fa386978595f3c9faa9d8324866957acf"},
+  {1, "e04218ff85cf113aae251dc7113fe4d3ac935d87"},
+  {2, "14192936056c7a1f73398cc44a179bd4308a8440"},
+  {10, "75477d54cd70c2c7d28e4a0a753e2a2205d62308"},
+  {50, "f255f6fca76cae229107e9b87d32de25b2e8375e"},
+  {100, "95b1f730ef223a0ce829b848009ca60636cab4a4"},
+  {200, "9dbcf76c4af86adada718bdcab1b63a6f5722758"},
+  {500, "939f013b80bdd5a41949a15ef4479d0daeb4227a"},
+  {1000, "21fe7a4618614ba6c76b458f3e083205c47ba4fd"},
+  {2000, "8d3cf5211a2b0393e0e9cacc24bcfe058a60c3b0"},
+  {5000, "94573a2656589c20e7cbb618a0ab37d61acd8109"},
 };
 
 static void test_xxh32_golden(void){
@@ -1126,6 +1155,16 @@ static void test_weibull_golden(void){
                      aWeibull[i].size, aWeibull[i].thisSize, aWeibull[i].hash);
     check(zName, got==aWeibull[i].want);
   }
+  for(i=0; i<(int)(sizeof(aWeibullEdge)/sizeof(aWeibullEdge[0])); i++){
+    u64 f = aWeibullEdge[i].firstNo;
+    u32 sz = aWeibullEdge[i].size, ts = aWeibullEdge[i].thisSize;
+    sqlite3_snprintf(sizeof(zName), zName, "weibull edge %u/%u", sz, ts);
+    check(zName,
+        (f==0 || prollyWeibullCheck(sz, ts, (u32)(f-1))==1)
+     && (f>0xffffffffu || prollyWeibullCheck(sz, ts, (u32)f)==0)
+     && prollyWeibullCheck(sz, ts, 0)==(f>0)
+     && prollyWeibullCheck(sz, ts, 0xffffffffu)==(f>0xffffffffu));
+  }
 }
 
 static void test_chunker_root_golden(void){
@@ -1156,7 +1195,7 @@ static void test_chunker_root_golden(void){
       u8 key[8];
       u8 val[4] = {1,2,3,4};
       encodeIntKey(k, key);
-      if( prollyChunkerAdd(&ch, key, 8, val, 4)!=SQLITE_OK ){
+      if( prollyChunkerAddStored(&ch, key, 8, val, 4, 0)!=SQLITE_OK ){
         ok = 0;
         break;
       }
@@ -1190,7 +1229,7 @@ static void test_chunker_repeatable(void){
     u8 val[8];
     encodeIntKey(k, key);
     encodeIntKey(k*3+1, val);
-    if( prollyChunkerAdd(&ch, key, 8, val, 8)!=SQLITE_OK ){
+    if( prollyChunkerAddStored(&ch, key, 8, val, 8, 0)!=SQLITE_OK ){
       check("repeatable: add1", 0);
       prollyChunkerFree(&ch);
       chunkStoreClose(&cs);
@@ -1208,7 +1247,7 @@ static void test_chunker_repeatable(void){
     u8 val[8];
     encodeIntKey(k, key);
     encodeIntKey(k*3+1, val);
-    if( prollyChunkerAdd(&ch, key, 8, val, 8)!=SQLITE_OK ){
+    if( prollyChunkerAddStored(&ch, key, 8, val, 8, 0)!=SQLITE_OK ){
       check("repeatable: add2", 0);
       prollyChunkerFree(&ch);
       chunkStoreClose(&cs);
@@ -1348,10 +1387,10 @@ static void test_sparse_canonical_root(void){
     prollyChunkerInitWithCache(&ch, &cs, useCache ? &cache : 0,
                               PROLLY_NODE_INTKEY | PROLLY_NODE_SUBTREE_COUNTS);
     encodeIntKey(1, key);
-    rc = prollyChunkerAdd(&ch, key, 8, (const u8*)"x", 1);
+    rc = prollyChunkerAddStored(&ch, key, 8, (const u8*)"x", 1, 0);
     if( rc==SQLITE_OK ){
       encodeIntKey(2, key);
-      rc = prollyChunkerAddZeroTail(&ch, key, 8, 0, 0, 64*1024*1024);
+      rc = prollyChunkerAddStored(&ch, key, 8, 0, 0, 64*1024*1024);
     }
     check("sparse root: add", rc==SQLITE_OK);
     check("sparse root: last row flushed leaf",
@@ -1429,7 +1468,7 @@ static void test_append_history(void){
         for(k=1; rc==SQLITE_OK && k<=n; k++){
           encodeIntKey(k, key+nKey-8);
           key[nKey-8] ^= 0x80;
-          rc = prollyChunkerAdd(&ch, key, nKey, val, sizeof(val));
+          rc = prollyChunkerAddStored(&ch, key, nKey, val, sizeof(val), 0);
         }
         if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
         prollyChunkerGetRoot(&ch, &want);
@@ -1497,7 +1536,7 @@ static void test_mixed_merge_history(void){
               rc = prollyMutMapInsert(&edits, key, nKey, k, val, nVal);
             }
           }else if( phase==0 ? present : (!deleted && (present || inserted)) ){
-            rc = prollyChunkerAdd(&ch, key, nKey, val, nVal);
+            rc = prollyChunkerAddStored(&ch, key, nKey, val, nVal, 0);
           }
         }
         if( phase!=1 && rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
@@ -1551,96 +1590,6 @@ static void test_weibull_large_sizes(void){
   check("chunker_level_nbytes_64bit",
         sizeof(((ProllyChunkerLevel*)0)->nBytes) == sizeof(i64));
 }
-
-#if !defined(_WIN32)
-typedef struct WeibullThreadGate WeibullThreadGate;
-struct WeibullThreadGate {
-  pthread_mutex_t mu;
-  pthread_cond_t cv;
-  int nReady;
-  int nTotal;
-  int go;
-};
-
-typedef struct WeibullThreadArg WeibullThreadArg;
-struct WeibullThreadArg {
-  WeibullThreadGate *pGate;
-  int id;
-  int nMismatches;
-};
-
-static void *weibullConcurrentWorker(void *pArg){
-  WeibullThreadArg *p = (WeibullThreadArg*)pArg;
-  WeibullThreadGate *pGate = p->pGate;
-  int nVec = (int)(sizeof(aWeibull)/sizeof(aWeibull[0]));
-  int round, k;
-
-  pthread_mutex_lock(&pGate->mu);
-  pGate->nReady++;
-  if( pGate->nReady==pGate->nTotal ){
-    pthread_cond_broadcast(&pGate->cv);
-  }
-  while( !pGate->go ){
-    pthread_cond_wait(&pGate->cv, &pGate->mu);
-  }
-  pthread_mutex_unlock(&pGate->mu);
-
-  for(round=0; round<4; round++){
-    for(k=0; k<nVec; k++){
-      int idx = (k + p->id * 97) % nVec;
-      int got = prollyWeibullCheck(
-        aWeibull[idx].size, aWeibull[idx].thisSize, aWeibull[idx].hash
-      );
-      if( got!=aWeibull[idx].want ){
-        p->nMismatches++;
-      }
-    }
-  }
-  return 0;
-}
-
-static void test_weibull_concurrent_init(void){
-  enum { N_THREADS = 8 };
-  pthread_t aThread[N_THREADS];
-  WeibullThreadArg aArg[N_THREADS];
-  WeibullThreadGate gate;
-  int i, nCreated = 0, nMismatches = 0;
-
-  memset(&gate, 0, sizeof(gate));
-  pthread_mutex_init(&gate.mu, 0);
-  pthread_cond_init(&gate.cv, 0);
-  gate.nTotal = N_THREADS;
-
-  for(i=0; i<N_THREADS; i++){
-    aArg[i].pGate = &gate;
-    aArg[i].id = i;
-    aArg[i].nMismatches = 0;
-    if( pthread_create(&aThread[i], 0, weibullConcurrentWorker, &aArg[i])==0 ){
-      nCreated++;
-    }
-  }
-
-  pthread_mutex_lock(&gate.mu);
-  gate.nTotal = nCreated;
-  while( gate.nReady < nCreated ){
-    pthread_cond_wait(&gate.cv, &gate.mu);
-  }
-  gate.go = 1;
-  pthread_cond_broadcast(&gate.cv);
-  pthread_mutex_unlock(&gate.mu);
-
-  for(i=0; i<nCreated; i++){
-    pthread_join(aThread[i], 0);
-    nMismatches += aArg[i].nMismatches;
-  }
-
-  pthread_cond_destroy(&gate.cv);
-  pthread_mutex_destroy(&gate.mu);
-
-  check("weibull_concurrent_init_threads", nCreated==N_THREADS);
-  check("weibull_concurrent_init_deterministic", nMismatches==0);
-}
-#endif
 
 static int putRawNode(
   ChunkStore *pStore,
@@ -1939,6 +1888,8 @@ static void pairFuzzMakeVal(u64 *pRng, int bZeroVal, u8 *pOut, int *pnOut){
   for(i=0; i<n; i++){
     pOut[i] = (u8)(pairFuzzRng(pRng) & 0xff);
   }
+  /* A stored value that starts with 0 is a reference to a longer one. */
+  if( n>0 && pOut[0]==0 ) pOut[0] = 1;
   *pnOut = n;
 }
 
@@ -2018,8 +1969,8 @@ static int buildCanonicalFromItems(
   rc = prollyChunkerInit(&ch, pStore, flags);
   if( rc!=SQLITE_OK ) return rc;
   for(i=0; i<nItems && rc==SQLITE_OK; i++){
-    rc = prollyChunkerAdd(&ch, aItems[i].aKey, aItems[i].nKey,
-                          aItems[i].aVal, aItems[i].nVal);
+    rc = prollyChunkerAddStored(&ch, aItems[i].aKey, aItems[i].nKey,
+                                aItems[i].aVal, aItems[i].nVal, 0);
   }
   if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
   if( rc==SQLITE_OK ) prollyChunkerGetRoot(&ch, pRoot);
@@ -2452,6 +2403,13 @@ static void test_xxh32_inline_exact(void){
   check("xxh32_inline_exact_0_to_256", mismatches == 0);
 }
 
+/* A stored value that starts with 0x00 is an out-of-line reference, so the
+** fill never puts one there. */
+static void crossParentFill(u8 *aVal, u8 c, size_t n){
+  memset(aVal, c, n);
+  if( n>0 && c==0 ) aVal[0] = 1;
+}
+
 static void test_replace_batch_cross_parent_and_splice(void){
   ChunkStore cs;
   ProllyCache cache;
@@ -2472,8 +2430,8 @@ static void test_replace_batch_cross_parent_and_splice(void){
   for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
     u8 k[8];
     prollyEncodeIntKey(i, k);
-    memset(aVal, (u8)(i & 0xff), 80);
-    rc = prollyChunkerAdd(&ch, k, 8, aVal, 80);
+    crossParentFill(aVal, (u8)(i & 0xff), 80);
+    rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
   }
   if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
   check("cross_parent: build base tree", rc==SQLITE_OK);
@@ -2489,7 +2447,7 @@ static void test_replace_batch_cross_parent_and_splice(void){
     for(i = 1; i <= nRows && rc == SQLITE_OK; i += 17){
       u8 k[8];
       prollyEncodeIntKey(i, k);
-      memset(aVal, (u8)((i ^ 0x5a) & 0xff), 80);
+      crossParentFill(aVal, (u8)((i ^ 0x5a) & 0xff), 80);
       rc = prollyMutMapInsert(&mm, k, 8, i, aVal, 80);
     }
     memset(&mut, 0, sizeof(mut));
@@ -2507,8 +2465,8 @@ static void test_replace_batch_cross_parent_and_splice(void){
     for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
       u8 k[8];
       prollyEncodeIntKey(i, k);
-      memset(aVal, (u8)(((i % 17 == 1) ? (i ^ 0x5a) : i) & 0xff), 80);
-      rc = prollyChunkerAdd(&ch, k, 8, aVal, 80);
+      crossParentFill(aVal, (u8)(((i % 17 == 1) ? (i ^ 0x5a) : i) & 0xff), 80);
+      rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
     }
     if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
     prollyChunkerGetRoot(&ch, &refRoot);
@@ -2529,7 +2487,7 @@ static void test_replace_batch_cross_parent_and_splice(void){
       u8 k[8];
       rc = prollyMutMapInit(&mm, 1);
       prollyEncodeIntKey(target, k);
-      memset(aVal, (u8)(0x33 + t), (size_t)newLen);
+      crossParentFill(aVal, (u8)(0x33 + t), (size_t)newLen);
       if( rc == SQLITE_OK ) rc = prollyMutMapInsert(&mm, k, 8, target, aVal, newLen);
       memset(&mut, 0, sizeof(mut));
       mut.pStore = &cs;
@@ -2546,11 +2504,11 @@ static void test_replace_batch_cross_parent_and_splice(void){
       for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
         prollyEncodeIntKey(i, k);
         if( i == target ){
-          memset(aVal, (u8)(0x33 + t), (size_t)newLen);
-          rc = prollyChunkerAdd(&ch, k, 8, aVal, newLen);
+          crossParentFill(aVal, (u8)(0x33 + t), (size_t)newLen);
+          rc = prollyChunkerAddStored(&ch, k, 8, aVal, newLen, 0);
         }else{
-          memset(aVal, (u8)(i & 0xff), 80);
-          rc = prollyChunkerAdd(&ch, k, 8, aVal, 80);
+          crossParentFill(aVal, (u8)(i & 0xff), 80);
+          rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
         }
       }
       if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
@@ -2569,11 +2527,11 @@ static void test_replace_batch_cross_parent_and_splice(void){
     rc = prollyMutMapInit(&mm, 1);
     for(i = 1; i <= nRows && rc == SQLITE_OK; i += 25){
       prollyEncodeIntKey(i, k);
-      memset(aVal, (u8)((i ^ 0xaa) & 0xff), 80);
+      crossParentFill(aVal, (u8)((i ^ 0xaa) & 0xff), 80);
       rc = prollyMutMapInsert(&mm, k, 8, i, aVal, 80);
     }
     prollyEncodeIntKey(nRows + 1, k);
-    memset(aVal, 0x77, 80);
+    crossParentFill(aVal, 0x77, 80);
     if( rc == SQLITE_OK ) rc = prollyMutMapInsert(&mm, k, 8, nRows + 1, aVal, 80);
     memset(&mut, 0, sizeof(mut));
     mut.pStore = &cs;
@@ -2589,12 +2547,12 @@ static void test_replace_batch_cross_parent_and_splice(void){
     rc = prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY);
     for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
       prollyEncodeIntKey(i, k);
-      memset(aVal, (u8)(((i % 25 == 1) ? (i ^ 0xaa) : i) & 0xff), 80);
-      rc = prollyChunkerAdd(&ch, k, 8, aVal, 80);
+      crossParentFill(aVal, (u8)(((i % 25 == 1) ? (i ^ 0xaa) : i) & 0xff), 80);
+      rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
     }
     prollyEncodeIntKey(nRows + 1, k);
-    memset(aVal, 0x77, 80);
-    if( rc == SQLITE_OK ) rc = prollyChunkerAdd(&ch, k, 8, aVal, 80);
+    crossParentFill(aVal, 0x77, 80);
+    if( rc == SQLITE_OK ) rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
     if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
     prollyChunkerGetRoot(&ch, &refRoot);
     prollyChunkerFree(&ch);
@@ -2625,8 +2583,8 @@ static void test_multi_edit_leaf_splice_and_dirty_batch(void){
   for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
     u8 k[8];
     prollyEncodeIntKey(i, k);
-    memset(aVal, (u8)(i & 0xff), 80);
-    rc = prollyChunkerAdd(&ch, k, 8, aVal, 80);
+    memset(aVal, (u8)((i & 0xff) | 1), 80);
+    rc = prollyChunkerAddStored(&ch, k, 8, aVal, 80, 0);
   }
   if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
   prollyChunkerGetRoot(&ch, &baseRoot);
@@ -2653,7 +2611,7 @@ static void test_multi_edit_leaf_splice_and_dirty_batch(void){
       else nl = (i % 21 == 0) ? 200 : 81;
       aLen[i] = nl;
       prollyEncodeIntKey(i, k);
-      memset(aVal, (u8)((i + round * 19 + 3) & 0xff), (size_t)nl);
+      memset(aVal, (u8)(((i + round * 19 + 3) & 0xff) | 1), (size_t)nl);
       rc = prollyMutMapInsert(&mm, k, 8, i, aVal, nl);
     }
     memset(&mut, 0, sizeof(mut));
@@ -2671,11 +2629,11 @@ static void test_multi_edit_leaf_splice_and_dirty_batch(void){
     for(i = 1; i <= nRows && rc == SQLITE_OK; i++){
       prollyEncodeIntKey(i, k);
       if( (i - 1) % 7 == 0 ){
-        memset(aVal, (u8)((i + round * 19 + 3) & 0xff), (size_t)aLen[i]);
+        memset(aVal, (u8)(((i + round * 19 + 3) & 0xff) | 1), (size_t)aLen[i]);
       }else{
-        memset(aVal, (u8)(i & 0xff), 80);
+        memset(aVal, (u8)((i & 0xff) | 1), 80);
       }
-      rc = prollyChunkerAdd(&ch, k, 8, aVal, aLen[i]);
+      rc = prollyChunkerAddStored(&ch, k, 8, aVal, aLen[i], 0);
     }
     if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
     prollyChunkerGetRoot(&ch, &refRoot);
@@ -2736,9 +2694,9 @@ static void test_local_leaf_window_rechunk_equivalence(void){
         }
         aPresent[i] = 1;
         aValLen[i] = nVal;
-        aValByte[i] = (u8)((i * 17 + 3) & 0xff);
+        aValByte[i] = (u8)(((i * 17 + 3) & 0xff) | 1);
         if( nVal > 0 ) memset(val, aValByte[i], (size_t)nVal);
-        rc = prollyChunkerAdd(&ch, key, nKey, val, nVal);
+        rc = prollyChunkerAddStored(&ch, key, nKey, val, nVal, 0);
       }
       if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
       prollyChunkerGetRoot(&ch, &curRoot);
@@ -2767,7 +2725,7 @@ static void test_local_leaf_window_rechunk_equivalence(void){
           if( shape == 0 ){ prollyEncodeIntKey(id, key); nKey = 8; nVal = 50 + (step % 90); }
           else if( shape == 1 ){ snprintf((char*)key, sizeof(key), "k%08d_%024d", id, id); nKey = 34; nVal = 0; }
           else { snprintf((char*)key, sizeof(key), "v%06d_%.*s", id, (id % 13) + 1, "abcdefghijklm"); nKey = (int)strlen((char*)key); nVal = 30 + (step % 80); }
-          aPresent[id] = 1; aValLen[id] = nVal; aValByte[id] = (u8)(step & 0xff);
+          aPresent[id] = 1; aValLen[id] = nVal; aValByte[id] = (u8)((step & 0xff) | 1);
           if( nVal > 0 ) memset(val, aValByte[id], (size_t)nVal);
           rc = prollyMutMapInsert(&mm, key, nKey, id, val, nVal);
         }
@@ -2790,7 +2748,7 @@ static void test_local_leaf_window_rechunk_equivalence(void){
           if( shape == 0 ){ prollyEncodeIntKey(id, key); nKey = 8; nVal = (step & 1) ? 140 : 12; }
           else if( shape == 1 ){ snprintf((char*)key, sizeof(key), "k%08d_%024d", id, id); nKey = 34; nVal = 0; }
           else { snprintf((char*)key, sizeof(key), "v%06d_%.*s", id, (id % 13) + 1, "abcdefghijklm"); nKey = (int)strlen((char*)key); nVal = (step & 1) ? 150 : 8; }
-          aValLen[id] = nVal; aValByte[id] = (u8)((step * 13) & 0xff);
+          aValLen[id] = nVal; aValByte[id] = (u8)(((step * 13) & 0xff) | 1);
           if( nVal > 0 ) memset(val, aValByte[id], (size_t)nVal);
           rc = prollyMutMapInsert(&mm, key, nKey, id, val, nVal);
         }
@@ -2813,7 +2771,7 @@ static void test_local_leaf_window_rechunk_equivalence(void){
             if( shape == 0 ){ prollyEncodeIntKey(insId, key); nKey = 8; nVal = 55 + (step % 70); }
             else if( shape == 1 ){ snprintf((char*)key, sizeof(key), "k%08d_%024d", insId, insId); nKey = 34; nVal = 0; }
             else { snprintf((char*)key, sizeof(key), "v%06d_%.*s", insId, (insId % 13) + 1, "abcdefghijklm"); nKey = (int)strlen((char*)key); nVal = 35 + (step % 60); }
-            aPresent[insId] = 1; aValLen[insId] = nVal; aValByte[insId] = (u8)((step * 29) & 0xff);
+            aPresent[insId] = 1; aValLen[insId] = nVal; aValByte[insId] = (u8)(((step * 29) & 0xff) | 1);
             if( nVal > 0 ) memset(val, aValByte[insId], (size_t)nVal);
             rc = prollyMutMapInsert(&mm, key, nKey, insId, val, nVal);
           }
@@ -2841,7 +2799,7 @@ static void test_local_leaf_window_rechunk_equivalence(void){
           else { snprintf((char*)key, sizeof(key), "v%06d_%.*s", i, (i % 13) + 1, "abcdefghijklm"); nKey = (int)strlen((char*)key); }
           nVal = aValLen[i];
           if( nVal > 0 ) memset(val, aValByte[i], (size_t)nVal);
-          rc = prollyChunkerAdd(&ch, key, nKey, val, nVal);
+          rc = prollyChunkerAddStored(&ch, key, nKey, val, nVal, 0);
         }
         if( rc == SQLITE_OK ) rc = prollyChunkerFinish(&ch);
         prollyChunkerGetRoot(&ch, &refRoot);
@@ -2943,8 +2901,8 @@ static void test_direct_bulk_trusted_init_and_flush_many(void){
         }
         check("direct_bulk mm_ins", rc==SQLITE_OK);
         check("direct_bulk ref_add",
-              prollyChunkerAdd(&refCh, mm.aEntries[i].pKey, mm.aEntries[i].nKey,
-                               mm.aEntries[i].pVal, mm.aEntries[i].nVal)==SQLITE_OK);
+              prollyChunkerAddStored(&refCh, mm.aEntries[i].pKey, mm.aEntries[i].nKey,
+                               mm.aEntries[i].pVal, mm.aEntries[i].nVal, 0)==SQLITE_OK);
       }
       check("direct_bulk order", prollyMutMapEnsureOrder(&mm)==SQLITE_OK && mm.orderIdentity==1);
       check("direct_bulk ref_fin", prollyChunkerFinish(&refCh)==SQLITE_OK);
@@ -2988,8 +2946,8 @@ static void test_direct_bulk_trusted_init_and_flush_many(void){
           k[2] = (u8)((i * 7) & 0xff);
         }
         memset(v, (u8)('0' + (i % 10)), sizeof(v));
-        check("fmulti seedA", prollyChunkerAdd(&chA, k, nK, nV ? v : 0, nV)==SQLITE_OK);
-        check("fmulti seedB", prollyChunkerAdd(&chB, k, nK, nV ? v : 0, nV)==SQLITE_OK);
+        check("fmulti seedA", prollyChunkerAddStored(&chA, k, nK, nV ? v : 0, nV, 0)==SQLITE_OK);
+        check("fmulti seedB", prollyChunkerAddStored(&chB, k, nK, nV ? v : 0, nV, 0)==SQLITE_OK);
       }
       check("fmulti finA", prollyChunkerFinish(&chA)==SQLITE_OK);
       check("fmulti finB", prollyChunkerFinish(&chB)==SQLITE_OK);
@@ -3118,24 +3076,22 @@ static void test_simd_xxh32_and_weibull_window4(void){
   }
   check("prollyXXH32x4Mixed16 matches scalar across all stripe buckets", nBadMixed==0);
 
-#if defined(__GNUC__) || defined(__clang__)
   /* Verify conservative 4-key Weibull window never skips any true boundary. */
-  prollyChunkerEnsureWeibull();
   {
     i64 s0;
     for(s0=512; s0<=PROLLY_CHUNK_MAX - 256; s0+=73){
       int sz = 24 + (int)(s0 % 40);
-      double w0 = prollyWeibullTable[s0];
-      double w4 = prollyWeibullTable[s0 + (i64)sz * 4];
-      double dMin = 1.0 - w4;
-      u32 aTest[6];
+      u64 x0 = prollyWeibullPow4(s0);
+      u64 x4 = prollyWeibullPow4(s0 + (i64)sz * 4);
+      u64 bound = (x4 - x0) >> 16;
+      u32 aTest[7];
       int t;
       aTest[0] = 0u; aTest[1] = 1u; aTest[2] = 0x10000000u;
       aTest[3] = 0x7fffffffu; aTest[4] = 0xffffffffu;
-      aTest[5] = (dMin > 0.0 && ((w4 - w0) / dMin) < 1.0)
-                 ? (u32)(((w4 - w0) / dMin) * 4294967295.0) : 0u;
-      for(t=0; t<6; t++){
-        if( prollyChunkerWeibullSkip4(w0, w4, aTest[t]) ){
+      aTest[5] = bound<0xffffffffu ? (u32)bound : 0u;
+      aTest[6] = bound<0xfffffffeu ? (u32)bound + 1 : 0u;
+      for(t=0; t<7; t++){
+        if( prollyChunkerWeibullSkip4(x0, x4, aTest[t]) ){
           int m;
           for(m=0; m<4; m++){
             if( prollyWeibullCheck(s0 + (i64)(m + 1) * sz, sz, aTest[t]) ){
@@ -3147,7 +3103,6 @@ static void test_simd_xxh32_and_weibull_window4(void){
     }
   }
   check("prollyChunkerWeibullSkip4 never skips a true boundary", nBadWin==0);
-#endif
 
   /* Verify prollyLeafInsertKeepsShapeFast matches prollyNodeHasSameChunkShape
   ** on valid fixed-key, mixed-key (blobpk), non-zero-val, and 1-item oversize leaves. */
@@ -3235,7 +3190,7 @@ static void verifyCanonicalRoot(
     int nK, nV;
     prollyCursorKey(&cur, &pK, &nK);
     prollyCursorValue(&cur, &pV, &nV);
-    rc = prollyChunkerAdd(&ch, pK, nK, pV, nV);
+    rc = prollyChunkerAddStored(&ch, pK, nK, pV, nV, 0);
     if( rc==SQLITE_OK ) rc = prollyCursorNext(&cur);
   }
   prollyCursorClose(&cur);
@@ -3266,7 +3221,7 @@ static void test_cv_pool_bulk_streaming_and_batched_l1(void){
     check("cv_pool: init mm", prollyMutMapInit(&mm, 1)==SQLITE_OK);
     for(i=0; i<6000; i++){
       prollyEncodeIntKey(i, key);
-      memset(val, (u8)(i & 0xff), sizeof(val));
+      memset(val, (u8)((i & 0xff) | 1), sizeof(val));
       check("cv_pool: ins", prollyMutMapInsert(&mm, key, 8, i, val, sizeof(val))==SQLITE_OK);
     }
     check("cv_pool: order", prollyMutMapEnsureOrder(&mm)==SQLITE_OK);
@@ -3315,7 +3270,7 @@ static void test_cv_pool_bulk_streaming_and_batched_l1(void){
       for(i=0; i<6000; i+=3){
         int nV = (i % 2==0) ? 201 : 199;
         prollyEncodeIntKey(i, key);
-        memset(vVar, (u8)((i + 7) & 0xff), (size_t)nV);
+        memset(vVar, (u8)(((i + 7) & 0xff) | 1), (size_t)nV);
         check("bulk_l1: ins2", prollyMutMapInsert(&mm2, key, 8, i, vVar, nV)==SQLITE_OK);
       }
       memset(&mut, 0, sizeof(mut));
@@ -3358,13 +3313,13 @@ static void test_cv_pool_bulk_streaming_and_batched_l1(void){
           check("bulk_mix: del", prollyMutMapDelete(&mm3, key, 8, i)==SQLITE_OK);
         }else{
           int nV = (i % 5==0) ? 202 : 198;
-          memset(vVar, (u8)((i + 19) & 0xff), (size_t)nV);
+          memset(vVar, (u8)(((i + 19) & 0xff) | 1), (size_t)nV);
           check("bulk_mix: rep", prollyMutMapInsert(&mm3, key, 8, i, vVar, nV)==SQLITE_OK);
         }
       }
       for(i=6000; i<6200; i++){
         prollyEncodeIntKey(i, key);
-        memset(vVar, (u8)(i & 0xff), 200);
+        memset(vVar, (u8)((i & 0xff) | 1), 200);
         check("bulk_mix: newins", prollyMutMapInsert(&mm3, key, 8, i, vVar, 200)==SQLITE_OK);
       }
       memset(&mut, 0, sizeof(mut));
@@ -3397,8 +3352,8 @@ static void test_cv_pool_bulk_streaming_and_batched_l1(void){
     check("l1_root: init ch", prollyChunkerInitWithCache(&ch, &cs, &cache, PROLLY_NODE_INTKEY)==SQLITE_OK);
     for(i=0; i<300; i++){
       prollyEncodeIntKey(i, key);
-      memset(val, (u8)(i & 0xff), 100);
-      check("l1_root: add", prollyChunkerAdd(&ch, key, 8, val, 100)==SQLITE_OK);
+      memset(val, (u8)((i & 0xff) | 1), 100);
+      check("l1_root: add", prollyChunkerAddStored(&ch, key, 8, val, 100, 0)==SQLITE_OK);
     }
     check("l1_root: fin", prollyChunkerFinish(&ch)==SQLITE_OK);
     prollyChunkerGetRoot(&ch, &root0);
@@ -3410,7 +3365,7 @@ static void test_cv_pool_bulk_streaming_and_batched_l1(void){
     check("l1_root: init mm", prollyMutMapInit(&mm, 1)==SQLITE_OK);
     for(i=10; i<300; i+=25){
       prollyEncodeIntKey(i, key);
-      memset(val, (u8)((i + 3) & 0xff), 101);
+      memset(val, (u8)(((i + 3) & 0xff) | 1), 101);
       check("l1_root: ins", prollyMutMapInsert(&mm, key, 8, i, val, 101)==SQLITE_OK);
     }
     memset(&mut, 0, sizeof(mut));
@@ -3542,8 +3497,8 @@ static void test_weibull_shrink_run_skip_equivalence(void){
       key[0] = (u8)((i >> 8) & 0xff);
       key[1] = (u8)(i & 0xff);
       key[nK - 1] = (u8)((i * 7) & 0x7f);
-      if( nV>0 ) memset(val, (u8)(i & 0xff), (size_t)nV);
-      check("shrink_skip: add", prollyChunkerAdd(&ch, key, nK, nV>0 ? val : 0, nV)==SQLITE_OK);
+      if( nV>0 ) memset(val, (u8)((i & 0xff) | 1), (size_t)nV);
+      check("shrink_skip: add", prollyChunkerAddStored(&ch, key, nK, nV>0 ? val : 0, nV, 0)==SQLITE_OK);
     }
     check("shrink_skip: fin", prollyChunkerFinish(&ch)==SQLITE_OK);
     prollyChunkerGetRoot(&ch, &root0);
@@ -3565,13 +3520,13 @@ static void test_weibull_shrink_run_skip_equivalence(void){
       }else if( i % 17 == 5 ){
         check("shrink_skip: del bal", prollyMutMapDelete(&mm, key, nK, 0)==SQLITE_OK);
         key[2] ^= 0x33;
-        if( nV>0 ) memset(val, (u8)((i + 5) & 0xff), (size_t)nV);
+        if( nV>0 ) memset(val, (u8)(((i + 5) & 0xff) | 1), (size_t)nV);
         check("shrink_skip: ins bal", prollyMutMapInsert(&mm, key, nK, 0, nV>0 ? val : 0, nV)==SQLITE_OK);
       }else if( i % 29 == 7 ){
         int b;
         for(b=1; b<=4; b++){
           key[2] = (u8)(0x80 + b);
-          if( nV>0 ) memset(val, (u8)((i + b) & 0xff), (size_t)nV);
+          if( nV>0 ) memset(val, (u8)(((i + b) & 0xff) | 1), (size_t)nV);
           check("shrink_skip: ins burst", prollyMutMapInsert(&mm, key, nK, 0, nV>0 ? val : 0, nV)==SQLITE_OK);
           expectedRows++;
         }
@@ -3743,9 +3698,6 @@ int main(void){
   printf("Prolly chunker boundary golden tests\n");
   printf("====================================\n\n");
 
-#if !defined(_WIN32)
-  test_weibull_concurrent_init();
-#endif
   test_xxh32_golden();
   test_xxh32_inline_exact();
   test_weibull_golden();
@@ -3785,7 +3737,7 @@ int main(void){
       key[0] = (u8)((i >> 8) & 0xff);
       key[1] = (u8)(i & 0xff);
       key[nK - 1] = (u8)(i & 0x7f);
-      check("var_zero_val: add0", prollyChunkerAdd(&ch, key, nK, 0, 0)==SQLITE_OK);
+      check("var_zero_val: add0", prollyChunkerAddStored(&ch, key, nK, 0, 0, 0)==SQLITE_OK);
     }
     check("var_zero_val: fin0", prollyChunkerFinish(&ch)==SQLITE_OK);
     prollyChunkerGetRoot(&ch, &root0);
@@ -3820,7 +3772,7 @@ int main(void){
       while( rc==SQLITE_OK && prollyCursorIsValid(&cur) ){
         const u8 *pK; int nK;
         prollyCursorKey(&cur, &pK, &nK);
-        rc = prollyChunkerAdd(&ch, pK, nK, 0, 0);
+        rc = prollyChunkerAddStored(&ch, pK, nK, 0, 0, 0);
         if( rc==SQLITE_OK ) rc = prollyCursorNext(&cur);
       }
       prollyCursorClose(&cur);
