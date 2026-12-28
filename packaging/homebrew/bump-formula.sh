@@ -61,15 +61,15 @@ path = pathlib.Path(sys.argv[1])
 url = sys.argv[2]
 sha256 = sys.argv[3]
 text = path.read_text()
-url_pat = r'url "https://github.com/dolthub/doltlite/releases/download/v[^"]+"'
-sha_pat = r'sha256 "[0-9a-fA-F]+"'
-n_url = len(re.findall(url_pat, text))
-n_sha = len(re.findall(sha_pat, text))
+url_pat = r'^  url "https://github.com/dolthub/doltlite/releases/download/v[^"]+"'
+sha_pat = r'^  sha256 "[0-9a-fA-F]+"'
+n_url = len(re.findall(url_pat, text, flags=re.MULTILINE))
+n_sha = len(re.findall(sha_pat, text, flags=re.MULTILINE))
 if n_url != 1 or n_sha != 1:
     raise SystemExit(
-        f"expected exactly one url and one sha256, got url={n_url} sha256={n_sha}"
+        f"expected exactly one top-level url and one sha256, got url={n_url} sha256={n_sha}"
     )
-text = re.sub(url_pat, f'url "{url}"', text, count=1)
-text = re.sub(sha_pat, f'sha256 "{sha256}"', text, count=1)
+text = re.sub(url_pat, f'  url "{url}"', text, count=1, flags=re.MULTILINE)
+text = re.sub(sha_pat, f'  sha256 "{sha256}"', text, count=1, flags=re.MULTILINE)
 path.write_text(text)
 PY

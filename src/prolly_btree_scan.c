@@ -131,6 +131,7 @@ static int scanLeafSumIntFields(
   i64 iSum = *piSum;
   i64 nNonNull = *pnNonNull;
   const u8 *pValOff = pNode->pValOff;
+  const int ow = PROLLY_OFFW(pNode->flags);
   const u8 *pValData = pNode->pValData;
   int idx;
 
@@ -146,13 +147,13 @@ static int scanLeafSumIntFields(
   }
 
   for(idx=iStart; idx<iEnd; idx++){
-    u32 off0 = prollyNodeOffset(pValOff, idx);
-    u32 off1 = prollyNodeOffset(pValOff, idx+1);
+    u32 off0 = prollyNodeOffset(pValOff, idx, ow);
+    u32 off1 = prollyNodeOffset(pValOff, idx+1, ow);
     int nVal = (int)(off1 - off0);
     i64 v = 0;
     int isNull = 0;
     int rc;
-    if( nVal<=0 ) return SQLITE_NOTFOUND;
+    if( nVal<=0 || pValData[off0]==0 ) return SQLITE_NOTFOUND;
     rc = scanDecodeIntField(pValData + off0, nVal, iSumField, &v, &isNull);
     if( rc!=SQLITE_OK ) return rc;
     if( !isNull ){
@@ -548,6 +549,7 @@ static int scanLeafCountLike(
   i64 *pnTested
 ){
   const u8 *pValOff = pNode->pValOff;
+  const int ow = PROLLY_OFFW(pNode->flags);
   const u8 *pValData = pNode->pValData;
   int nItems = (int)pNode->nItems;
   int nLit = pPat->nLit;
@@ -577,8 +579,8 @@ static int scanLeafCountLike(
 #endif
 
   for(idx=0; idx<nItems; idx++){
-    u32 off0 = prollyNodeOffset(pValOff, idx);
-    u32 off1 = prollyNodeOffset(pValOff, idx+1);
+    u32 off0 = prollyNodeOffset(pValOff, idx, ow);
+    u32 off1 = prollyNodeOffset(pValOff, idx+1, ow);
     int nVal = (int)(off1 - off0);
     const u8 *zStr = 0;
     int nStr = 0;
@@ -586,7 +588,7 @@ static int scanLeafCountLike(
     int rc;
     int i, nLast;
 
-    if( nVal<=0 ) return SQLITE_NOTFOUND;
+    if( nVal<=0 || pValData[off0]==0 ) return SQLITE_NOTFOUND;
     rc = scanDecodeTextField(pValData + off0, nVal, iField,
                              &zStr, &nStr, &isNull);
     if( rc!=SQLITE_OK ) return rc;
@@ -804,12 +806,13 @@ static SQLITE_INLINE int countLeafEqNum9(
     }
     {
       const u8 *pKeyOff = pNode->pKeyOff;
+      const int ow = PROLLY_OFFW(pNode->flags);
       while( idx<nItems ){
-        u32 o0 = prollyNodeOffset(pKeyOff, idx);
+        u32 o0 = prollyNodeOffset(pKeyOff, idx, ow);
         const u8 *pK = pKeyData + o0;
         if( prollyLoadBE64(pK + 1)!=targetU64 ) break;
         if( bCheckBoundary ){
-          u32 o1 = prollyNodeOffset(pKeyOff, idx + 1);
+          u32 o1 = prollyNodeOffset(pKeyOff, idx + 1, ow);
           if( (int)(o1 - o0)>9 && !sortKeyByteStartsField(pK[9]) ) break;
         }
         idx++;

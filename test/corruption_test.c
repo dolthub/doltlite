@@ -9,7 +9,7 @@
 #include "prolly_btree_int.h"
 #include "lib/c_test_sql.h"
 
-#define MANIFEST_SIZE 168
+#define MANIFEST_SIZE 192
 
 static i64 indexCacheBytes(const ChunkStore *cs){
   return cs->pIndexCache ? cs->pIndexCache->nByte : 0;
@@ -77,12 +77,12 @@ static unsigned int read_u32_le_at(const char *path, off_t offset){
     | ((unsigned int)b[3] << 24));
 }
 
-static off_t first_wal_chunk_body_offset(const char *path){
-  long long walOffset = read_i64_le_at(path, 84);
+/* The first chunk record at or after iFrom, which is past the index a
+** compaction leaves at the start of the WAL. */
+static off_t first_wal_chunk_body_offset(const char *path, off_t iFrom){
   off_t sz = file_size(path);
-  off_t pos;
-  if( walOffset < MANIFEST_SIZE || sz <= (off_t)walOffset ) return -1;
-  pos = (off_t)walOffset;
+  off_t pos = iFrom;
+  if( iFrom < MANIFEST_SIZE || sz <= iFrom ) return -1;
   while( pos < sz ){
     unsigned char tag = 0;
     if( read_bytes(path, pos, &tag, 1)!=0 ) return -1;
@@ -580,7 +580,7 @@ static void test_manifest_only(void){
 static void test_truncated_store_preserved(void){
   const char *base = DOLTLITE_TEST_TMPDIR "/test_corr_truncated_base.db";
   const char *path = DOLTLITE_TEST_TMPDIR "/test_corr_truncated_open.db";
-  const int cuts[] = {100, 167, 168, 169, 200, 400, 500, 600, 900, 1000};
+  const int cuts[] = {100, 191, 192, 193, 200, 400, 500, 600, 900, 1000};
   const int flags[] = {
     SQLITE_OPEN_READONLY,
     SQLITE_OPEN_READWRITE,
@@ -660,12 +660,13 @@ static void test_corrupt_wal_chunk_body_stops_replay(void){
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_corr_wal_chunk_body.db";
   sqlite3 *db = 0;
   int rc;
-  off_t bodyOff;
+  off_t bodyOff, compactEnd;
   unsigned char bad = 0xA5;
 
   printf("--- Test 11: Corrupt WAL chunk body stops replay ---\n");
 
   check("create_compacted_11", create_compacted_db(dbpath)==0);
+  compactEnd = file_size(dbpath);
 
   rc = sqlite3_open(dbpath, &db);
   check("open_append_11", rc==SQLITE_OK);
@@ -675,7 +676,7 @@ static void test_corrupt_wal_chunk_body_stops_replay(void){
   }
   if( db ) sqlite3_close(db);
 
-  bodyOff = first_wal_chunk_body_offset(dbpath);
+  bodyOff = first_wal_chunk_body_offset(dbpath, compactEnd);
   check("find_wal_chunk_body_11", bodyOff > 0);
   if( bodyOff > 0 ){
     check("corrupt_wal_chunk_body_11",
@@ -705,7 +706,8 @@ static void test_corrupt_initial_wal_chunk_body_detected(void){
 
   check("create_wal_only_12", create_good_db(dbpath)==0);
 
-  bodyOff = first_wal_chunk_body_offset(dbpath);
+  bodyOff = first_wal_chunk_body_offset(dbpath,
+                                       (off_t)read_i64_le_at(dbpath, 84));
   check("find_initial_wal_chunk_body_12", bodyOff > 0);
   if( bodyOff > 0 ){
     check("corrupt_initial_wal_chunk_body_12",
@@ -900,6 +902,22 @@ static void test_corrupt_index_offset(void){
   dlTestRemoveDb(dbpath);
 }
 
+/* The index of a compacted file is a page tree at the start of its WAL: a
+** 25-byte record header, an 8-byte page header, then 32-byte entries. A page
+** that fails its hash is not used, and the chunks are indexed by reading
+** them instead. */
+#define INDEX_PAGE_ENTRIES (25 + 8)
+static int index_damage_recovered(const char *path){
+  sqlite3 *db = 0;
+  int ok = 0;
+  if( sqlite3_open(path, &db)==SQLITE_OK ){
+    ok = strcmp(dlQueryScalarText(db, "SELECT count(*) FROM t1"), "5")==0
+      && strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0;
+  }
+  if( db ) sqlite3_close(db);
+  return ok;
+}
+
 static void test_corrupt_index_entry_offset(void){
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_corr_idxentryoff.db";
   long long indexOffset;
@@ -908,13 +926,14 @@ static void test_corrupt_index_entry_offset(void){
   printf("--- Test 20: Corrupt index entry offset ---\n");
 
   check("create_compacted_18", create_compacted_db(dbpath)==0);
-  indexOffset = read_i64_le_at(dbpath, 32);
+  indexOffset = read_i64_le_at(dbpath, 84);
   check("read_index_offset_18", indexOffset > MANIFEST_SIZE);
   check("corrupt_18",
-    corrupt_bytes(dbpath, (off_t)indexOffset + 20,
+    corrupt_bytes(dbpath, (off_t)indexOffset + INDEX_PAGE_ENTRIES + 20,
                   bad_off, sizeof(bad_off))==0);
 
-  check("bad_index_entry_offset_detected", open_and_probe(dbpath)==1);
+  check("bad_index_entry_offset_not_used", open_and_probe(dbpath)==0);
+  check("bad_index_entry_offset_recovered", index_damage_recovered(dbpath));
 
   dlTestRemoveDb(dbpath);
 }
@@ -928,13 +947,14 @@ static void test_corrupt_index_order(void){
 
   memset(zero_hash, 0, sizeof(zero_hash));
   check("create_compacted_19", create_compacted_db(dbpath)==0);
-  indexOffset = read_i64_le_at(dbpath, 32);
+  indexOffset = read_i64_le_at(dbpath, 84);
   check("read_index_offset_19", indexOffset > MANIFEST_SIZE);
   check("corrupt_19",
-    corrupt_bytes(dbpath, (off_t)indexOffset + 32,
+    corrupt_bytes(dbpath, (off_t)indexOffset + INDEX_PAGE_ENTRIES + 32,
                   zero_hash, sizeof(zero_hash))==0);
 
-  check("bad_index_order_detected", open_and_probe(dbpath)==1);
+  check("bad_index_order_not_used", open_and_probe(dbpath)==0);
+  check("bad_index_order_recovered", index_damage_recovered(dbpath));
 
   dlTestRemoveDb(dbpath);
 }
@@ -1151,7 +1171,7 @@ static void test_wal_open_checkpoint(void){
   check("open_checkpoint_tail_root", tailOff>MANIFEST_SIZE);
   check("open_checkpoint_magic",
     read_u32_le_at(dbpath, tailOff+1+CS_MANIFEST_CHECKPOINT_MAGIC_OFF)
-      ==CS_WAL_CHECKPOINT_MAGIC_V3);
+      ==CS_WAL_CHECKPOINT_MAGIC);
   checkpointOff = read_i64_le_at(
       dbpath, tailOff+1+CS_MANIFEST_CHECKPOINT_OFFSET_OFF);
   checkpointSize = read_u32_le_at(
@@ -1202,7 +1222,7 @@ static void test_wal_open_checkpoint(void){
   tailOff = file_size(dbpath) - (1 + MANIFEST_SIZE);
   check("open_checkpoint_propagated",
     read_u32_le_at(dbpath, tailOff+1+CS_MANIFEST_CHECKPOINT_MAGIC_OFF)
-      ==CS_WAL_CHECKPOINT_MAGIC_V3
+      ==CS_WAL_CHECKPOINT_MAGIC
     && read_i64_le_at(dbpath,
          tailOff+1+CS_MANIFEST_CHECKPOINT_OFFSET_OFF)==checkpointOff);
   db = 0;
@@ -1265,7 +1285,7 @@ static void test_wal_open_checkpoint(void){
   }
   check("open_checkpoint_gc_stamp_cleared",
     read_u32_le_at(gcpath, CS_MANIFEST_CHECKPOINT_MAGIC_OFF)
-      !=CS_WAL_CHECKPOINT_MAGIC_V3);
+      !=CS_WAL_CHECKPOINT_MAGIC);
   db = 0;
   rc = sqlite3_open(gcpath, &db);
   check("open_checkpoint_gc_reopen", rc==SQLITE_OK);
@@ -1762,14 +1782,28 @@ static void test_header_seal_detects_tampered_wal_offset(void){
   dlTestRemoveDb(dbpath);
 }
 
-/* Header sealing began well after CHUNK_STORE_VERSION reached its current
-** value, so version-current files carrying an all-zero self hash are in the
-** field and must keep opening. */
+/* Writes the seal the header at offset 0 should carry, so a test that
+** changes a field reaches the check behind the seal. */
+static int reseal_header(const char *path){
+  unsigned char aHdr[CHUNK_MANIFEST_SIZE];
+  FILE *f = fopen(path, "r+b");
+  int ok;
+  if( !f ) return -1;
+  ok = fread(aHdr, 1, sizeof(aHdr), f)==sizeof(aHdr);
+  if( ok ){
+    csManifestSeal(aHdr, 0);
+    ok = fseek(f, 0, SEEK_SET)==0 && fwrite(aHdr, 1, sizeof(aHdr), f)==sizeof(aHdr);
+  }
+  fclose(f);
+  return ok ? 0 : -1;
+}
+
+/* Every header is sealed, so one without a seal is not a store. */
 static void test_unsealed_header_still_opens(void){
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_corr_legacyhdr.db";
   unsigned char zeros[PROLLY_HASH_SIZE];
 
-  printf("--- Test 27: Pre-seal header still opens ---\n");
+  printf("--- Test 27: A header without a seal is refused ---\n");
 
   check("create_compacted_27", create_compacted_db(dbpath)==0);
   memset(zeros, 0, sizeof(zeros));
@@ -1777,29 +1811,25 @@ static void test_unsealed_header_still_opens(void){
         corrupt_bytes(dbpath, CS_MANIFEST_SELF_HASH_OFF, zeros,
                       sizeof(zeros))==0);
 
-  check("unsealed_header_opens_clean", open_write_and_probe(dbpath)==0);
+  check("unsealed_header_refused", open_write_and_probe(dbpath)==1);
   dlTestRemoveDb(dbpath);
 }
 
-/* Pre-seal headers are covered by the same bounds check, so they do not keep
-** the destructive path to themselves. */
+/* A header sealed over a bad WAL offset passes the seal and is stopped by
+** the bounds check. */
 static void test_unsealed_header_bounds_checks_wal_offset(void){
   const char *dbpath = DOLTLITE_TEST_TMPDIR "/test_corr_legacybounds.db";
-  unsigned char zeros[PROLLY_HASH_SIZE];
   unsigned char buf[8];
   off_t before, after;
 
-  printf("--- Test 28: Bounds check covers pre-seal headers ---\n");
+  printf("--- Test 28: Bounds check behind a valid seal ---\n");
 
   check("create_compacted_28", create_compacted_db(dbpath)==0);
   before = file_size(dbpath);
-  memset(zeros, 0, sizeof(zeros));
-  check("unseal_28",
-        corrupt_bytes(dbpath, CS_MANIFEST_SELF_HASH_OFF, zeros,
-                      sizeof(zeros))==0);
   CS_WRITE_I64(buf, (long long)(MANIFEST_SIZE + 32));
   check("corrupt_28",
         corrupt_bytes(dbpath, CS_MANIFEST_WAL_OFFSET_OFF, buf, sizeof(buf))==0);
+  check("reseal_28", reseal_header(dbpath)==0);
 
   check("unsealed_bad_wal_offset_detected", open_write_and_probe(dbpath)==1);
   after = file_size(dbpath);
@@ -1834,6 +1864,7 @@ static void test_index_end_overflow_bounds_wal_offset(void){
   CS_WRITE_I64(buf, (long long)(MANIFEST_SIZE + 32));
   check("corrupt_wal_offset_29",
         corrupt_bytes(dbpath, CS_MANIFEST_WAL_OFFSET_OFF, buf, sizeof(buf))==0);
+  check("reseal_29", reseal_header(dbpath)==0);
 
   check("overflow_index_end_bad_wal_detected", open_write_and_probe(dbpath)==1);
   after = file_size(dbpath);
@@ -1998,7 +2029,9 @@ static void test_compacted_torn_tail(void){
     check("compact_tail_maintenance", dlExecSqlQuiet(db, aMaintenance[mode])==SQLITE_OK);
     sqlite3_close(db);
     compactSize = file_size(base);
-    check("compact_tail_empty_wal", read_i64_le_at(base, 84)==compactSize);
+    check("compact_tail_wal_is_index",
+          read_i64_le_at(base, 84)==read_i64_le_at(base, 32)
+          && read_i64_le_at(base, 92)==0 && read_i64_le_at(base, 84)<compactSize);
     check("compact_tail_indexed", read_u32_le_at(base, 28)>0);
 
     for(tag=0; tag<256; tag++){

@@ -29,7 +29,7 @@ stamp() {
   python3 -c '
 import struct, sys
 d = open(sys.argv[1], "rb").read()
-r = d[-169:]
+r = d[-193:]
 magic = struct.unpack_from("<I", r, 1 + 8)[0]
 off = struct.unpack_from("<q", r, 1 + 12)[0]
 runs = struct.unpack_from("<I", d, off + 25 + 4)[0] if magic == 0x33504b43 else 0
@@ -77,5 +77,62 @@ for i in range(3002, 3302): print(\"INSERT INTO t VALUES(%d,'v%d');\" % (i, i))
 run_test "checkpoint_runs_rebuilt_after_gc" \
   "SELECT count(*), max(id) FROM t; PRAGMA integrity_check;" "3301|3301
 ok" "$BIG"
+
+# The index a compaction leaves is derived from the chunks before it. Losing
+# it, or a page of it, costs a rebuild and never the database.
+index_start() {
+  python3 -c '
+import sys
+d = open(sys.argv[1], "rb").read()
+print(d.index(b"IPL1") - 25)
+' "$1"
+}
+COMPACT="$TMP/compact.db"
+"$DOLTLITE" "$COMPACT" "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5000)
+  INSERT INTO t SELECT x, hex(randomblob(20)) FROM c;
+  SELECT dolt_commit('-Am','c'); SELECT dolt_gc();" >/dev/null 2>&1
+WALOFF=$(index_start "$COMPACT")
+
+CUT="$TMP/cut.db"
+cp "$COMPACT" "$CUT"
+python3 -c "import os,sys; os.truncate(sys.argv[1], int(sys.argv[2]))" "$CUT" "$WALOFF"
+run_test "compacted_index_lost_reads" "SELECT count(*) FROM t;" "5000" "$CUT"
+read -r magic runs <<<"$(stamp "$CUT")"
+if [ "$magic" = "860900163" ] && [ "$runs" = "1" ]; then
+  dltest_pass
+else
+  dltest_fail "compacted_index_lost_rebuilt_on_close" "  stamp magic=$magic runs=$runs"
+fi
+
+CUT2="$TMP/cut2.db"
+cp "$COMPACT" "$CUT2"
+python3 -c "import os,sys; os.truncate(sys.argv[1], int(sys.argv[2]))" "$CUT2" "$WALOFF"
+"$DOLTLITE" "$CUT2" "SELECT dolt_gc();" >/dev/null 2>&1
+read -r magic runs <<<"$(stamp "$CUT2")"
+if [ "$magic" = "860900163" ] && [ "$runs" = "1" ]; then
+  dltest_pass
+else
+  dltest_fail "compacted_index_lost_rebuilt_by_gc" "  stamp magic=$magic runs=$runs"
+fi
+
+TWO="$TMP/two.db"
+cp "$COMPACT" "$TWO"
+DOLTLITE_WAL_CHECKPOINT_CHUNKS=1 "$DOLTLITE" "$TWO" \
+  "INSERT INTO t VALUES(5001,'v');" >/dev/null 2>&1
+read -r magic runs <<<"$(stamp "$TWO")"
+if [ "$magic" = "860900163" ] && [ "$runs" = "2" ]; then
+  dltest_pass
+else
+  dltest_fail "compacted_then_checkpointed_has_two_runs" "  stamp magic=$magic runs=$runs"
+fi
+python3 -c "
+import sys
+f = open(sys.argv[1], 'r+b'); f.seek(int(sys.argv[2]) + 25 + 16); f.write(b'\xff' * 8)
+" "$TWO" "$WALOFF"
+run_test "damaged_index_page_reads" "SELECT count(*) FROM t; PRAGMA integrity_check;" "5001
+ok" "$TWO"
+run_test "damaged_index_page_reads_again" "SELECT count(*) FROM t; PRAGMA integrity_check;" "5001
+ok" "$TWO"
 
 dltest_finish

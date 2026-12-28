@@ -27,6 +27,8 @@ struct HttpRemote {
   int useTls;
   int timeoutMs;
   i64 retryDeadlineMs;
+  /* What the last response said the remote reads; 0 when it did not say. */
+  int iRemoteFormat;
   char *zBasePath;
 #if !defined(__EMSCRIPTEN__)
   DoltliteConn *pConn;
@@ -231,6 +233,9 @@ static int httpFormatAuthHeader(
 ** worker signalled through Atomics.wait. */
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#if CHUNK_STORE_VERSION!=13
+# error "the format version the JavaScript below sends is out of date"
+#endif
 
 EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
                                   const char *zAuth,
@@ -238,6 +243,7 @@ EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
                                   int timeoutMs), {
   var st = Module.__doltliteHttp || (Module.__doltliteHttp = {});
   st.resp = null;
+  st.fmt = 0;
   var url = UTF8ToString(zUrl);
   var method = UTF8ToString(zMethod);
   var auth = zAuth ? UTF8ToString(zAuth) : "";
@@ -261,8 +267,10 @@ EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
         xhr.overrideMimeType("text/plain; charset=x-user-defined");
       }
       if (auth) xhr.setRequestHeader("Authorization", auth);
+      xhr.setRequestHeader("X-Doltlite-Format-Version", "13");
       if (body) xhr.setRequestHeader("Content-Type", "application/octet-stream");
       xhr.send(body);
+      st.fmt = parseInt(xhr.getResponseHeader("X-Doltlite-Format-Version"), 10) || 0;
       if (binaryString) {
         var text = xhr.responseText || "";
         var out = new Uint8Array(text.length);
@@ -287,20 +295,22 @@ EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
           "(async function(){ for(;;){",
           "  Atomics.wait(ctl, 0, 0);",
           "  if(Atomics.load(ctl,0) !== 1) continue;",
-          "  let status = 0, len = 0, over = 0, bad = 0;",
+          "  let status = 0, len = 0, over = 0, bad = 0, fmt = 0;",
           "  try {",
           "    const nj = Atomics.load(ctl,4), nb = Atomics.load(ctl,5);",
           "    const spec = JSON.parse(dec.decode(new Uint8Array(req, 0, nj)));",
           "    const opt = { method: spec.method };",
           "    if(spec.timeoutMs > 0 && typeof AbortSignal !== 'undefined'",
           "       && AbortSignal.timeout) opt.signal = AbortSignal.timeout(spec.timeoutMs);",
-          "    if(spec.auth) opt.headers = { Authorization: spec.auth };",
+          "    opt.headers = { 'X-Doltlite-Format-Version': '13' };",
+          "    if(spec.auth) opt.headers.Authorization = spec.auth;",
           "    if(nb > 0){",
           "      opt.body = Buffer.from(new Uint8Array(req, nj, nb));",
           "      opt.headers = Object.assign({}, opt.headers, {'Content-Type':'application/octet-stream'});",
           "    }",
           "    const r = await fetch(spec.url, opt);",
           "    status = r.status;",
+          "    fmt = parseInt(r.headers.get('X-Doltlite-Format-Version'), 10) || 0;",
           "    const b = new Uint8Array(await r.arrayBuffer());",
           "    len = b.length;",
           "    if(len > maxSab){ bad = 1; len = 0; }",
@@ -309,6 +319,7 @@ EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
           "  } catch(e){ bad = 1; }",
           "  Atomics.store(ctl,1,status); Atomics.store(ctl,2,len);",
           "  Atomics.store(ctl,3,bad); Atomics.store(ctl,6,over);",
+          "  Atomics.store(ctl,7,fmt);",
           "  Atomics.store(ctl,0,2); Atomics.notify(ctl,0);",
           "} })();"
         ].join("\n");
@@ -367,6 +378,7 @@ EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
         var need = Atomics.load(n.ctl, 2);
         var bad = Atomics.load(n.ctl, 3);
         var status = Atomics.load(n.ctl, 1);
+        st.fmt = Atomics.load(n.ctl, 7);
         Atomics.store(n.ctl, 0, 0);
         if (over) {
           if (need <= 0 || need > maxSab) return 0;
@@ -392,6 +404,11 @@ EM_JS(int, doltliteWasmHttpSend, (const char *zUrl, const char *zMethod,
 EM_JS(int, doltliteWasmHttpRespLen, (void), {
   var st = Module.__doltliteHttp;
   return (st && st.resp) ? st.resp.length : 0;
+});
+
+EM_JS(int, doltliteWasmHttpRespFormat, (void), {
+  var st = Module.__doltliteHttp;
+  return st ? (st.fmt | 0) : 0;
 });
 
 EM_JS(void, doltliteWasmHttpRespTake, (unsigned char *pDest), {
@@ -445,6 +462,7 @@ static int httpRequest(
     httpSetLastError(p, "could not connect to remote");
     return SQLITE_ERROR;
   }
+  p->iRemoteFormat = doltliteWasmHttpRespFormat();
 
   nResp = doltliteWasmHttpRespLen();
   if( nResp<0 || (i64)nResp>HTTP_RESP_MAX_BYTES ) return SQLITE_TOOBIG;
@@ -610,7 +628,7 @@ static int httpRequestOnce(
   }
   rc = doltliteHttpReadResponse(httpConnReadAdapter, p->pConn, pStatus, ppResp,
                                 pnResp, &closeConnection, pTransportError,
-                                &receivedBytes);
+                                &receivedBytes, &p->iRemoteFormat);
   if( pReceivedBytes ) *pReceivedBytes = receivedBytes;
   if( rc != SQLITE_OK ){
     if( *pTransportError && (rc==SQLITE_IOERR || rc==SQLITE_PROTOCOL) ){
@@ -715,6 +733,20 @@ static int httpRequestChecked(
      && status!=200
      && !((flags & HTTP_REQ_ALLOW_204) && status==204) ){
       rc = httpMapError(p, status, pResp, nResp);
+    }
+    /* A remote that names no format predates the header, and so this
+    ** format. */
+    if( rc==SQLITE_OK && p->iRemoteFormat!=CHUNK_STORE_VERSION ){
+      char *zMsg = p->iRemoteFormat
+        ? sqlite3_mprintf(
+            "remote serves storage format %d; this build reads %d",
+            p->iRemoteFormat, CHUNK_STORE_VERSION)
+        : sqlite3_mprintf(
+            "remote does not name its storage format; this build needs"
+            " format %d", CHUNK_STORE_VERSION);
+      if( zMsg ) httpSetLastError(p, zMsg);
+      sqlite3_free(zMsg);
+      rc = SQLITE_ERROR;
     }
   }while( (flags & HTTP_REQ_RETRY_BUSY)
        && rc==SQLITE_BUSY && doltliteRemoteDefaultBusyRetry(nBusy++) );

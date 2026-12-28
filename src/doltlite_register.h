@@ -11,6 +11,7 @@ int doltliteRegisterAllModules(sqlite3 *db);
 void doltliteAddRegisterBuiltins(void);
 void doltliteCleanRegisterBuiltins(void);
 void doltliteCommitCmdRegisterBuiltins(void);
+void doltliteSignRegisterBuiltins(void);
 void doltliteResetRegisterBuiltins(void);
 void doltliteMergeCmdRegisterBuiltins(void);
 void doltliteCherryPickRegisterBuiltins(void);

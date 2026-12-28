@@ -270,16 +270,16 @@ DROP TABLE t;
 CREATE TABLE replacement(id INTEGER PRIMARY KEY);
 SELECT dolt_commit('-A','-m','drop-add');
 EOF
-# Dropped t reused its catalog number as replacement; the rename cannot apply.
+# As in Dolt, the renamed table comes back beside the one that replaced it.
 out=$("$DOLTLITE" "$DB/feat" "SELECT dolt_cherry_pick('main');" 2>/dev/null)
 rc=$?
-dltest_assert_equal "rename_vs_drop_cherry_pick_refuses" "$rc" "1"
+dltest_assert_equal "rename_vs_drop_cherry_pick_applies" "$rc" "0"
 out=$("$DOLTLITE" "$DB/feat" \
-  "SELECT group_concat(name, ',') FROM sqlite_schema WHERE name IN ('first','t','renamed','iv','replacement') ORDER BY name;")
-dltest_assert_equal "rename_vs_drop_leaves_schema_untouched" "$out" "first,replacement"
+  "SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_schema WHERE name IN ('first','t','renamed','iv','replacement') ORDER BY name);")
+dltest_assert_equal "rename_vs_drop_keeps_renamed" "$out" "iv,renamed,replacement"
 out=$("$DOLTLITE" "$DB/feat" \
-  "SELECT (SELECT count(*) FROM dolt_status) || '|' || (SELECT message FROM dolt_log LIMIT 1);")
-dltest_assert_equal "rename_vs_drop_commits_nothing" "$out" "0|drop-add"
+  "SELECT (SELECT count(*) FROM dolt_status) || '|' || (SELECT message FROM dolt_log LIMIT 1) || '|' || (SELECT v FROM renamed WHERE id=1) || '|' || (SELECT * FROM (PRAGMA_integrity_check));")
+dltest_assert_equal "rename_vs_drop_commits_rename" "$out" "0|rename|1|ok"
 
 DB="$TMPROOT/index_drop_vs_parent_rename.db"
 "$DOLTLITE" "$DB" <<'EOF' >/dev/null 2>&1

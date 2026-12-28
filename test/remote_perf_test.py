@@ -233,6 +233,35 @@ class RemotePerfTest(unittest.TestCase):
             self.assertNotIn("| copy_fsync |", (output / "report.md").read_text())
             self.assertIn("False", (output / "samples.tsv").read_text())
 
+    def test_each_binary_measures_its_own_fixtures(self):
+        built, measured = [], []
+
+        def prepare(binary, root, *args):
+            built.append((binary.name, root.name))
+            return {"base_file_bytes": 1000, "delta_file_bytes": 1100, "built_by": binary.name}
+
+        def measure(binary, fixtures, manifest, *args, **kwargs):
+            measured.append((binary.name, fixtures.name, manifest["built_by"]))
+            args[-1].update(wall_us=100, cpu_us=50, logical_payload_bytes=1000,
+                            destination_growth_bytes=1000, verified=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "results"
+            with mock.patch.object(perf, "binary_info", return_value={"version": "test"}), \
+                 mock.patch.object(perf, "prepare_fixtures", side_effect=prepare), \
+                 mock.patch.object(perf, "measure", side_effect=measure), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc = perf.main(["--candidate", "new", "--baseline", "old", "--size-mb", "1",
+                                "--runs", "1", "--output-dir", str(output)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(sorted(built), [("new", "candidate"), ("old", "baseline")])
+            self.assertEqual(set(measured), {("new", "candidate", "new"), ("old", "baseline", "old")})
+            result = json.loads((output / "results.json").read_text())
+            self.assertEqual(result["fixture"]["built_by"], "new")
+            self.assertEqual(result["baseline_fixture"]["built_by"], "old")
+            self.assertIn("Baseline fixture file bytes", (output / "report.md").read_text())
+
     def test_fixture_failure_writes_failed_report(self):
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.object(perf, "binary_info", side_effect=ValueError("wrong engine")), \

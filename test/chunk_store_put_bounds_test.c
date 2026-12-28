@@ -1614,20 +1614,20 @@ static void testPsowZeroTailSealedRootAndSkipZeroTail(void){
     CS_WRITE_I64(aRoot + 1 + CS_MANIFEST_BATCH_START_OFF, rootOff);
     CS_WRITE_I64(aRoot + 1 + CS_MANIFEST_NEXT_OFF_OFF, rootOff + (i64)sizeof(aRoot));
     memset(aRoot + 1 + CS_MANIFEST_SELF_HASH_OFF, 0, PROLLY_HASH_SIZE);
-    /* Seal WITHOUT binding offset (offsetless v12 seal). */
+    /* A seal not bound to its offset is what version 12 wrote. It is not
+    ** a seal here, so the record is not a root. */
     blake3_hasher_init(&hasher);
     blake3_hasher_update(&hasher, aRoot + 1, CHUNK_MANIFEST_SIZE);
     blake3_hasher_finalize(&hasher, aRoot + 1 + CS_MANIFEST_SELF_HASH_OFF,
                            PROLLY_HASH_SIZE);
-    check("c6110_offsetless_verifies",
-          csManifestHashState(aRoot + 1, rootOff)==CS_MANIFEST_HASH_BAD
-          && csManifestHashStateOffsetless(aRoot + 1)==CS_MANIFEST_HASH_OK);
+    check("c6110_offsetless_is_bad",
+          csManifestHashState(aRoot + 1, rootOff)==CS_MANIFEST_HASH_BAD);
     rc = sqlite3OsWrite(csRaw.file.pFile, aRoot, (int)sizeof(aRoot), rootOff);
     check("c6110_write_offsetless", rc==SQLITE_OK);
-    bSealed = 0;
+    bSealed = 1;
     rc = csTailHasSealedRoot(&csRaw, rootOff, rootOff + (i64)sizeof(aRoot),
                              4096, &bSealed);
-    check("c6110_tail_detects_offsetless_root", rc==SQLITE_OK && bSealed==1);
+    check("c6110_tail_ignores_offsetless_root", rc==SQLITE_OK && bSealed==0);
     chunkStoreClose(&csRaw);
   }
 
@@ -2016,9 +2016,11 @@ static void testPublishedWorkingSetAfterGcAndMovedInode(void){
   check("c6112_pub_ws_matches_peer",
         rc==SQLITE_OK && foundPub==1 && prollyHashCompare(&wsPub, &wsA)==0);
 
-  /* Also verify on an unmoved compacted handle (nWalData == 0) whose
-  ** committedRefsHash is stale relative to a compacted replacement. */
-  check("c6112_a_compacted_nwal0", csA->wal.nWalData==0);
+  /* Also verify on an unmoved compacted handle, whose WAL holds only its
+  ** index and whose committedRefsHash is stale relative to a compacted
+  ** replacement. */
+  check("c6112_a_compacted", csA->index.lazy.active && csA->wal.nCheckpointRun==1
+        && csA->wal.iCheckpointDataEnd==csA->wal.iWalOffset);
   rc = chunkStoreReadPublishedBranchWorkingSet(csA, "main", &wsPub, &foundPub);
   check("c6112_compacted_pub_ws_ok",
         rc==SQLITE_OK && foundPub==1 && prollyHashCompare(&wsPub, &wsA)==0);
@@ -2106,7 +2108,7 @@ cleanup_6114:
 #endif
 
 /* #6116: csReadManifest must enforce INT_MAX bounds on nChunks / nIndexSize
-** and iIndexOffset >= CHUNK_MANIFEST_SIZE on pre-seal legacy offset-0 headers. */
+** and iIndexOffset >= CHUNK_MANIFEST_SIZE on a sealed offset-0 header. */
 static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
   const char *zPath = DOLTLITE_TEST_TMPDIR "/cs_6116_legacy_hdr.db";
   u8 aHdr[CHUNK_MANIFEST_SIZE];
@@ -2118,13 +2120,12 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
 
   memset(&hDummy, 0x11, sizeof(hDummy));
 
-  for(i=0; i<3; i++){
+  for(i=0; i<5; i++){
     FILE *f;
     dlTestRemoveDb(zPath);
     memset(aHdr, 0, sizeof(aHdr));
     CS_WRITE_U32(aHdr + CS_MANIFEST_MAGIC_OFF, CHUNK_STORE_MAGIC);
     CS_WRITE_U32(aHdr + CS_MANIFEST_VERSION_OFF, CHUNK_STORE_VERSION);
-    /* Self-hash left all-zero (pre-seal legacy header). */
     if( i==0 ){
       /* nChunks > INT_MAX (would become negative int). */
       CS_WRITE_U32(aHdr + CS_MANIFEST_CHUNK_COUNT_OFF, 0x80000000u);
@@ -2137,14 +2138,27 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
       CS_WRITE_I64(aHdr + CS_MANIFEST_INDEX_OFFSET_OFF, 64);
       CS_WRITE_U32(aHdr + CS_MANIFEST_INDEX_SIZE_OFF, CHUNK_INDEX_ENTRY_SIZE);
       CS_WRITE_I64(aHdr + CS_MANIFEST_WAL_OFFSET_OFF, CHUNK_MANIFEST_SIZE);
-    }else{
+    }else if( i==2 ){
       /* nIndexSize > INT_MAX. */
       CS_WRITE_U32(aHdr + CS_MANIFEST_CHUNK_COUNT_OFF, 1);
       CS_WRITE_I64(aHdr + CS_MANIFEST_INDEX_OFFSET_OFF, CHUNK_MANIFEST_SIZE);
       CS_WRITE_U32(aHdr + CS_MANIFEST_INDEX_SIZE_OFF, 0x80000000u);
       CS_WRITE_I64(aHdr + CS_MANIFEST_WAL_OFFSET_OFF, (i64)0x80000100u);
+    }else if( i==3 ){
+      /* An index size whose low half alone would pass. */
+      CS_WRITE_U32(aHdr + CS_MANIFEST_CHUNK_COUNT_OFF, 1);
+      CS_WRITE_I64(aHdr + CS_MANIFEST_INDEX_OFFSET_OFF, CHUNK_MANIFEST_SIZE);
+      CS_WRITE_I64(aHdr + CS_MANIFEST_INDEX_SIZE_OFF,
+                   ((i64)1<<32) + CHUNK_INDEX_ENTRY_SIZE);
+      CS_WRITE_I64(aHdr + CS_MANIFEST_WAL_OFFSET_OFF,
+                   ((i64)1<<33));
+    }else{
+      /* A format flag this build does not know. */
+      CS_WRITE_I64(aHdr + CS_MANIFEST_WAL_OFFSET_OFF, CHUNK_MANIFEST_SIZE);
+      CS_WRITE_U32(aHdr + CS_MANIFEST_FLAGS_OFF, 1);
     }
 
+    csManifestSeal(aHdr, 0);
     f = fopen(zPath, "wb");
     check("c6116_fopen", f!=0);
     if( f ){
@@ -2154,6 +2168,13 @@ static void testLegacyManifestIntMaxAndIndexOffsetBounds(void){
 
     memset(&cs, 0, sizeof(cs));
     rc = chunkStoreOpen(&cs, 0, zPath, SQLITE_OPEN_READWRITE);
+    if( i==4 ){
+      check("manifest_unknown_flag_refused",
+            rc==SQLITE_NOTADB || (rc==SQLITE_OK && cs.notADatabase));
+      if( rc==SQLITE_OK ) chunkStoreClose(&cs);
+      dlTestRemoveDb(zPath);
+      continue;
+    }
     check("c6116_open_marks_corrupt",
           rc==SQLITE_CORRUPT
           || (rc==SQLITE_OK && cs.corruptHeader && cs.corruptMidStream
@@ -3535,6 +3556,40 @@ static void testCatalogScratchReuseGrowAndRollback(void){
 /* Verifies byte-for-byte identity and round-trip fidelity of the stack
 ** fast-path (nSequences 0..4 within 256 B) vs heap fallback (>256 B or >=5
 ** sequences) in chunkStoreSerializeRefs. */
+/* Rolling back a refs replacement empties a group that was empty before. */
+static void testRefsUndoRestoresEmptyGroup(void){
+  ChunkStore src, cs;
+  ChunkStoreRefsUndo undo;
+  ProllyHash h;
+  u8 *pBlob = 0;
+  int nBlob = 0;
+  int rc;
+
+  printf("--- refs undo: a group that started empty ---\n");
+  memset(&src, 0, sizeof(src));
+  memset(&h, 0x11, sizeof(h));
+  rc = chunkStoreSetDefaultBranch(&src, "main");
+  if( rc==SQLITE_OK ) rc = chunkStoreAddBranch(&src, "main", &h);
+  if( rc==SQLITE_OK ) rc = chunkStoreAddTag(&src, "v1", &h);
+  if( rc==SQLITE_OK ) rc = chunkStoreSerializeRefsToBlob(&src, &pBlob, &nBlob);
+  chunkStoreClose(&src);
+  check("refs_undo_empty_blob", rc==SQLITE_OK);
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:",
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB);
+  check("refs_undo_empty_open", rc==SQLITE_OK && cs.refs.nTags==0);
+  if( rc==SQLITE_OK ){
+    rc = chunkStoreRefsUndoBegin(&cs, &undo);
+    if( rc==SQLITE_OK ) rc = chunkStoreLoadRefsFromBlob(&cs, pBlob, nBlob);
+    check("refs_undo_empty_loaded", rc==SQLITE_OK && cs.refs.nTags==1);
+    chunkStoreRefsUndoEnd(&cs, &undo, 1);
+    check("refs_undo_empty_rolled_back",
+          cs.refs.nTags==0 && cs.refs.aTags==0 && !cs.bRefsStale);
+    chunkStoreClose(&cs);
+  }
+  sqlite3_free(pBlob);
+}
+
 static void testRefsSerializeStackFastPathAndFallback(void){
   ChunkStore cs;
   ProllyHash hCommit, hWs;
@@ -3598,7 +3653,7 @@ static void testRefsSerializeStackFastPathAndFallback(void){
     rc = chunkStoreSerializeRefs(&cs);
     check("refs_fast_serialize", rc==SQLITE_OK);
     if( rc==SQLITE_OK ){
-      rc = chunkStoreGet(&cs, &cs.refs.refsHash, &pActual, &nActual);
+      rc = chunkStoreGetRefsBlob(&cs, &cs.refs.refsHash, &pActual, &nActual);
       check("refs_fast_get_actual", rc==SQLITE_OK && pActual!=0);
       rc = chunkStoreSerializeRefsToBlob(&cs, &pExpect, &nExpect);
       check("refs_fast_get_expect", rc==SQLITE_OK && pExpect!=0);
@@ -4026,7 +4081,7 @@ static void testMediumZeroTailCheckpointAndLockVerify(void){
           "INSERT INTO b VALUES(2, randomblob(4200000));", 0, 0, 0);
       check("cp_8mib_insert2", rc==SQLITE_OK);
       check("cp_8mib_cp_at_8_4mb",
-            pDbCs!=0 && pDbCs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC_V3);
+            pDbCs!=0 && pDbCs->wal.checkpointMagic==CS_WAL_CHECKPOINT_MAGIC);
       sqlite3_close(db);
       db = 0;
       rc = sqlite3_open(zCpDb, &db);
@@ -4187,6 +4242,7 @@ int main(void){
   testSpoolRadixSortDedupAndEdgeCases();
   testCatalogScratchReuseGrowAndRollback();
   testRefsSerializeStackFastPathAndFallback();
+  testRefsUndoRestoresEmptyGroup();
   testWorkingSetSingleBranchFastPathVsMulti();
 #ifndef _WIN32
   testPageAlignedZeroTail();

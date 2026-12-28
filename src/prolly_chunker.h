@@ -81,14 +81,12 @@ int prollyChunkerInit(ProllyChunker *ch, ChunkStore *pStore, u8 flags);
 int prollyChunkerInitWithCache(ProllyChunker *ch, ChunkStore *pStore,
                                ProllyCache *pCache, u8 flags);
 
-int prollyChunkerAdd(ProllyChunker *ch,
-                     const u8 *pKey, int nKey,
-                     const u8 *pVal, int nVal);
-
-int prollyChunkerAddZeroTail(ProllyChunker *ch,
-                             const u8 *pKey, int nKey,
-                             const u8 *pVal, int nValPrefix,
-                             i64 nZeroTail);
+/* pVal is what a leaf holds: a value that needs a reference is already
+** one. */
+int prollyChunkerAddStored(ProllyChunker *ch,
+                           const u8 *pKey, int nKey,
+                           const u8 *pVal, int nVal,
+                           i64 nZeroTail);
 
 int prollyChunkerFinish(ProllyChunker *ch);
 
@@ -174,7 +172,7 @@ int prollyLeafSpliceMultiReplace(
   u8 **ppData, int *pnData, u64 *pDirty
 );
 int prollyLeafSpliceMultiReplaceSize(
-  const ProllyNode *pLeaf, const int *aIdx, const int *anVal,
+  const ProllyNode *pLeaf, u8 flags, const int *aIdx, const int *anVal,
   int nEdits, int *pnOut
 );
 void prollyLeafSpliceMultiReplaceInto(
@@ -248,45 +246,11 @@ int prollyChunkerCommitLocalRechunk(
   ProllyHash *pOutParentHash
 );
 
-#if defined(__GNUC__) || defined(__clang__)
-static SQLITE_INLINE void prollyChunkerEnsureWeibull(void){
-#if !defined(__wasm__)
-  if( __builtin_expect(
-        __atomic_load_n(&prollyWeibullInitState, __ATOMIC_RELAXED)!=2, 0) ){
-    prollyWeibullEnsureInit();
-  }
-#else
-  if( __builtin_expect(
-        __atomic_load_n(&prollyWeibullInitState, __ATOMIC_ACQUIRE)!=2, 0) ){
-    prollyWeibullEnsureInit();
-  }
-#endif
+/* True when none of 4 keys spanning x0..x1 can end the chunk: each key's
+** chance is at most the whole span's bound, and hMin is their lowest hash. */
+static SQLITE_INLINE int prollyChunkerWeibullSkip4(u64 x0, u64 x1, u32 hMin){
+  return (u64)hMin > ((x1 - x0) >> 16);
 }
-
-static SQLITE_INLINE int prollyChunkerWeibullStep(
-  double startW, double endW, u32 hash
-){
-  double d = 1.0 - startW;
-  double diff, lhs;
-  if( d <= 0.0 ) return 1;
-  diff = endW - startW;
-  lhs = (double)hash * d;
-  if( __builtin_expect(lhs > diff * PROLLY_WEIBULL_HI, 1) ) return 0;
-  if( __builtin_expect(lhs < diff * PROLLY_WEIBULL_LO, 0) ) return 1;
-  return prollyWeibullCheckExact(diff, d, hash);
-}
-
-/* Conservative 4-key Weibull window test. When this returns 1, none of the 4
-** keys spanning [startW..endW] can trigger a boundary (100% bit-identical to
-** 4 individual prollyChunkerWeibullStep calls under IEEE-754 monotonicity). */
-static SQLITE_INLINE int prollyChunkerWeibullSkip4(
-  double startW, double endW, u32 hMin
-){
-  double dMin = 1.0 - endW;
-  return dMin > 0.0
-      && (double)hMin * dMin > (endW - startW) * PROLLY_WEIBULL_HI;
-}
-#endif
 
 /* Weibull monotonicity shrink-run skip: when pLevel->nBytes <= origBefore(j)
 ** and origCum(stop) <= 8192 (or exact match with origCum(stop) < CHUNK_MAX),
@@ -298,10 +262,10 @@ static SQLITE_INLINE int prollyChunkerSkipLeafShrinkRun(
   int j = *pJ;
   int stop = runEnd < (int)pLeaf->nItems ? runEnd : (int)pLeaf->nItems - 1;
   if( stop > j ){
-    i64 origBefore = (i64)prollyNodeOffset(pLeaf->pKeyOff, j)
-                   + (i64)prollyNodeOffset(pLeaf->pValOff, j) + (i64)j * 8;
-    i64 origStop = (i64)prollyNodeOffset(pLeaf->pKeyOff, stop)
-                 + (i64)prollyNodeOffset(pLeaf->pValOff, stop) + (i64)stop * 8;
+    i64 origBefore = (i64)prollyNodeOffset(pLeaf->pKeyOff, j, PROLLY_OFFW(pLeaf->flags))
+                   + (i64)prollyNodeOffset(pLeaf->pValOff, j, PROLLY_OFFW(pLeaf->flags)) + (i64)j * 8;
+    i64 origStop = (i64)prollyNodeOffset(pLeaf->pKeyOff, stop, PROLLY_OFFW(pLeaf->flags))
+                 + (i64)prollyNodeOffset(pLeaf->pValOff, stop, PROLLY_OFFW(pLeaf->flags)) + (i64)stop * 8;
     if( (pLevel->nBytes == origBefore
          && (stop == 1 || origStop < PROLLY_CHUNK_MAX))
      || (pLevel->nBytes < origBefore && origStop <= 8192) ){
@@ -323,7 +287,7 @@ int prollyScanFixedZeroValBoundary(
   int *pOutK
 );
 int prollyScanVarZeroValBoundary(
-  const u8 *pKeyOff, const u8 *pKeyData, int k, int runEnd,
+  const u8 *pKeyOff, int ow, const u8 *pKeyData, int k, int runEnd,
   i64 nCurBytes, u32 *pPrevK, int *pOutK
 );
 int prollyScanEditsDirectChunk(

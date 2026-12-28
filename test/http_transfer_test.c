@@ -50,7 +50,8 @@ static int stopped(TransferServer *s){
 static int reply(DoltliteConn *c, int status, const void *body, int size){
   char header[160];
   int n = snprintf(header, sizeof(header),
-      "HTTP/1.1 %d Result\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n",
+      "HTTP/1.1 %d Result\r\nContent-Length: %d\r\n"
+      "X-Doltlite-Format-Version: 13\r\nConnection: keep-alive\r\n\r\n",
       status, size);
   return doltliteConnWriteAll(c, header, n)
       || (body && size && doltliteConnWriteAll(c, body, size));
@@ -161,9 +162,9 @@ static void handle(TransferServer *s, DoltliteConn *c){
           const char *msg = s->reads==1
               ? "HTTP/1.1 100 Continue\r\n\r\n"
                 "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n"
-                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nwxyz"
+                "HTTP/1.1 200 OK\r\nX-Doltlite-Format-Version: 13\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nwxyz"
               : "HTTP/1.1 100 Continue\r\n\r\n"
-                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n1234";
+                "HTTP/1.1 200 OK\r\nX-Doltlite-Format-Version: 13\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n1234";
           if( doltliteConnWriteAll(c, msg, (int)strlen(msg)) ) return;
         }else if( s->mode==INTERIM_TOO_MANY ){
           int i;
@@ -182,20 +183,20 @@ static void handle(TransferServer *s, DoltliteConn *c){
         }else if( s->mode==CHUNKED_KEEPALIVE ){
           if( s->reads==1 ){
             static const unsigned char msg[] =
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nX-Doltlite-Format-Version: 13\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
                 "4;ext=foo\r\nWi\0i\r\n"
                 "05 ; bar=\"baz\"\r\npedia\r\n"
                 "0;last=1\r\nX-Trailer: value\r\n\r\n";
             if( doltliteConnWriteAll(c, msg, (int)sizeof(msg)-1) ) return;
           }else{
             const char *msg =
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\nConnection: keep-alive\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nX-Doltlite-Format-Version: 13\r\nTransfer-Encoding: CHUNKED\r\nConnection: keep-alive\r\n\r\n"
                 "A\r\n0123456789\r\n0\r\n\r\n";
             if( doltliteConnWriteAll(c, msg, (int)strlen(msg)) ) return;
           }
         }else if( s->mode==CHUNKED_1BYTE ){
           const char *msg =
-              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+              "HTTP/1.1 200 OK\r\nX-Doltlite-Format-Version: 13\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
               "3;k=v\r\nabc\r\n2\r\nde\r\n0\r\nX-T: 1\r\n\r\n";
           int i, nMsg = (int)strlen(msg);
           for(i=0; i<nMsg; i++){
@@ -203,7 +204,7 @@ static void handle(TransferServer *s, DoltliteConn *c){
           }
         }else if( s->mode==CHUNKED_PREMATURE_EOF ){
           const char *msg =
-              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+              "HTTP/1.1 200 OK\r\nX-Doltlite-Format-Version: 13\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
               "5\r\nhel";
           (void)doltliteConnWriteAll(c, msg, (int)strlen(msg));
           return;
@@ -508,6 +509,7 @@ struct Ipv6ProbeServer {
   int fd;
   int port;
   int hostOk;
+  const char *zFormat;
 };
 
 static void *serveIpv6Once(void *arg){
@@ -517,7 +519,7 @@ static void *serveIpv6Once(void *arg){
     char buf[4096];
     char expectedHost[64];
     int n = 0;
-    const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    char resp[160];
     struct timeval tv = {5, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -530,6 +532,8 @@ static void *serveIpv6Once(void *arg){
     buf[n] = 0;
     snprintf(expectedHost, sizeof(expectedHost), "\r\nHost: [::1]:%d\r\n", s->port);
     s->hostOk = strstr(buf, expectedHost)!=0;
+    snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n%s"
+             "Connection: close\r\n\r\nok", s->zFormat);
     (void)send(fd, resp, strlen(resp), 0);
     close(fd);
   }
@@ -572,11 +576,15 @@ static void testIpv6UrlParsing(void){
     }
     check("reject invalid IPv6 URL", r==0);
   }
-  {
+  for(i=0; i<3; i++){
+    static const char *const azFormat[3] = {
+      "", "X-Doltlite-Format-Version: 13\r\n", "X-Doltlite-Format-Version: 99\r\n"
+    };
     Ipv6ProbeServer s;
     struct sockaddr_in6 addr;
     socklen_t len = sizeof(addr);
     memset(&s, 0, sizeof(s));
+    s.zFormat = azFormat[i];
     s.fd = socket(AF_INET6, SOCK_STREAM, 0);
     memset(&addr, 0, sizeof(addr));
     addr.sin6_family = AF_INET6;
@@ -597,7 +605,12 @@ static void testIpv6UrlParsing(void){
         check("open IPv6 loopback remote", r!=0);
         if( r ){
           rc = r->xGetRefs(r, &out, &n);
-          check("IPv6 loopback GET refs", rc==SQLITE_OK && n==2 && memcmp(out, "ok", 2)==0);
+          if( i!=1 ){
+            check("remote of another or no named format is refused",
+                  rc==SQLITE_ERROR);
+          }else{
+            check("IPv6 loopback GET refs", rc==SQLITE_OK && n==2 && memcmp(out, "ok", 2)==0);
+          }
           sqlite3_free(out);
           r->xClose(r);
         }

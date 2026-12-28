@@ -140,8 +140,8 @@ SELECT dolt_revert('HEAD');                -- new commit undoing HEAD
 - `dolt_docs` (this table) stores versioned documents keyed by name;
   `dolt_ignore` holds patterns for tables `dolt_add` should skip. Both
   commit, diff, branch and merge like ordinary tables.
-- Beta storage format version 12 is not SQLite's page format; stock SQLite
-  cannot open it, and no SQLite journal, `-wal`, or `-shm` sidecars exist.
+- DoltLite's storage format version 13 is not SQLite's page format; stock
+  SQLite cannot open it, and no journal, `-wal`, or `-shm` sidecars exist.
 - ATTACH works, but one transaction may write only one file-backed database.
   Branches of the same file (`ATTACH 'file.db/branch'`) count as one and
   commit together.

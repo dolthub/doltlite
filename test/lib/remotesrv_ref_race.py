@@ -94,7 +94,10 @@ class _RaceHarness:
                                 harness.server_db,
                                 "PRAGMA busy_timeout=5000; " + peer_sql,
                             )
-                    conn.request(self.command, self.path, body)
+                    conn.request(
+                    self.command, self.path, body,
+                    {"X-Doltlite-Format-Version":
+                     self.headers.get("X-Doltlite-Format-Version", "")})
                     response = conn.getresponse()
                     data = response.read()
                     if (
@@ -114,6 +117,9 @@ class _RaceHarness:
                             harness.state["sql"] = None
                     self.send_response(response.status)
                     self.send_header("Content-Length", str(len(data)))
+                    self.send_header(
+                        "X-Doltlite-Format-Version",
+                        response.getheader("X-Doltlite-Format-Version", ""))
                     self.end_headers()
                     self.wfile.write(data)
                 except Exception as error:

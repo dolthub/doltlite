@@ -495,12 +495,40 @@ static void test_fork_cached_pid_resets_in_child(void){
 #endif
 }
 
+static void test_reload_adopts_store_id(void){
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_reload_store_id.db";
+  sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
+  ChunkStore early, late;
+  int changed = 0;
+  FILE *f;
+
+  printf("--- a handle opened before the store existed takes its id ---\n");
+  dlTestRemoveDb(zPath);
+  f = fopen(zPath, "wb");
+  check("store_id_create_empty", f!=0);
+  if( !f ) return;
+  fclose(f);
+  check("store_id_early_open", chunkStoreOpen(&early, pVfs, zPath,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+  check("store_id_peer_creates", create_committed_db(zPath)==SQLITE_OK);
+  check("store_id_early_refresh",
+        chunkStoreRefreshIfChanged(&early, &changed)==SQLITE_OK && changed);
+  check("store_id_late_open", chunkStoreOpen(&late, pVfs, zPath,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB)==SQLITE_OK);
+  check("store_id_matches_file",
+        memcmp(early.aStoreId, late.aStoreId, CS_STORE_ID_SIZE)==0);
+  chunkStoreClose(&late);
+  chunkStoreClose(&early);
+  dlTestRemoveDb(zPath);
+}
+
 int main(void){
   test_fork_child_does_not_keep_parent_lock();
   test_fork_cached_pid_resets_in_child();
   test_zero_byte_open_keeps_peer_lock(0);
   test_zero_byte_open_keeps_peer_lock(1);
   test_zero_byte_peer_follows_sqlite_creator();
+  test_reload_adopts_store_id();
   test_graph_lock_promotion_has_one_winner();
   test_unlinked_graph_lock(0);
   test_unlinked_graph_lock(1);

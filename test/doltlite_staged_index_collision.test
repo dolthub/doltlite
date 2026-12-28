@@ -11,8 +11,14 @@ proc collision_setup {key suffix definition} {
     CREATE TABLE keep(id INTEGER PRIMARY KEY,v INT);
     INSERT INTO keep VALUES(1,0);
     SELECT dolt_commit('-Am','base');
-    ALTER TABLE b RENAME TO b2;
-    UPDATE b2 SET id=2,v='y';
+    DROP TABLE b;
+  }
+  # b2 is a different table that takes over b's index name. A rename would
+  # carry b's identity and stage as one change.
+  db eval "CREATE TABLE b2(id $key PRIMARY KEY,v TEXT) $suffix"
+  db eval [string map {{ON b(} {ON b2(}} $definition]
+  db eval {
+    INSERT INTO b2 VALUES(2,'y');
     UPDATE keep SET v=1;
     SELECT dolt_add('keep');
   }

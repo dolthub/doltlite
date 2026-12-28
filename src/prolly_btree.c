@@ -14,6 +14,10 @@ void btreeClearCatalogCache(Btree *p){
   p->nCatalogPatchBuf = 0;
   p->nCatalogPatch = 0;
   memset(&p->catalogCacheHash, 0, sizeof(p->catalogCacheHash));
+  btreeClearCatalogAdded(p);
+  sqlite3_free(p->aCatalogHint);
+  p->aCatalogHint = 0;
+  p->nCatalogHint = 0;
 }
 
 /* Pending edits drain into the tree once they hold this much memory, not
@@ -54,9 +58,6 @@ static i64 prollyBtreeSyntheticPageCount(Btree *p){
     + (i64)chunkStagingRecentCount(&cs->staging);
   if( n < 0 ) n = 0;
   if( n > (i64)0xfffffffe ) n = (i64)0xfffffffe;
-  if( p->aMeta[BTREE_LARGEST_ROOT_PAGE]>(Pgno)n ){
-    n = p->aMeta[BTREE_LARGEST_ROOT_PAGE];
-  }
   return n;
 }
 
@@ -88,9 +89,8 @@ struct TableEntry *catFind(Catalog *cat, Pgno iTable){
 
 struct TableEntry *btreeFindTableSlow(Btree *p, Pgno iTable){
   struct TableEntry *pTE = catFind(&p->cat, iTable);
-  if( iTable < BTREE_FAST_CAT_SLOTS ){
-    p->aFastCatIdx[iTable] = pTE ? (i8)(pTE - p->cat.a) : (i8)-1;
-  }
+  p->aFastCatIdx[BTREE_NUM_SLOT(iTable, BTREE_FAST_CAT_BITS)] =
+      (pTE && pTE - p->cat.a < 0x7fff) ? (i16)(pTE - p->cat.a) : (i16)-1;
   return pTE;
 }
 
@@ -155,8 +155,8 @@ int saveAllCursors(Btree *pBtree, BtShared *pBt, Pgno iRoot,
   assert( pBtree!=0 && pBt!=0 );
   assert( pBtree->pBt==pBt );
   sqlite3BtreeClearSqlRowidCache(pBtree, iRoot);
-  if( iRoot > 0 && iRoot < BTREE_OPEN_CUR_SLOTS ){
-    u32 nOpen = pBtree->aOpenCur[iRoot];
+  if( iRoot > 0 ){
+    u32 nOpen = pBtree->aOpenCur[BTREE_OPEN_CUR_SLOT(iRoot)];
     u32 nSelf = (pExcept && pExcept->pBtree==pBtree
                  && pExcept->pgnoRoot==iRoot
                  && pExcept->countedOpenCurRoot==iRoot) ? 1 : 0;
@@ -245,8 +245,7 @@ int prollyBtreeClose(Btree *p){
   sqlite3_free(p->zBranch);
   sqlite3_free(p->zCommandBranch);
   sqlite3_free(p->zCommandParkedBranch);
-  sqlite3_free(p->zAuthorName);
-  sqlite3_free(p->zAuthorEmail);
+  doltliteFreeSessionIdentity(p);
   sqlite3_free(p->zRebaseOrigBranch);
   sqlite3_free(p->zRebaseReturnBranch);
   doltliteNonlocalFree(p->pNonlocal);
@@ -908,8 +907,10 @@ static int prollyBtreeCursor(
 
   pTE = findTable(p, iTable);
   if( !pTE ){
-    /* Missing past roots are stale schema; future roots are imports. */
-    if( iTable!=1 && iTable < p->cat.iNextTable ){
+    /* Missing past roots are stale schema; future roots are imports, which
+    ** only a writer makes. */
+    if( iTable!=1
+     && (iTable < p->cat.iNextTable || p->inTrans<TRANS_WRITE) ){
       sqlite3_log(SQLITE_CORRUPT,
         "doltlite: cursor open on iTable=%u not in catalog "
         "(iNextTable=%u, %s requested); rejecting as CORRUPT. "
@@ -972,8 +973,8 @@ static int prollyBtreeCursor(
   pCur->cachedCatIdx = (int)(pTE - p->cat.a);
   pCur->pNext = pBt->pCursor;
   pBt->pCursor = pCur;
-  if( iTable > 0 && iTable < BTREE_OPEN_CUR_SLOTS ){
-    p->aOpenCur[iTable]++;
+  if( iTable > 0 ){
+    p->aOpenCur[BTREE_OPEN_CUR_SLOT(iTable)]++;
     pCur->countedOpenCurRoot = iTable;
   }
 
@@ -1021,6 +1022,7 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
     pCur->pReconPayload = 0;
     pCur->nReconPayloadAlloc = 0;
   }
+  prollyAbsentCacheClear(&pCur->absent);
   if( pCur->pSeekRecord ){
     sqlite3_free(pCur->pSeekRecord);
     pCur->pSeekRecord = 0;
@@ -1060,9 +1062,9 @@ static int prollyBtCursorCloseCursor(BtCursor *pCur){
   }
 
   if( pCur->countedOpenCurRoot ){
-    assert( pCur->pBtree && pCur->countedOpenCurRoot < BTREE_OPEN_CUR_SLOTS );
-    assert( pCur->pBtree->aOpenCur[pCur->countedOpenCurRoot] > 0 );
-    pCur->pBtree->aOpenCur[pCur->countedOpenCurRoot]--;
+    assert( pCur->pBtree );
+    assert( pCur->pBtree->aOpenCur[BTREE_OPEN_CUR_SLOT(pCur->countedOpenCurRoot)] > 0 );
+    pCur->pBtree->aOpenCur[BTREE_OPEN_CUR_SLOT(pCur->countedOpenCurRoot)]--;
     pCur->countedOpenCurRoot = 0;
   }
   pCur->cachedCatIdx = -1;
@@ -1399,9 +1401,11 @@ int doltliteBtreeSerialize(
 ){
   ChunkStore *pSrc = doltliteBtreeChunkStore(p);
   ChunkStore dest;
+  ProllyHash liveCat;
   sqlite3_vfs *pVfs;
   int rc;
   int locked = 0;
+  int bLive = zBranch && pLiveCatData && nLiveCatData>0;
 
   *ppData = 0;
   *pnData = -1;
@@ -1429,8 +1433,11 @@ int doltliteBtreeSerialize(
   if( rc==SQLITE_OK ){
     rc = chunkStoreCopyIntoEmptyNoCommit(pSrc, &dest);
   }
-  if( rc==SQLITE_OK && zBranch && pLiveCatData && nLiveCatData>0 ){
-    rc = chunkStoreMaterializeChunkIntoDest(pSrc, &dest, pLiveCatData, nLiveCatData);
+  if( rc==SQLITE_OK && bLive ){
+    rc = chunkStorePutCatalog(&dest, pLiveCatData, nLiveCatData, &liveCat);
+    if( rc==SQLITE_OK ){
+      rc = chunkStoreMaterializeIntoDest(pSrc, &dest, &liveCat);
+    }
   }
   if( locked ) chunkStoreUnlock(pSrc);
   /* Stock serialize captures dirty pages; when the source holds an active
@@ -1439,17 +1446,13 @@ int doltliteBtreeSerialize(
   ** loader only adopts a working set whose commit binding matches the
   ** branch tip, and the write must precede the single commit below or the
   ** refs update never reaches the image bytes. */
-  if( rc==SQLITE_OK && zBranch && pLiveCatData && nLiveCatData>0 ){
-    ProllyHash liveCat;
+  if( rc==SQLITE_OK && bLive ){
     ProllyHash headCommit;
     const ProllyHash *pCommit = 0;
-    rc = chunkStorePut(&dest, pLiveCatData, nLiveCatData, &liveCat);
-    if( rc==SQLITE_OK ){
-      if( chunkStoreFindBranch(&dest, zBranch, &headCommit)==SQLITE_OK ){
-        pCommit = &headCommit;
-      }
-      rc = btreeWriteWorkingState(&dest, zBranch, &liveCat, pCommit);
+    if( chunkStoreFindBranch(&dest, zBranch, &headCommit)==SQLITE_OK ){
+      pCommit = &headCommit;
     }
+    rc = btreeWriteWorkingState(&dest, zBranch, &liveCat, pCommit);
     /* The manifest points at a serialized refs blob; re-serialize so the
     ** branch mutation reaches the image instead of the copied blob. */
     if( rc==SQLITE_OK ){

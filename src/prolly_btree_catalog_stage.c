@@ -2,6 +2,35 @@
 
 #include "prolly_btree_int.h"
 
+int schemaNameIsInternalAutoindex(const char *zName){
+  return zName && strncmp(zName, "sqlite_autoindex_", 17)==0;
+}
+
+u8 *buildSchemaCatalogRecord(
+  const char *zType,
+  const char *zName,
+  const char *zTblName,
+  i64 iRootpage,
+  const char *zSql,
+  int *pnOut
+){
+  DoltliteSerialValue aMem[5];
+  memset(aMem, 0, sizeof(aMem));
+  *pnOut = 0;
+  aMem[0].eType = SQLITE_TEXT;    aMem[0].p = zType;    aMem[0].n = (int)strlen(zType);
+  aMem[1].eType = SQLITE_TEXT;    aMem[1].p = zName;    aMem[1].n = (int)strlen(zName);
+  aMem[2].eType = SQLITE_TEXT;    aMem[2].p = zTblName; aMem[2].n = (int)strlen(zTblName);
+  aMem[3].eType = SQLITE_INTEGER; aMem[3].i = iRootpage;
+  if( zSql ){
+    aMem[4].eType = SQLITE_TEXT;
+    aMem[4].p = zSql;
+    aMem[4].n = (int)strlen(zSql);
+  }else{
+    aMem[4].eType = SQLITE_NULL;
+  }
+  return doltliteBuildRecord(aMem, 5, pnOut);
+}
+
 int doltliteDisjoinCatalogEntries(
   sqlite3 *db,
   struct TableEntry *aWorking, int nWorking,
@@ -25,8 +54,10 @@ int doltliteDisjoinCatalogEntries(
   for(i=0; i<nWorking; i++){
     if( aWorking[i].iTable>offset ) offset = aWorking[i].iTable;
   }
+  /* Table numbers are passed around as signed values. */
+  if( offset>0x7fffffff ) return SQLITE_FULL;
   for(i=0; i<nStaged; i++){
-    if( aStaged[i].iTable>0xffffffff-offset ) return SQLITE_FULL;
+    if( aStaged[i].iTable>0x7fffffff-offset ) return SQLITE_FULL;
   }
   master = *pMaster;
   rc = loadSchemaCatalogRows(pBtree, aStaged, nStaged, &aRows, &nRows,
@@ -42,7 +73,7 @@ int doltliteDisjoinCatalogEntries(
     u8 *pRec;
     int nRec;
     if( pg>1 ){
-      if( pg>0xffffffff-offset ){
+      if( pg>0x7fffffff-offset ){
         rc = SQLITE_FULL;
         break;
       }
@@ -65,9 +96,6 @@ int doltliteDisjoinCatalogEntries(
     pMaster->root = master.root;
     for(i=0; i<nStaged; i++){
       if( aStaged[i].iTable>1 ){
-        if( aStaged[i].iRenameTable==0 ){
-          aStaged[i].iRenameTable = aStaged[i].iTable;
-        }
         aStaged[i].iTable += offset;
       }
     }

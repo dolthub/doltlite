@@ -6,7 +6,7 @@ import struct
 import sys
 from statistics import mean, median, stdev
 
-MANIFEST_SIZE = 168
+MANIFEST_SIZE = 192
 INDEX_ENTRY_SIZE = 32
 HASH_SIZE = 20
 WAL_TAG_CHUNK = 0x01
@@ -24,7 +24,7 @@ def read_manifest(f):
         raise SystemExit(f"bad magic 0x{magic:08x} (not a DoltLite chunk store)")
     n_chunks = struct.unpack_from("<I", buf, 28)[0]
     i_index_offset = struct.unpack_from("<q", buf, 32)[0]
-    n_index_size = struct.unpack_from("<I", buf, 40)[0]
+    n_index_size = struct.unpack_from("<q", buf, 92)[0]
     i_wal_offset = struct.unpack_from("<q", buf, 84)[0]
     return {
         "version": version,

@@ -8,12 +8,7 @@
 
 void remoteClearStoreMissingErrors(ChunkStore *pStore);
 const char *remoteScopedTagName(const char *zRef);
-int remoteCollectRootsFromRefsBlob(
-  const u8 *pData,
-  int nData,
-  ProllyHash **paRoots,
-  int *pnRoots
-);
+int remoteLoadRefsView(const u8 *pData, int nData, ChunkStore *pRefs);
 int remoteValidateGraphEx(
   ChunkStore *pStore,
   const ProllyHash *aRoots,

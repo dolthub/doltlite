@@ -120,12 +120,12 @@ watch = threading.Thread(target=sampler)
 watch.start()
 workers = [
     threading.Thread(target=run, args=("missing", (
-        "POST /repo.db/chunks HTTP/1.1\r\n"
+        "POST /repo.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         "Host: localhost\r\n"
         f"Content-Length: {big}\r\n"
         "\r\n").encode())),
     threading.Thread(target=run, args=("bogus", (
-        "POST /repo.db/chunks HTTP/1.1\r\n"
+        "POST /repo.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         "Host: localhost\r\n"
         f"Content-Length: {big}\r\n"
         "Authorization: Bearer not-a-token\r\n"
@@ -136,30 +136,30 @@ for worker in workers:
 for worker in workers:
     worker.join()
 results["oversize"] = status_of(
-    b"POST /repo.db/chunks HTTP/1.1\r\n"
+    b"POST /repo.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Content-Length: 2000000000\r\n"
     b"\r\n")
 results["oversize_auth"] = status_of((
-    "POST /repo.db/chunks HTTP/1.1\r\n"
+    "POST /repo.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     "Host: localhost\r\n"
     "Content-Length: 2000000000\r\n"
     f"Authorization: Bearer {token}\r\n"
     "\r\n").encode())
 results["body_read"] = status_of((
-    "POST /repo.db/has-chunks HTTP/1.1\r\n"
+    "POST /repo.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     "Host: localhost\r\n"
     "Content-Length: 1\r\n"
     f"Authorization: Bearer {token}\r\n"
     "\r\nx").encode())
 results["empty_ok"] = status_of((
-    "POST /repo.db/has-chunks HTTP/1.1\r\n"
+    "POST /repo.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     "Host: localhost\r\n"
     "Content-Length: 0\r\n"
     f"Authorization: Bearer {token}\r\n"
     "\r\n").encode())
 results["overlong_auth"] = status_of((
-    "POST /repo.db/has-chunks HTTP/1.1\r\n"
+    "POST /repo.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     "Host: localhost\r\n"
     "Content-Length: 0\r\n"
     f"Authorization: Bearer {token}" + "x" * 1024 + "\r\n"

@@ -398,7 +398,7 @@ static SQLITE_INLINE int prollyMutMapSortKeyPrefixLen(
   if( !pKey || nKey<=0 || nPrefixField<=0 ) return -1;
   if( nPrefixField==1 && pKey[0]==SORTKEY_NUM && nKey>=9 ){
     if( nKey==9
-     || (pKey[9]!=0x01 && pKey[9]!=0x80 && pKey[9]!=SORTKEY_NUM_DESC_END) ){
+     || (pKey[9]!=SORTKEY_NUM_EXT && pKey[9]!=SORTKEY_NUM_DESC_END) ){
       return 9;
     }
   }
@@ -414,13 +414,13 @@ static SQLITE_INLINE int prollyMutMapSortKeyPrefixLen(
     }else if( tag==SORTKEY_NUM ){
       if( pos+9>nKey ) return -1;
       if( !desc ){
-        if( pos+18<=nKey && (pKey[pos+9]==0x01 || pKey[pos+9]==0x80) ) pos += 18;
+        if( pos+18<=nKey && pKey[pos+9]==SORTKEY_NUM_EXT ) pos += 18;
         else if( pos+10<=nKey && pKey[pos+9]==SORTKEY_NUM_DESC_END ) pos += 10;
         else pos += 9;
       }else{
         if( pos+10<=nKey && pKey[pos+9]==(u8)~SORTKEY_NUM_DESC_END ) pos += 10;
         else if( pos+18<=nKey
-              && (pKey[pos+9]==(u8)~0x01 || pKey[pos+9]==(u8)~0x80) ) pos += 18;
+              && pKey[pos+9]==(u8)~SORTKEY_NUM_EXT ) pos += 18;
         else pos += 9;
       }
     }else if( tag==SORTKEY_TEXT || tag==SORTKEY_BLOB ){

@@ -16,7 +16,7 @@ CORPUS = ROOT / "test" / "fuzz-corpus"
 
 HASH = 20
 WAL_HDR = 1 + HASH + 4
-MANIFEST = 168
+MANIFEST = 192
 NODE_MAGIC = bytes.fromhex("444f4e50")
 WS_LEN = {2: 102, 3: 207, 4: 227, 5: 311}
 

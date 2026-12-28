@@ -399,6 +399,15 @@ static int mergePass2AppendEntry(
     (*c->piNextMerged)++;
   }
   if( newEntry.iTable >= *c->piNextMerged ) *c->piNextMerged = newEntry.iTable + 1;
+  /* Both sides created a table under one name and ours has since renamed
+  ** its own: two tables, so two identities. */
+  for(j=0; newEntry.iIdent && (zDupName || pSrc->zName) && j<*c->pnMerged; j++){
+    if( c->aMerged[j].iIdent==newEntry.iIdent ){
+      newEntry.iIdent = catalogMintIdent(c->aMerged, *c->pnMerged,
+                                         zDupName ? zDupName : pSrc->zName);
+      break;
+    }
+  }
   if( zDupName ){
     newEntry.zName = sqlite3_mprintf("%s", zDupName);
     if( !newEntry.zName ) return SQLITE_NOMEM;
@@ -527,10 +536,10 @@ int mergeCatalogPass2(MergeCatalogCtx *c){
     oursEntry = doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, zName);
     if( oursEntry ) continue;
     if( c->bBranchMerge ){
-      struct TableEntry *pOursSame = doltliteFindTableByNumber(
-          c->aOurs, c->nOurs, c->aTheirs[i].iTable);
-      struct TableEntry *pAncSame = doltliteFindTableByNumber(
-          c->aAnc, c->nAnc, c->aTheirs[i].iTable);
+      struct TableEntry *pOursSame = doltliteFindSameObject(
+          c->aOurs, c->nOurs, &c->aTheirs[i]);
+      struct TableEntry *pAncSame = doltliteFindSameObject(
+          c->aAnc, c->nAnc, &c->aTheirs[i]);
       if( pOursSame && pOursSame->zName && zName && pAncSame && pAncSame->zName
        && sqlite3_stricmp(zName, pAncSame->zName)==0 ){
         continue;
@@ -663,8 +672,8 @@ static int mergeVec1IsEligibleInCatalog(
       const u8 *pVal = 0;
       int nVal = 0;
       u32 st = 0;
-      prollyCursorValue(&cur, &pVal, &nVal);
-      if( mergeVec1Field1SerialType(pVal, nVal, &st)
+      rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+      if( rc==SQLITE_OK && mergeVec1Field1SerialType(pVal, nVal, &st)
        && st>=14 && (st & 1)==0 ){
         bEligible = 1;
       }
@@ -682,7 +691,8 @@ static int mergeVec1IsEligibleInCatalog(
       const u8 *pVal = 0;
       int nVal = 0;
       u32 st = 0;
-      prollyCursorValue(&cur, &pVal, &nVal);
+      rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+      if( rc!=SQLITE_OK ) break;
       if( !mergeVec1Field1SerialType(pVal, nVal, &st)
        || st<12 || (st & 1)!=0 ){
         bEligible = 0;

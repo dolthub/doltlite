@@ -47,19 +47,23 @@ char *doltliteHttpFormatRequestHeaders(
       "%s"
       "Content-Length: %lld\r\n"
       "Content-Type: application/octet-stream\r\n"
+      DOLTLITE_HTTP_FORMAT_HEADER ": %d\r\n"
       "Connection: keep-alive\r\n"
       "\r\n",
-      zMethod, zPath, zHostHdr, zAuthHeader ? zAuthHeader : "", nBody);
+      zMethod, zPath, zHostHdr, zAuthHeader ? zAuthHeader : "", nBody,
+      CHUNK_STORE_VERSION);
   }else{
     zHdr = sqlite3_mprintf(
       "%s %s HTTP/1.1\r\n"
       "Host: %s\r\n"
       "%s"
       "%s"
+      DOLTLITE_HTTP_FORMAT_HEADER ": %d\r\n"
       "Connection: keep-alive\r\n"
       "\r\n",
       zMethod, zPath, zHostHdr, zAuthHeader ? zAuthHeader : "",
-      sqlite3_stricmp(zMethod, "GET")==0 ? "" : "Content-Length: 0\r\n");
+      sqlite3_stricmp(zMethod, "GET")==0 ? "" : "Content-Length: 0\r\n",
+      CHUNK_STORE_VERSION);
   }
   sqlite3_free(zHostHdr);
   return zHdr;
@@ -93,6 +97,7 @@ struct HttpResponseInfo {
   int contentLength;
   int chunked;
   int closeConnection;
+  int formatVersion;
 };
 
 static int httpHeaderValueHasToken(
@@ -190,6 +195,13 @@ static int httpParseResponseHeaders(
                  hdr.zName, (int)hdr.nName, "Connection")
            && httpHeaderValueHasToken(hdr.zValue, hdr.nValue, "close") ){
       pInfo->closeConnection = 1;
+    }else if( doltliteHttpHeaderNameEquals(
+                 hdr.zName, (int)hdr.nName, DOLTLITE_HTTP_FORMAT_HEADER) ){
+      if( doltliteParseDecimal(hdr.zValue, hdr.zValue + hdr.nValue, 0x7fffffff,
+                               &value)!=DOLTLITE_DECIMAL_OK ){
+        return SQLITE_PROTOCOL;
+      }
+      pInfo->formatVersion = (int)value;
     }
   }
   pInfo->bodyStart = (int)(pCur - (const char*)pRaw);
@@ -417,7 +429,8 @@ int doltliteHttpReadResponse(
   int *pnBody,
   int *pCloseConnection,
   int *pTransportError,
-  int *pReceivedBytes
+  int *pReceivedBytes,
+  int *pFormatVersion
 ){
   i64 nAlloc = 4096;
   i64 nUsed = 0;
@@ -560,6 +573,7 @@ int doltliteHttpReadResponse(
     return rc;
   }
   *pStatus = info.status;
+  if( pFormatVersion ) *pFormatVersion = info.formatVersion;
   if( info.chunked ){
     sqlite3_free(pBuf);
     if( nChunkOut>0 ){
@@ -658,7 +672,7 @@ int doltliteHttpParseResponseForTest(
   mem.nRaw = nRaw;
   mem.off = 0;
   rc = doltliteHttpReadResponse(httpMemRead, &mem, &status, &pResp, &nResp,
-                                &closeConn, &transportErr, 0);
+                                &closeConn, &transportErr, 0, 0);
   if( rc==SQLITE_OK && mem.off != nRaw ) rc = SQLITE_PROTOCOL;
   if( rc==SQLITE_OK && status==200 ){
     rc = doltliteHttpParseChunkBatch(pResp, nResp, nHash, apData, anData);

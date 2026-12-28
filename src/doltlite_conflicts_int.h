@@ -25,13 +25,7 @@ struct ConflictSchemaSides {
 sqlite3_int64 doltliteConflictRowid(const DoltliteConflictRow *cr);
 const DlFramedCodec *doltliteConflictCodec(void);
 void doltliteConflictsFreeTablesVoid(void *aTables, int nTables);
-int doltliteConflictsStoreBytes(
-  sqlite3 *db,
-  ChunkStore *cs,
-  const u8 *pData,
-  int nData,
-  int nTables
-);
+int doltliteConflictsStoreRoot(sqlite3 *db, const ProllyHash *pRoot);
 int doltliteConflictsLoadAll(
   sqlite3 *db,
   ChunkStore *cs,

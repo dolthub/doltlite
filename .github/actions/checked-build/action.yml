@@ -78,7 +78,7 @@ runs:
       fi
       {
         make -j"$make_jobs" DOLTLITE_PROLLY_CHECK=1 \
-          doltlite doltlite-remotesrv doltlite-lib
+          doltlite doltlite-remotesrv doltlite-migrate doltlite-lib
         make DOLTLITE_PROLLY=0 sqlite3
         make libsqlite3.a USE_AMALGAMATION=0
         rm -f sqlite3.c .target_source

@@ -174,7 +174,7 @@ jobs:
         cd build
         ../configure
         make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" DOLTLITE_SINGLE_FILE=1 \
-          doltlite-remotesrv doltlite-lib
+          doltlite-remotesrv doltlite-migrate doltlite-lib
 
     - name: Configure and build libraries (Windows)
       if: runner.os == 'Windows'
@@ -183,6 +183,41 @@ jobs:
         cd build
         ../configure
         make -j$(nproc) doltlite-lib
+        make -j$(nproc) 'T.link=$(T.cc.sqlite) -static' doltlite-migrate.exe
+
+    - name: Stage frozen v12 reader library for doltlite-migrate
+      shell: bash
+      env:
+        V12_VER: 0.51.20
+        TARGET: ${{ matrix.target }}
+        LIB_EXT: ${{ matrix.lib_ext }}
+      run: |
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        asset="doltlite-lib-${TARGET}-${V12_VER}.zip"
+        url="https://github.com/dolthub/doltlite/releases/download/v${V12_VER}/${asset}"
+        curl -fsSL -o "$tmp/$asset" "$url"
+        if command -v unzip >/dev/null 2>&1; then
+          unzip -q "$tmp/$asset" -d "$tmp"
+        else
+          7z x -y -o"$tmp" "$tmp/$asset" >/dev/null
+        fi
+        src_lib="$tmp/doltlite-lib-${TARGET}-${V12_VER}/libdoltlite${LIB_EXT}"
+        test -f "$src_lib"
+        cp "$src_lib" "build/libdoltlite-v12${LIB_EXT}"
+        # Rewrite the embedded SONAME / install_name so glibc/dyld never
+        # conflate libdoltlite-v12 with the current format's libdoltlite.
+        if [ "$RUNNER_OS" = Linux ]; then
+          if ! command -v patchelf >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq patchelf
+          fi
+          patchelf --set-soname libdoltlite-v12.so build/libdoltlite-v12.so
+          readelf -d build/libdoltlite-v12.so | grep -q 'SONAME.*\[libdoltlite-v12\.so\]'
+        elif [ "$RUNNER_OS" = macOS ]; then
+          install_name_tool -id libdoltlite-v12.dylib build/libdoltlite-v12.dylib
+          codesign -s - --force build/libdoltlite-v12.dylib
+        fi
 
     - name: Stage checked CLI
       shell: bash
@@ -194,7 +229,7 @@ jobs:
       if: runner.os == 'Windows'
       shell: msys2 {0}
       run: |
-        bash test/windows_runtime_dependencies.sh build/doltlite.exe build/libdoltlite.dll
+        bash test/windows_runtime_dependencies.sh build/doltlite.exe build/doltlite-migrate.exe build/libdoltlite.dll
         bash test/release_column_metadata_exports.sh build/libdoltlite.dll
 
     - name: Verify column metadata exports (Unix)
@@ -225,6 +260,7 @@ jobs:
       run: |
         strip --strip-debug \
           build/doltlite-remotesrv \
+          build/doltlite-migrate \
           build/libdoltlite.a build/libdoltlite.so
 
     - name: Package CLI tools (Unix)
@@ -236,7 +272,11 @@ jobs:
         mkdir -p "${DIR}"
         cp build/doltlite${{ matrix.ext }} "${DIR}/"
         cp build/doltlite-remotesrv${{ matrix.ext }} "${DIR}/" 2>/dev/null || true
+        cp build/doltlite-migrate${{ matrix.ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite-v12${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
         strip "${DIR}/doltlite-remotesrv${{ matrix.ext }}" 2>/dev/null || true
+        strip "${DIR}/doltlite-migrate${{ matrix.ext }}" 2>/dev/null || true
         zip -r "${DIR}.zip" "${DIR}"
 
     - name: Package CLI tools (Windows)
@@ -247,6 +287,9 @@ jobs:
         DIR="doltlite-tools-${{ matrix.target }}-${VERSION}"
         mkdir -p "${DIR}"
         cp build/doltlite${{ matrix.ext }} "${DIR}/"
+        cp build/doltlite-migrate${{ matrix.ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
+        cp build/libdoltlite-v12${{ matrix.lib_ext }} "${DIR}/" 2>/dev/null || true
         7z a "${DIR}.zip" "${DIR}"
 
     - name: Ad-hoc codesign (macOS)
@@ -255,6 +298,7 @@ jobs:
         VERSION=${GITHUB_REF_NAME#v}
         DIR="doltlite-tools-${{ matrix.target }}-${VERSION}"
         codesign -s - --force "${DIR}/doltlite-remotesrv"
+        codesign -s - --force "${DIR}/doltlite-migrate"
         # Re-zip with signed binaries
         rm -f "${DIR}.zip"
         zip -r "${DIR}.zip" "${DIR}"
@@ -364,14 +408,30 @@ jobs:
         find artifacts -type f | sort
         ls -la artifacts/dist/ 2>/dev/null || true
 
-    - name: Install .deb packages
+    - name: Install runtime .deb packages and smoke-test doltlite-migrate (without -dev)
       run: |
-        # Install in dependency order: libdoltlite0 (runtime), then
-        # libdoltlite-dev (headers), then doltlite (CLI). Each depends
-        # on the previous via `Depends:` in the .deb metadata.
+        # Install runtime packages first (no libdoltlite-dev) to prove
+        # doltlite-migrate resolves /usr/libexec/doltlite/libdoltlite-v12.so
+        # and /usr/lib/<multiarch>/libdoltlite.so.0 cleanly without DT_SONAME
+        # collision or unversioned libdoltlite.so symlink.
         sudo dpkg -i artifacts/dist/libdoltlite0_*.deb
-        sudo dpkg -i artifacts/dist/libdoltlite-dev_*.deb
         sudo dpkg -i artifacts/dist/doltlite_*.deb
+        test -f /usr/libexec/doltlite/libdoltlite-v12.so
+        readelf -d /usr/libexec/doltlite/libdoltlite-v12.so | grep -q 'SONAME.*\[libdoltlite-v12\.so\]'
+        python3 - <<'PY'
+        import ctypes, os
+        lib = ctypes.CDLL('/usr/libexec/doltlite/libdoltlite-v12.so')
+        db = ctypes.c_void_p()
+        assert lib.sqlite3_open(b'/tmp/deb-smoke-v12.db', ctypes.byref(db)) == 0
+        sql = b"CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'from-v12'); SELECT dolt_commit('-Am','init');"
+        assert lib.sqlite3_exec(db, sql, None, None, None) == 0
+        assert lib.sqlite3_close(db) == 0
+        PY
+        /usr/bin/doltlite-migrate --verify all --quiet /tmp/deb-smoke-v12.db /tmp/deb-smoke-v13.db
+        got=$(/usr/bin/doltlite /tmp/deb-smoke-v13.db 'SELECT id, v FROM t;')
+        test "$got" = "1|from-v12"
+        rm -f /tmp/deb-smoke-v12.db /tmp/deb-smoke-v13.db /tmp/deb-smoke-v13.db.commit-map.tsv
+        sudo dpkg -i artifacts/dist/libdoltlite-dev_*.deb
         # If any deps are missing, apt-get -f install would fix them;
         # surface that as a failure instead so we notice.
         dpkg -l | grep -E '^ii\s+(doltlite|libdoltlite)' || (echo "package not installed cleanly" && exit 1)
@@ -382,6 +442,8 @@ jobs:
         # paths drifting from the nfpm yaml without anyone noticing.
         test -x /usr/bin/doltlite
         test -x /usr/bin/doltlite-remotesrv
+        test -x /usr/bin/doltlite-migrate
+        /usr/bin/doltlite-migrate --help >/dev/null
         test -f /usr/include/doltlite.h
         # We intentionally do NOT install /usr/include/sqlite3.h —
         # that path is owned by libsqlite3-dev (pre-installed on

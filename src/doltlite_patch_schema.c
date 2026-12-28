@@ -122,7 +122,7 @@ static int patchIsRenamePair(
 ){
   const char *zFromBody;
   const char *zToBody;
-  if( pFrom->iTable!=pTo->iTable ) return 0;
+  if( pFrom->iIdent==0 || pFrom->iIdent!=pTo->iIdent ) return 0;
   if( prollyHashCompare(&pFrom->root,&pTo->root)==0 ) return 1;
   if( !pFromSchema || !pToSchema ) return 0;
   zFromBody = patchSchemaBody(pFromSchema->zSql);

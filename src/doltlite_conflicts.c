@@ -35,11 +35,6 @@ sqlite3_int64 doltliteConflictRowid(const DoltliteConflictRow *cr){
   return (sqlite3_int64)(h & 0x7fffffffffffffffULL);
 }
 
-#define DOLTLITE_CONFLICTS_MAGIC0 'D'
-#define DOLTLITE_CONFLICTS_MAGIC1 'L'
-#define DOLTLITE_CONFLICTS_MAGIC2 'C'
-#define DOLTLITE_CONFLICTS_VERSION 1
-
 static int measureConflictRow(const void *pRow, sqlite3_int64 *pSz){
   const DoltliteConflictRow *cr = (const DoltliteConflictRow*)pRow;
   int rc;
@@ -74,6 +69,23 @@ static i64 conflictRowidIO(const void *pRow){
   return doltliteConflictRowid((const DoltliteConflictRow*)pRow);
 }
 
+/* An integer key with its sign bit flipped sorts as the integer does. */
+static void conflictOrderKey(
+  const void *pRow, const u8 **ppKey, int *pnKey, u8 *aBuf
+){
+  const DoltliteConflictRow *r = (const DoltliteConflictRow*)pRow;
+  if( r->nKey>0 ){
+    *ppKey = r->pKey;
+    *pnKey = r->nKey;
+  }else{
+    u64 k = (u64)r->intKey ^ ((u64)1<<63);
+    int i;
+    for(i=0; i<8; i++) aBuf[i] = (u8)(k >> (56 - 8*i));
+    *ppKey = aBuf;
+    *pnKey = 8;
+  }
+}
+
 static int readConflictRow(DlByteReader *r, DoltliteConflictRow *cr){
   int rc;
   rc = dlReadU32Blob(r, &cr->pKey, &cr->nKey);
@@ -86,26 +98,8 @@ static int readConflictRow(DlByteReader *r, DoltliteConflictRow *cr){
   return dlReadU32Blob(r, &cr->pTheirVal, &cr->nTheirVal);
 }
 
-static int skipConflictRow(DlByteReader *r){
-  int rc;
-  rc = dlSkipU32Blob(r);
-  if( rc!=SQLITE_OK ) return rc;
-  (void)dlReadI64(r);
-  if( r->err ) return SQLITE_CORRUPT;
-  rc = dlSkipU32Blob(r);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = dlSkipU32Blob(r);
-  if( rc!=SQLITE_OK ) return rc;
-  return dlSkipU32Blob(r);
-}
-
 static int readConflictRowIO(DlByteReader *r, void *pRow){
   return readConflictRow(r, (DoltliteConflictRow*)pRow);
-}
-
-static int skipConflictRowIO(DlByteReader *r, void *pRow){
-  (void)pRow;
-  return skipConflictRow(r);
 }
 
 static void freeConflictRowIO(void *pRow){
@@ -118,12 +112,10 @@ void doltliteConflictsFreeTablesVoid(void *aTables, int nTables){
 
 const DlFramedCodec *doltliteConflictCodec(void){
   static const DlFramedCodec codec = {
-    DOLTLITE_CONFLICTS_MAGIC0, DOLTLITE_CONFLICTS_MAGIC1,
-    DOLTLITE_CONFLICTS_MAGIC2, DOLTLITE_CONFLICTS_VERSION,
     sizeof(DoltliteConflictRow),
     0, 1, 950,
-    readConflictRowIO, skipConflictRowIO, freeConflictRowIO,
-    measureConflictRow, writeConflictRow, conflictRowidIO
+    readConflictRowIO, freeConflictRowIO,
+    measureConflictRow, writeConflictRow, conflictRowidIO, conflictOrderKey
   };
   return &codec;
 }
@@ -138,21 +130,18 @@ int doltliteSerializeConflicts(
       aTables);
 }
 
-static int deserializeAllConflicts(
-  const u8 *data,
-  int nData,
-  ConflictTableInfo **ppTables, int *pnTables
-){
-  return dlFramedDeserialize(data, nData, doltliteConflictCodec(),
-      DL_FRAMED_TABLE(ConflictTableInfo, zName, nConflicts, aRows),
-      (void**)ppTables, pnTables, doltliteConflictsFreeTablesVoid);
-}
-
+/* One stored row, as the fuzzer and the C tests hand it over. */
 int doltliteDeserializeConflictsForTest(const u8 *data, int nData){
-  ConflictTableInfo *aTables = 0;
-  int nTables = 0;
-  int rc = deserializeAllConflicts(data, nData, &aTables, &nTables);
-  doltliteConflictsFreeTables(aTables, nTables);
+  DoltliteConflictRow row;
+  DlByteReader r;
+  int rc;
+  memset(&row, 0, sizeof(row));
+  r.p = data;
+  r.end = data + nData;
+  r.err = 0;
+  rc = readConflictRow(&r, &row);
+  if( rc==SQLITE_OK && (r.err || r.p!=r.end) ) rc = SQLITE_CORRUPT;
+  freeConflictRow(&row);
   return rc;
 }
 
@@ -274,13 +263,7 @@ void doltliteConflictsFreeTables(ConflictTableInfo *aTables, int nTables){
   sqlite3_free(aTables);
 }
 
-int doltliteConflictsStoreBytes(
-  sqlite3 *db,
-  ChunkStore *cs,
-  const u8 *pData,
-  int nData,
-  int nTables
-){
+int doltliteConflictsStoreRoot(sqlite3 *db, const ProllyHash *pRoot){
   int rc;
   DoltliteVcTxnMode mode;
 
@@ -290,14 +273,7 @@ int doltliteConflictsStoreBytes(
   ** this statement; it stays an open transaction, as under BEGIN. */
   mode = doltliteSessionHasUnresolvedConflicts(db)
        ? DOLTLITE_VC_TXN_PLAIN : doltliteVcTxnMode(db);
-  if( nTables==0 ){
-    rc = doltliteSetSessionConflictsCatalog(db, &(ProllyHash){{0}});
-  }else{
-    ProllyHash newHash;
-    rc = chunkStorePut(cs, pData, nData, &newHash);
-    if( rc!=SQLITE_OK ) return rc;
-    rc = doltliteSetSessionConflictsCatalog(db, &newHash);
-  }
+  rc = doltliteSetSessionConflictsCatalog(db, pRoot);
   if( rc!=SQLITE_OK ) return rc;
   rc = doltlitePersistOrSaveWorkingSetAs(db, mode);
   if( rc!=SQLITE_OK ) return rc;
@@ -313,26 +289,18 @@ int doltliteConflictsRemoveTable(
   const char *zTableName,
   int *pFound
 ){
-  ProllyHash hash;
-  u8 *data = 0;
-  u8 *out = 0;
-  int nData = 0, nOut = 0, nOutTables = 0;
+  ProllyHash hash, newHash;
   int rc;
 
   *pFound = 0;
   rc = doltliteGetSessionConflictsCatalog(db, &hash);
   if( rc!=SQLITE_OK ) return rc;
   if( prollyHashIsEmpty(&hash) ) return SQLITE_OK;
-
-  rc = chunkStoreGet(cs, &hash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = dlFramedDropTable(data, nData, doltliteConflictCodec(), zTableName,
-                         &out, &nOut, &nOutTables, pFound);
-  sqlite3_free(data);
+  rc = dlFramedDropTable(cs, &hash, doltliteConflictCodec(), zTableName,
+                         &newHash, pFound);
   if( rc==SQLITE_OK && *pFound ){
-    rc = doltliteConflictsStoreBytes(db, cs, out, nOut, nOutTables);
+    rc = doltliteConflictsStoreRoot(db, &newHash);
   }
-  sqlite3_free(out);
   return rc;
 }
 

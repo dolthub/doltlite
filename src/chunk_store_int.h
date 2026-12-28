@@ -119,26 +119,26 @@ int csWritePendingChunkData(ChunkStore *cs, sqlite3_file *pFile,
                             int *pbWrote);
 void csResetPendingWriteBuf(ChunkStore *cs);
 void csSerializeManifest(const ChunkStore *cs, u8 *aBuf);
-int csManifestHashStateOffsetless(const u8 *aBuf);
 int csValidateWalRootManifest(const ChunkStore *cs, const u8 *aBuf,
                               i64 iRootOffset);
 int csWalRootRecordValid(const ChunkStore *cs, const u8 *aRoot, i64 iRootOff,
-                         int bAllowOffsetless, int bValidateManifest);
+                         int bValidateManifest);
 void csWalFormatRootRecord(const ChunkStore *cs, u8 *aRoot, i64 iRootOff,
                            i64 iDurableTo, i64 iBatchStart, i64 iNextOff);
 int csVerifyWalTailPrefixEx(const ChunkStore *cs, const ProllyHash *pRefsHash,
                             int bStrictHeader, int bValidateRoot);
 int csLoadRefsViewByHash(ChunkStore *cs, const ProllyHash *pHash,
                          ChunkStore *pView);
-void csFreeTagEntry(TagRef *t);
-void csFreeRemoteEntry(RemoteRef *r);
-void csFreeTrackingEntry(TrackingBranch *t);
+int csLoadBranchesViewByHash(ChunkStore *cs, const ProllyHash *pHash,
+                             ChunkStore *pView);
 static SQLITE_INLINE void csFreeRefArrays(ChunkStore *cs){
   csFreeBranches(cs);
   csFreeTags(cs);
   csFreeRemotes(cs);
   csFreeTracking(cs);
   csFreeSequences(cs);
+  csFreeUpstreams(cs);
+  csFreeRefsArena(cs);
 }
 int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut);
 void csCaptureDamageFinger(ChunkStore *cs);

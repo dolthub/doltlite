@@ -54,55 +54,55 @@ def exchange(request):
     return status, int(headers.get(b"content-length", b"0")), len(body)
 
 mixed = exchange(
-    b"POST /headers.db/has-chunks HTTP/1.1\r\n"
+    b"POST /headers.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"cOnTeNt-LeNgTh: 20\r\n\r\n" + b"x" * 20
 )
 prefixed = exchange(
-    b"POST /headers.db/has-chunks HTTP/1.1\r\n"
+    b"POST /headers.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"X-Content-Length: 20\r\n\r\n"
 )
 duplicate = exchange(
-    b"POST /headers.db/has-chunks HTTP/1.1\r\n"
+    b"POST /headers.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Content-Length: 0\r\n"
     b"content-length: 0\r\n\r\n"
 )
 malformed = exchange(
-    b"POST /headers.db/has-chunks HTTP/1.1\r\n"
+    b"POST /headers.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Content-Length: 1x\r\n\r\n"
 )
 oversized = exchange(
-    b"POST /headers.db/has-chunks HTTP/1.1\r\n"
+    b"POST /headers.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Content-Length: 999999999999999999999999\r\n\r\n"
 )
 chunked = exchange(
-    b"POST /headers.db/has-chunks HTTP/1.1\r\n"
+    b"POST /headers.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Transfer-Encoding: chunked\r\n\r\n"
 )
 misnamed_body = b"\0" * 20 + (5).to_bytes(4, "little") + b"hello"
 misnamed = exchange(
-    b"POST /headers.db/chunks HTTP/1.1\r\n"
+    b"POST /headers.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Content-Length: " + str(len(misnamed_body)).encode("ascii") + b"\r\n\r\n"
     + misnamed_body
 )
 long_method = exchange(
-    b"POST" + b"X" * 12 + b" /headers.db/has-chunks HTTP/1.1\r\n"
+    b"POST" + b"X" * 12 + b" /headers.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Content-Length: 0\r\n\r\n"
 )
 long_path = exchange(
-    b"POST /headers.db/" + b"x" * 500 + b" HTTP/1.1\r\n"
+    b"POST /headers.db/" + b"x" * 500 + b" HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Content-Length: 0\r\n\r\n"
 )
 long_auth = exchange(
-    b"POST /headers.db/has-chunks HTTP/1.1\r\n"
+    b"POST /headers.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\n"
     b"Authorization: Bearer " + b"a" * 1024 + b"\r\n"
     b"Content-Length: 0\r\n\r\n"
@@ -149,7 +149,7 @@ long_dir = sys.argv[2]
 
 def status_of(path):
     req = (
-        f"POST /{path}/has-chunks HTTP/1.1\r\n"
+        f"POST /{path}/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         f"Host: localhost\r\n"
         f"Content-Length: 0\r\n\r\n"
     ).encode("ascii")
@@ -218,7 +218,7 @@ cases = [
 ]
 for label, method, db, ep in cases:
     req = (
-        f"{method} /{db}/{ep} HTTP/1.1\r\n"
+        f"{method} /{db}/{ep} HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         f"Host: localhost\r\n"
         f"Content-Length: 0\r\n\r\n"
     ).encode("ascii")
@@ -281,7 +281,7 @@ names = [
 bad = []
 for db in names:
     req = (
-        f"POST /{db}/chunks HTTP/1.1\r\n"
+        f"POST /{db}/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         f"Host: localhost\r\n"
         f"Content-Length: 0\r\n\r\n"
     ).encode("ascii")
@@ -327,13 +327,13 @@ cases = [
     ("invalid_version",
      "GET /reqline.db/refs HTTP/9.9\r\nHost: localhost\r\n\r\n"),
     ("extra_spaces",
-     "GET /reqline.db/refs extra HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+     "GET /reqline.db/refs extra HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n\r\n"),
     ("trailing_hash",
-     f"GET /reqline.db/chunk/{chunk_hash}extra HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+     f"GET /reqline.db/chunk/{chunk_hash}extra HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n\r\n"),
     ("valid_chunk",
-     f"GET /reqline.db/chunk/{chunk_hash} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+     f"GET /reqline.db/chunk/{chunk_hash} HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n\r\n"),
     ("valid_http10",
-     f"GET /reqline.db/chunk/{chunk_hash} HTTP/1.0\r\nHost: localhost\r\n\r\n"),
+     f"GET /reqline.db/chunk/{chunk_hash} HTTP/1.0\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n\r\n"),
 ]
 for label, req in cases:
     st, nbody = exchange(req.encode("ascii"))
@@ -365,7 +365,7 @@ chunk_hex = sys.argv[4].strip()
 
 def exchange(method, path, body=b""):
     req = (
-        f"{method} {path} HTTP/1.1\r\n"
+        f"{method} {path} HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         f"Host: localhost\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Connection: close\r\n\r\n"
@@ -447,7 +447,7 @@ commit_hex = sys.argv[2].strip()
 
 def exchange(method, path, body=b"", timeout=15):
     req = (
-        f"{method} {path} HTTP/1.1\r\n"
+        f"{method} {path} HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         f"Host: localhost\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Connection: close\r\n\r\n"
@@ -499,7 +499,7 @@ def holder():
         sock = socket.create_connection(("127.0.0.1", port), timeout=10)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         req = (
-            f"POST /budget.db/get-chunks HTTP/1.1\r\n"
+            f"POST /budget.db/get-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
             f"Host: localhost\r\n"
             f"Content-Length: {len(payload_6m)}\r\n"
             f"Connection: close\r\n\r\n"
@@ -565,7 +565,7 @@ port = int(sys.argv[1])
 commit_hex = sys.argv[2].strip()
 
 def status_of(path):
-    req = f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
+    req = f"GET {path} HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
     with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
         sock.sendall(req)
         resp = b""
@@ -760,7 +760,8 @@ root, parent = (bytes.fromhex(h) for h in sys.argv[2:])
 
 def request(method, path, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    conn.request(method, "/repo.db/" + path, body=body)
+    conn.request(method, "/repo.db/" + path, body=body,
+                 headers={"X-Doltlite-Format-Version": "13"})
     response = conn.getresponse()
     assert response.status == 200, response.status
     data = response.read()

@@ -7,6 +7,7 @@
 #include "prolly_hash.h"
 #include "prolly_cursor.h"
 #include "prolly_check.h"
+#include "prolly_overflow.h"
 #include "chunk_store.h"
 #include <string.h>
 
@@ -53,7 +54,9 @@ static int checkLoadAndParseNode(
         rc, pHash->data[0], pHash->data[1], pHash->data[2], pHash->data[3],
         pHash->data[4], pHash->data[5], pHash->data[6], pHash->data[7]);
     }
-    return rc;
+    /* A chunk the store cannot supply is the store's damage, not a tree
+    ** the caller built wrong; the caller tells the two apart by this. */
+    return rc==SQLITE_CORRUPT ? SQLITE_IOERR_CORRUPTFS : rc;
   }
 
   /* Get verifies disk reads only. */
@@ -148,6 +151,24 @@ static int checkNodeKeysAscending(
     prollyNodeKey(pNode, i, &pKey, &nKey);
     if( isInt ){
       iKey = prollyNodeIntKey(pNode, i);
+    }
+
+    if( pNode->level==0 ){
+      const u8 *pVal;
+      int nVal;
+      int nAvail;
+      ProllyOverflowRef ref;
+      prollyNodeValueSpan(pNode, i, &pVal, &nVal, &nAvail);
+      if( nAvail>0 && pVal[0]==0
+       ? (nAvail<nVal || prollyOverflowParse(pVal, nVal, &ref)!=SQLITE_OK)
+       : nVal>PROLLY_OVERFLOW_THRESHOLD ){
+        if( pzErr ){
+          *pzErr = sqlite3_mprintf(
+            "leaf value at idx=%d is neither inline nor a reference: %d bytes",
+            i, nVal);
+        }
+        return SQLITE_CORRUPT;
+      }
     }
 
     if( i==0 && pNode->level==0 && wantFirstKey ){

@@ -881,7 +881,7 @@ perl -e '
   my ($path, $version) = @ARGV;
   my $MAGIC = 0x444C5443;
   my $VERSION = $version;
-  my $MANIFEST_SIZE = 168;
+  my $MANIFEST_SIZE = 192;
   my $WAL_OFF = $MANIFEST_SIZE;
   my $CHUNK_LEN = 2147483400; # just under INT_MAX, pushes file > 2^31
   my $ROOT_OFF = $WAL_OFF + 25 + $CHUNK_LEN;
@@ -914,6 +914,7 @@ perl -e '
   print {$fh} chr(2), $manifest or die $!;
   close $fh or die $!;
 ' "$DB" "$GUARD22_VERSION"
+python3 "$GUARD22_SCRIPT_DIR/lib/manifest_seal.py" "$DB"
 
 LARGE_SIZE=$(stat -c%s "$DB" 2>/dev/null || stat -f%z "$DB")
 dltest_assert_int_ge "large_db_sparse_size" "$LARGE_SIZE" 2147483649

@@ -12,10 +12,10 @@ sqlite3 db test.db
 do_execsql_test open-root-allocation-empty {
   CREATE TABLE w(id INTEGER PRIMARY KEY,v TEXT);
   INSERT INTO w VALUES(1,'base');
-  SELECT rootpage FROM sqlite_schema WHERE name='w';
+  SELECT rootpage>1 FROM sqlite_schema WHERE name='w';
   SELECT id,v FROM w;
   PRAGMA integrity_check;
-} {2 1 base ok}
+} {1 1 base ok}
 
 foreach layout {rowid clustered indexed} {
   foreach operation {revert cherry_pick} {

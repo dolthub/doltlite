@@ -406,7 +406,8 @@ static int ignoreSetLoadCatalog(
     int nRec = 0;
     DoltliteRecordInfo info = {0};
     char *zPattern = 0;
-    prollyCursorValue(&cur, &pVal, &nVal);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc!=SQLITE_OK ) break;
     if( (!pVal || nVal==0) && !(pTable->flags & PROLLY_NODE_INTKEY) ){
       const u8 *pKey = 0;
       int nKey = 0;

@@ -14,6 +14,7 @@
 #include "doltlite_cmd.h"
 #include "doltlite_creds.h"
 #include "doltlite_remote_sql_int.h"
+#include "doltlite_remote_int.h"
 #include "prolly_btree_int.h"
 #include <string.h>
 
@@ -495,7 +496,7 @@ static int remoteSqlUndoInstalledClone(
   if( prollyHashIsEmpty(&pSaved->refsHash) ){
     rc = SQLITE_ERROR;
   }else{
-    rc = chunkStoreGet(cs, &pSaved->refsHash, &pData, &nData);
+    rc = chunkStoreGetRefsBlob(cs, &pSaved->refsHash, &pData, &nData);
     if( rc==SQLITE_OK ){
       rc = chunkStoreInstallRefsBlob(cs, pData, nData);
     }
@@ -667,7 +668,9 @@ static void doltRemoteFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv)
     if( !zNormalizedName ) return;
     m.zName = zNormalizedName;
     m.isDelete = 1;
-    rc = doltliteMutateRefs(db, mutateRemoteRef, &m);
+    rc = strcmp(zNormalizedName, "origin")==0
+       ? chunkStoreSourceHydrateClosures(cs, db) : SQLITE_OK;
+    if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateRemoteRef, &m);
     sqlite3_free(zOwnedName);
     if( rc!=SQLITE_OK ){
       remoteSqlSealAndReport(ctx, db, rc,
@@ -1270,6 +1273,18 @@ int doltliteCredsModuleRegister(sqlite3 *db){
   (void)db;
   return SQLITE_OK;
 #endif
+}
+
+int remoteLoadRefsView(const u8 *pData, int nData, ChunkStore *pRefs){
+  memset(pRefs, 0, sizeof(*pRefs));
+  if( !pData || nData<=0 ) return SQLITE_NOTFOUND;
+  return chunkStoreLoadRefsFromBlob(pRefs, pData, nData);
+}
+
+const char *remoteScopedTagName(const char *zRef){
+  int nPrefix = (int)sizeof(REMOTE_TAG_SCOPE_PREFIX) - 1;
+  if( !zRef || strncmp(zRef, REMOTE_TAG_SCOPE_PREFIX, nPrefix)!=0 ) return 0;
+  return zRef[nPrefix] ? zRef + nPrefix : 0;
 }
 
 #else

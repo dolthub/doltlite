@@ -27,6 +27,7 @@ static void copySavepointCatalogEntryFields(
   const SavepointCatalogEntry *pSrc
 ){
   pDst->iTable = pSrc->iTable;
+  pDst->iIdent = pSrc->iIdent;
   pDst->root = pSrc->root;
   pDst->schemaHash = pSrc->schemaHash;
   pDst->flags = pSrc->flags;
@@ -120,6 +121,7 @@ static int captureSavepointCatalogSnapshot(
     struct TableEntry *pSrc = &pBtree->cat.a[i];
     SavepointCatalogEntry *pDst = &aSnapshot[i];
     pDst->iTable = pSrc->iTable;
+    pDst->iIdent = pSrc->iIdent;
     pDst->root = pSrc->root;
     pDst->schemaHash = pSrc->schemaHash;
     pDst->flags = pSrc->flags;
@@ -880,7 +882,7 @@ static int rollbackSavepointBranches(
     rc = doltliteFlushAndSerializeBtreeCatalog(p, &catData, &nCatData);
     if( p->db ) doltliteAuthShieldLeave(&shield);
     if( rc==SQLITE_OK ){
-      rc = chunkStorePut(cs, catData, nCatData, &catHash);
+      rc = chunkStorePutCatalog(cs, catData, nCatData, &catHash);
     }
     sqlite3_free(catData);
     if( rc==SQLITE_OK ){

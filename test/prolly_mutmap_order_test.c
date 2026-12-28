@@ -1255,7 +1255,7 @@ static void testDeleteVerifyTrackingAndO1Verify(void){
   check("verify-test chunker init", prollyChunkerInitWithCache(&ch, &cs, &bt.cache, PROLLY_NODE_BLOBKEY)==SQLITE_OK);
   for(i=0; i<2000; i++){
     makeBlobKey(kbuf, i);
-    check("verify-test chunker add", prollyChunkerAdd(&ch, kbuf, 8, vbuf, 4)==SQLITE_OK);
+    check("verify-test chunker add", prollyChunkerAddStored(&ch, kbuf, 8, vbuf, 4, 0)==SQLITE_OK);
   }
   check("verify-test chunker finish", prollyChunkerFinish(&ch)==SQLITE_OK);
   prollyChunkerGetRoot(&ch, &root);
@@ -1566,7 +1566,7 @@ static void testPrefixHashAndSortKeyPrefixLen(void){
     sk[pos++] = SORTKEY_NULL;
     sortKeyWriteExactInt64(42, sk + pos); pos += 9;
     sortKeyWriteExactInt64(9007199254740992LL, sk + pos); pos += 9;
-    sk[pos++] = 0x80; memset(sk + pos, 0x11, 8); pos += 8;
+    sk[pos++] = SORTKEY_NUM_EXT; memset(sk + pos, 0x11, 8); pos += 8;
     sk[pos++] = SORTKEY_TEXT; sk[pos++] = 'a'; sk[pos++] = 0x00; sk[pos++] = 0x01;
     sk[pos++] = 'b'; sk[pos++] = 0x00; sk[pos++] = 0x00;
     sk[pos++] = SORTKEY_BLOB; sk[pos++] = 0x00; sk[pos++] = 0x01;
@@ -1586,7 +1586,7 @@ static void testPrefixHashAndSortKeyPrefixLen(void){
     for(i=0; i<10; i++) sk[pos + i] = (u8)~sk[pos + i];
     pos += 10;
     sortKeyWriteExactInt64(9007199254740992LL, sk + pos);
-    sk[pos + 9] = 0x80; memset(sk + pos + 10, 0x22, 8);
+    sk[pos + 9] = SORTKEY_NUM_EXT; memset(sk + pos + 10, 0x22, 8);
     for(i=0; i<18; i++) sk[pos + i] = (u8)~sk[pos + i];
     pos += 18;
     sk[pos++] = (u8)~SORTKEY_TEXT; sk[pos++] = (u8)~'z'; sk[pos++] = 0xFF; sk[pos++] = 0xFE;
@@ -1647,7 +1647,7 @@ static void testPrefixHashAndSortKeyPrefixLen(void){
   }
   /* 18B wide int starting with same 9 bytes must NOT match 9B probe. */
   sortKeyWriteExactInt64(9007199254740992LL, kbuf);
-  kbuf[9] = 0x80; memset(kbuf + 10, 0x33, 8);
+  kbuf[9] = SORTKEY_NUM_EXT; memset(kbuf + 10, 0x33, 8);
   sortKeyWriteExactInt64(1, kbuf + 18);
   check("pfh small ins 18B", prollyMutMapInsert(&mm, kbuf, 26, 0, vbuf, 8)==SQLITE_OK);
   sortKeyWriteExactInt64(9007199254740992LL, pbuf);

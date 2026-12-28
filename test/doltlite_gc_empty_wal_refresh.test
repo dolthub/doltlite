@@ -145,9 +145,12 @@ do_execsql_test compacted-foreign.restored {INSERT INTO t VALUES(4,'mine'); SELE
 compacted_setup {SELECT dolt_gc()} amend
 forcedelete compacted-held.db
 file link -hard compacted-held.db test.db
+# The held file's proof is the root record that ends what this connection read.
+set held_end [file size test.db]
 compacted_rewrite {SELECT dolt_gc()} amend
 set fd [open compacted-held.db r+]
 fconfigure $fd -translation binary
+seek $fd [expr {$held_end-100}]
 puts -nonewline $fd X
 close $fd
 do_test compacted-corrupt-prefix.refused {

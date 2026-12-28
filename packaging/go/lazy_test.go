@@ -85,9 +85,23 @@ func startRemotesrv(t *testing.T, dir string) string {
 	return ""
 }
 
+// remoteDo names the storage format, as doltlite-remotesrv requires of a
+// client.
+func remoteDo(method, url string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Doltlite-Format-Version", "13")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	return http.DefaultClient.Do(req)
+}
+
 func getRefs(t *testing.T, url string) []byte {
 	t.Helper()
-	resp, err := http.Get(url + "/refs")
+	resp, err := remoteDo(http.MethodGet, url+"/refs", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +126,7 @@ func (s httpSource) GetChunks(hashes [][20]byte) ([][]byte, error) {
 	for _, h := range hashes {
 		body = append(body, h[:]...)
 	}
-	resp, err := http.Post(s.url+"/get-chunks", "application/octet-stream", bytes.NewReader(body))
+	resp, err := remoteDo(http.MethodPost, s.url+"/get-chunks", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

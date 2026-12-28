@@ -31,7 +31,6 @@ struct DoltliteSessionVcSnapshot {
 struct ProllyMutMap;
 
 #define ORDERED_PLAN_NOCASE  0x01
-#define ORDERED_PLAN_NUMERIC 0x02
 #define ORDERED_PLAN_PENDING 0x04
 
 typedef struct TableEntry TableEntry;
@@ -40,7 +39,13 @@ typedef struct SchemaEntry SchemaEntry;
 struct TableEntry {
   Pgno iTable;
   Pgno iCommitTable;
-  Pgno iRenameTable;
+  /* Set while a schema commit serializes: the table's addColOffset in its
+  ** canonical SQL, or 0xffffffff when the in-place schema remap must not
+  ** be used. Zero when canonicalizing changed nothing. */
+  Pgno iCanonAddColOffset;
+  /* Given when the table is created, from its name then, and kept when it
+  ** is renamed. Zero on an index, and on a table not yet written. */
+  u64 iIdent;
   ProllyHash root;
   ProllyHash schemaHash;
   u8 flags;
@@ -56,11 +61,9 @@ struct TableEntry {
   u8 nocaseNulMaskValid;
   u32 nocaseNulMask;
   ProllyHash nocaseNulRoot;
-  u8 numericDescState;
-  ProllyHash numericDescRoot;
-  /* A plan was told this index is ordered: by its NOCASE keys, by its
-  ** numeric keys, and whether pending edits were part of that answer. The
-  ** memos above can be dropped while such a plan is still cached. */
+  /* A plan was told this index is ordered by its NOCASE keys, and whether
+  ** pending edits were part of that answer. The memos above can be dropped
+  ** while such a plan is still cached. */
   u8 orderedPlanMask;
   u8 bHasMaxInsertedRowid;
   i64 iMaxInsertedRowid;
@@ -68,6 +71,8 @@ struct TableEntry {
   char *zName;
   struct ProllyMutMap *pPending;
 };
+u64 catalogMintIdent(const struct TableEntry *aTables, int nTables,
+                     const char *zName);
 
 struct SchemaEntry {
   char *zName;

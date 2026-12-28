@@ -370,9 +370,75 @@ static sqlite3_module tagModule = {
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
+/* dolt_migrate_tag(name, commit_hash, tagger, email, unix_seconds, message):
+** create a tag with exact preserved metadata (including empty tagger, special
+** characters in tagger, and original timestamp) during storage-format migration. */
+static void doltMigrateTagFunc(
+  sqlite3_context *ctx,
+  int argc,
+  sqlite3_value **argv
+){
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  TagMutationCtx m;
+  const char *zName = (const char*)sqlite3_value_text(argv[0]);
+  const char *zCommitRef = (const char*)sqlite3_value_text(argv[1]);
+  const char *zTagger = (const char*)sqlite3_value_text(argv[2]);
+  const char *zEmail = (const char*)sqlite3_value_text(argv[3]);
+  i64 ts = sqlite3_value_int64(argv[4]);
+  const char *zMessage = (const char*)sqlite3_value_text(argv[5]);
+  int hadExplicitTxn = !db->autoCommit;
+  int bHookApproved = 0;
+  int bPrecheckFailed = 0;
+  int rc;
+  (void)argc;
+
+  if( doltliteCmdRejectInWriteStatement(ctx, "migrate_tag") ) return;
+  if( doltliteCmdRejectDetached(ctx) ) return;
+  if( doltliteCmdRejectReadOnly(ctx) ) return;
+  if( !cs ){
+    doltliteVcResultError(ctx, db, doltliteIsStockSqliteDb(db)
+        ? doltliteVcUnavailableMessage(db) : "no database");
+    return;
+  }
+  if( !zName || !doltliteUserRefNameIsValid(zName) ){
+    doltliteVcResultError(ctx, db, "invalid tag name");
+    return;
+  }
+  if( !zCommitRef || !zCommitRef[0] ){
+    doltliteVcResultError(ctx, db, "commit not found");
+    return;
+  }
+  memset(&m, 0, sizeof(m));
+  m.zName = zName;
+  m.zCommitRef = zCommitRef;
+  m.zTagger = zTagger ? zTagger : "";
+  m.zEmail = zEmail ? zEmail : "";
+  m.timestamp = ts;
+  m.zMessage = zMessage ? zMessage : "";
+
+  rc = doltliteRunRefPrecheck(
+      ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
+      mutateTagRef, &m, 0);
+  if( !bPrecheckFailed && rc==SQLITE_OK ){
+    rc = doltliteMutateRefs(db, mutateTagRef, &m);
+  }
+  if( bPrecheckFailed ) return;
+  if( m.resolveRc!=SQLITE_OK ){
+    tagSealSavepointError(ctx);
+    doltliteRefResultError(ctx, m.resolveRc,
+                           "commit not found", "commit not found");
+    return;
+  }
+  tagFinishRefMutation(ctx, db, hadExplicitTxn, bHookApproved, rc,
+                       "tag not found", "tag already exists");
+}
+
 void doltliteTagRegisterBuiltins(void){
-  static FuncDef def;
-  doltliteRegisterBuiltinCommandFunc(&def, "dolt_tag", -1, doltTagFunc);
+  static FuncDef aDef[2];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_tag", -1, doltTagFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[1], "dolt_migrate_tag", 6,
+                                     doltMigrateTagFunc);
 }
 
 int doltliteTagRegister(sqlite3 *db){

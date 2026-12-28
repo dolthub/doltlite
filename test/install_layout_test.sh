@@ -69,6 +69,7 @@ have "include/doltlite.h"            "$P/include/doltlite.h"
 have "include/doltlite_remotesrv.h"  "$P/include/doltlite_remotesrv.h"
 have "bin/doltlite"                  "$P/bin/doltlite"
 have "bin/doltlite-remotesrv"        "$P/bin/doltlite-remotesrv"
+have "bin/doltlite-migrate"          "$P/bin/doltlite-migrate"
 have "lib/libdoltlite.a"             "$P/lib/libdoltlite.a"
 shared=""
 for cand in "$P/lib/libdoltlite.so" "$P/lib/libdoltlite.dylib"; do
@@ -85,6 +86,11 @@ if "$P/bin/doltlite-remotesrv" -h 2>&1 | grep -q 'auth-keys'; then
   ok "installed doltlite-remotesrv runs"
 else
   bad "installed doltlite-remotesrv runs"
+fi
+if "$P/bin/doltlite-migrate" --help 2>&1 | grep -q -- '--old-lib'; then
+  ok "installed doltlite-migrate runs"
+else
+  bad "installed doltlite-migrate runs"
 fi
 
 echo "=== 3. Both documented headers compile and link ==="

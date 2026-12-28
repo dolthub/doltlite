@@ -53,7 +53,10 @@ def main():
                     self.send_error(404)
                     return
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                conn.request(self.command, self.path, body)
+                conn.request(
+                    self.command, self.path, body,
+                    {"X-Doltlite-Format-Version":
+                     self.headers.get("X-Doltlite-Format-Version", "")})
                 response = conn.getresponse()
                 data = response.read()
                 if refs and state["reads"] == 1 and state["delete"]:
@@ -64,6 +67,9 @@ def main():
                     data = b"invalid refs"
                 self.send_response(response.status)
                 self.send_header("Content-Length", str(len(data)))
+                self.send_header(
+                    "X-Doltlite-Format-Version",
+                    response.getheader("X-Doltlite-Format-Version", ""))
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as error:

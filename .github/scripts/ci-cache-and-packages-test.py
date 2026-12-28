@@ -150,7 +150,7 @@ if [ "$WARNING" = 1 ]; then echo 'warning: injected'; fi
                 result = subprocess.run(['bash', '-e', '-c', command.replace('${{ inputs.platform }}', platform)],
                                         cwd=root, env=dict(env, FAIL_AT=str(fail), WARNING=str(warning)),
                                         capture_output=True)
-                expected = [f'-j{6 if platform == "macos" else 2} DOLTLITE_PROLLY_CHECK=1 doltlite doltlite-remotesrv doltlite-lib',
+                expected = [f'-j{6 if platform == "macos" else 2} DOLTLITE_PROLLY_CHECK=1 doltlite doltlite-remotesrv doltlite-migrate doltlite-lib',
                             'DOLTLITE_PROLLY=0 sqlite3', 'libsqlite3.a USE_AMALGAMATION=0',
                             'DOLTLITE_PROLLY=1 DOLTLITE_PROLLY_CHECK=1 sqlite3.c sqlite3.h', 'lint']
                 assert result.returncode == (42 if fail else 1 if warning else 0), result

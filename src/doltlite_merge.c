@@ -53,7 +53,7 @@ static int serializeMergedCatalog(
       db, aMerged, nMerged, aFallbackSchema, nFallbackSchema, 0, &buf, &nBuf);
   if( rc!=SQLITE_OK ) return rc;
 
-  rc = chunkStorePut(cs, buf, nBuf, pOutHash);
+  rc = chunkStorePutCatalog(cs, buf, nBuf, pOutHash);
   sqlite3_free(buf);
   return rc;
 }
@@ -843,7 +843,7 @@ int mergeTableRenameOtherDrop(
   int i;
 
   if( !pRenamed || !pRenamed->zName || pRenamed->iTable<=1 ) return 0;
-  pAnc = doltliteFindTableByNumber(aAnc, nAnc, pRenamed->iTable);
+  pAnc = doltliteFindSameObject(aAnc, nAnc, pRenamed);
   pAncSe = pAnc ? findSchemaEntryByRootpage(
       aAncSchema, nAncSchema, pAnc->iTable) : 0;
   pRenamedSe = findSchemaEntryByRootpage(

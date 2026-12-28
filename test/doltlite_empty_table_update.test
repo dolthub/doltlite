@@ -44,10 +44,20 @@ foreach {schema suffix} {
     }
   }
 }
+# One database with the empty-named table on a branch per key shape, built
+# once and copied for each case.
+db close
+forcedelete empty_name_fixture.db
+sqlite3 fx empty_name_fixture.db
+set fd [open [file join $::testdir empty_name_v12_fixture.sql]]
+fx eval [read $fd]
+close $fd
+fx close
+sqlite3 db test.db
 foreach branch {integer indexed text desc composite without} {
   foreach op {update scan key replace delete rollback rename delete-txn collision replace-collision} {
     db close
-    forcecopy [file join $::testdir empty_name_v12_fixture.db] test.db
+    forcecopy empty_name_fixture.db test.db
     sqlite3 db test.db
     db eval "SELECT dolt_checkout('$branch')"
     db progress 10000 {expr 1}
@@ -96,7 +106,7 @@ foreach op {update replace} {
   set ::empty_op $op
   do_faultsim_test empty-legacy-fault-$op -faults {oom-* ioerr-*} -prep {
     catch {db close}
-    forcecopy [file join $::testdir empty_name_v12_fixture.db] test.db
+    forcecopy empty_name_fixture.db test.db
     sqlite3 db test.db/integer
   } -body {
     if {$::empty_op eq "update"} {db eval {UPDATE "" SET v='new' WHERE a=1}} \

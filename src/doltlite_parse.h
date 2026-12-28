@@ -87,6 +87,10 @@ static inline int doltliteAsciiPrefixNoCase(const char *z, const char *zPfx){
   return 1;
 }
 
+/* Both ends say which chunk-store format they read, so two that differ part
+** with an error that says so. */
+#define DOLTLITE_HTTP_FORMAT_HEADER "X-Doltlite-Format-Version"
+
 static inline int doltliteHttpHeaderNameEquals(
   const void *pName,
   int nName,

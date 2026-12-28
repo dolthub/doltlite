@@ -33,7 +33,7 @@ for _ in range(24):
     try:
         s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
         payload = b"G" if sys.argv[2]=="header" else (
-            b"POST /repo.db/chunks HTTP/1.1\r\n"
+            b"POST /repo.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
             b"Host: x\r\nContent-Length: 1000\r\n\r\nx"
         )
         s.sendall(payload)
@@ -89,7 +89,7 @@ def connect():
 # received. 192KiB makes that about 5s. Clone has to finish while the
 # stall is still open; macOS has taken about 1.5s for this clone.
 payload = (
-    b"POST /repo.db/chunks HTTP/1.1\r\n"
+    b"POST /repo.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: x\r\nContent-Length: 400000\r\n\r\n"
     + b"x" * (3 * 64 * 1024)
 )
@@ -128,7 +128,7 @@ for stalled in stalls:
 body = b"\0" * (20 * 8192)
 with connect() as healthy:
     head = (
-        "POST /repo.db/has-chunks HTTP/1.1\r\n"
+        "POST /repo.db/has-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         "Host: localhost\r\nContent-Length: %d\r\n\r\n" % len(body)
     ).encode()
     healthy.sendall(head + body[:7])
@@ -264,7 +264,7 @@ def connect(payload):
 
 def healthy_request():
     start = time.monotonic()
-    s = connect(b"GET /missing.db/root HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    s = connect(b"GET /missing.db/root HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n\r\n")
     response = b""
     while b"\r\n\r\n" not in response:
         response += s.recv(4096)
@@ -310,7 +310,7 @@ def expect_dribble_closed(prefix):
 
 header = connect(b"G")
 body = connect(
-    b"POST /repo.db/chunks HTTP/1.1\r\n"
+    b"POST /repo.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\nContent-Length: 10\r\n\r\nx"
 )
 healthy_request()
@@ -323,7 +323,7 @@ print("  PASS: plaintext read deadlines close stalled clients")
 expect_dribble_closed(b"GET /repo.db/roo")
 # A body that never reaches its declared Content-Length.
 expect_dribble_closed(
-    b"POST /repo.db/chunks HTTP/1.1\r\n"
+    b"POST /repo.db/chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
     b"Host: localhost\r\nContent-Length: 100000\r\n\r\n"
 )
 healthy_request()
@@ -374,7 +374,7 @@ def exchange(method, path, body=b"", timeout=10):
     sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     sock.settimeout(timeout)
     head = (
-        "%s %s HTTP/1.1\r\n"
+        "%s %s HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
         "Host: localhost\r\n"
         "Content-Length: %d\r\n"
         "Connection: close\r\n"
@@ -432,7 +432,7 @@ def hog():
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
         head = (
-            "POST /repo.db/get-chunks HTTP/1.1\r\n"
+            "POST /repo.db/get-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n"
             "Host: localhost\r\n"
             "Content-Length: %d\r\n"
             "Connection: close\r\n"
@@ -557,13 +557,13 @@ url = "http://127.0.0.1:%d/repo.db" % port
 idles = []
 for _ in range(8):
     idle = socket.create_connection(("127.0.0.1", port), timeout=2)
-    idle.sendall(b"GET /repo.db/refs HTTP/1.1\r\n")
+    idle.sendall(b"GET /repo.db/refs HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\n")
     idles.append(idle)
 time.sleep(0.2)
 
 start = time.monotonic()
 healthy = socket.create_connection(("127.0.0.1", port), timeout=2)
-healthy.sendall(b"GET /missing.db/root HTTP/1.1\r\nHost: localhost\r\n\r\n")
+healthy.sendall(b"GET /missing.db/root HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n\r\n")
 healthy.settimeout(2)
 response = b""
 while b"\r\n\r\n" not in response:
@@ -638,7 +638,7 @@ def exchange(method, path, body=b"", timeout=10):
     s = connect(timeout=timeout)
     s.settimeout(timeout)
     head = (
-        "%s %s HTTP/1.1\r\nHost: localhost\r\n"
+        "%s %s HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n"
         "Content-Length: %d\r\nConnection: close\r\n\r\n"
         % (method, path, len(body))
     ).encode("ascii")
@@ -663,7 +663,7 @@ unit = len(one)
 target = 8 * 1024 * 1024
 payload = root * max(1, (target + unit - 1) // unit)
 req = (
-    "POST /repo.db/get-chunks HTTP/1.1\r\nHost: localhost\r\n"
+    "POST /repo.db/get-chunks HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n"
     "Content-Length: %d\r\nConnection: close\r\n\r\n" % len(payload)
 ).encode("ascii") + payload
 
@@ -796,7 +796,7 @@ healthy = context.wrap_socket(
     socket.create_connection(("127.0.0.1", port), timeout=2),
     server_hostname="localhost",
 )
-healthy.sendall(b"GET /missing.db/root HTTP/1.1\r\nHost: localhost\r\n\r\n")
+healthy.sendall(b"GET /missing.db/root HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n\r\n")
 response = b""
 while b"\r\n\r\n" not in response:
     response += healthy.recv(4096)
@@ -889,7 +889,7 @@ import threading
 
 port = int(sys.argv[1])
 stop = threading.Event()
-req = b"GET /missing.db/root HTTP/1.1\r\nHost: localhost\r\n\r\n"
+req = b"GET /missing.db/root HTTP/1.1\r\nX-Doltlite-Format-Version: 13\r\nHost: localhost\r\n\r\n"
 
 def worker():
     while not stop.is_set():

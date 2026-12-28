@@ -58,4 +58,13 @@ void doltliteResultFieldAffinity(
   u8 affinity
 );
 
+int doltliteVtabClusteredPkEq(
+  sqlite3 *db,
+  const char *zTable,
+  const DoltliteColInfo *ci,
+  sqlite3_index_info *pInfo,
+  int iFirstCol,
+  int **paEq
+);
+
 #endif

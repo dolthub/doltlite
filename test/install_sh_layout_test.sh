@@ -56,7 +56,12 @@ LIB_DIR="$ASSETS/$LIB_NAME"
 mkdir -p "$TOOLS_DIR" "$LIB_DIR"
 printf '#!/bin/sh\necho dummy\n' >"$TOOLS_DIR/doltlite"
 printf '#!/bin/sh\necho dummy\n' >"$TOOLS_DIR/doltlite-remotesrv"
-chmod +x "$TOOLS_DIR/doltlite" "$TOOLS_DIR/doltlite-remotesrv"
+printf '#!/bin/sh\necho dummy\n' >"$TOOLS_DIR/doltlite-migrate"
+chmod +x "$TOOLS_DIR/doltlite" "$TOOLS_DIR/doltlite-remotesrv" "$TOOLS_DIR/doltlite-migrate"
+case "$PLATFORM" in
+  linux) printf 'v12\n' >"$TOOLS_DIR/libdoltlite-v12.so" ;;
+  osx)   printf 'v12\n' >"$TOOLS_DIR/libdoltlite-v12.dylib" ;;
+esac
 
 printf 'SQLITE3_COLLISION\n' >"$LIB_DIR/sqlite3.h"
 printf 'DOLTLITE_HEADER\n' >"$LIB_DIR/doltlite.h"
@@ -88,12 +93,21 @@ absent() { if [ -e "$2" ]; then bad "$1 (unexpected $2)"; else ok "$1"; fi; }
 
 have "bin/doltlite"                 "$PREFIX/bin/doltlite"
 have "bin/doltlite-remotesrv"       "$PREFIX/bin/doltlite-remotesrv"
+have "bin/doltlite-migrate"         "$PREFIX/bin/doltlite-migrate"
 have "include/doltlite.h"           "$PREFIX/include/doltlite.h"
 have "include/doltlite_remotesrv.h" "$PREFIX/include/doltlite_remotesrv.h"
 have "lib/libdoltlite.a"            "$PREFIX/lib/libdoltlite.a"
 case "$PLATFORM" in
-  linux) have "lib/libdoltlite.so"    "$PREFIX/lib/libdoltlite.so" ;;
-  osx)   have "lib/libdoltlite.dylib" "$PREFIX/lib/libdoltlite.dylib" ;;
+  linux)
+    have "lib/libdoltlite.so"                    "$PREFIX/lib/libdoltlite.so"
+    have "libexec/doltlite/libdoltlite-v12.so"   "$PREFIX/libexec/doltlite/libdoltlite-v12.so"
+    absent "lib/libdoltlite-v12.so not in lib/"  "$PREFIX/lib/libdoltlite-v12.so"
+    ;;
+  osx)
+    have "lib/libdoltlite.dylib"                   "$PREFIX/lib/libdoltlite.dylib"
+    have "libexec/doltlite/libdoltlite-v12.dylib"  "$PREFIX/libexec/doltlite/libdoltlite-v12.dylib"
+    absent "lib/libdoltlite-v12.dylib not in lib/" "$PREFIX/lib/libdoltlite-v12.dylib"
+    ;;
 esac
 absent "include/sqlite3.h is not installed" "$PREFIX/include/sqlite3.h"
 

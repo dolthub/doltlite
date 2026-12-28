@@ -196,6 +196,22 @@ static SQLITE_INLINE struct TableEntry *doltliteFindTableByNumber(
   return 0;
 }
 
+/* The entry of another catalog that is the same object as p. A table's
+** number follows its name, so a renamed table is found by its identity; an
+** index, which has none, by its number. */
+static SQLITE_INLINE struct TableEntry *doltliteFindSameObject(
+  struct TableEntry *a, int n, const struct TableEntry *p
+){
+  int i;
+  if( !p->zName || p->iIdent==0 ){
+    return doltliteFindTableByNumber(a, n, p->iTable);
+  }
+  for(i=0; i<n; i++){
+    if( a[i].iIdent==p->iIdent && a[i].zName ) return &a[i];
+  }
+  return 0;
+}
+
 static SQLITE_INLINE struct TableEntry *doltliteFindTableByName(
   struct TableEntry *a, int n, const char *zName
 ){
@@ -624,6 +640,13 @@ int doltliteMutateRefsExpected(
   void *pArg
 );
 int doltliteMutateRefs(sqlite3 *db, DoltliteRefsMutation xMutate, void *pArg);
+int doltliteSetBranchUpstream(sqlite3 *db, const char *zBranch,
+                              const char *zRemote, const char *zRemoteBranch);
+int doltliteCopyBranchUpstream(sqlite3 *db, const char *zBranch,
+                               char **pzRemote, char **pzRemoteBranch);
+int doltliteCommitSignIfAsked(sqlite3 *db, DoltliteCommit *c);
+void doltliteResultCommitSignature(sqlite3_context *ctx, sqlite3 *db,
+                                   const DoltliteCommit *c);
 
 int loadSchemaFromCatalog(sqlite3 *db, ChunkStore *cs, ProllyCache *pCache,
                           const ProllyHash *pCatHash,
@@ -640,6 +663,8 @@ int loadSchemaEntryFromMaster(ChunkStore *cs, ProllyCache *pCache,
                               const char *zName, SchemaEntry *pEntry,
                               int *pFound);
 SchemaEntry *findSchemaEntry(SchemaEntry *a, int n, const char *zName);
+int doltliteSchemaDefaultsAlterRows(const char *zFromTable, const char *zFromSql, const char *zToTable,
+                                    const char *zToSql, int *pbAlter);
 SchemaEntry *findSchemaEntryByType(SchemaEntry *a, int n, const char *zType,
                                    const char *zName);
 SchemaEntry *findSchemaEntryInNamespace(SchemaEntry *a, int n, const char *zType,

@@ -1082,8 +1082,8 @@ static int cmdValueText(
 }
 
 static int cmdOptionAlreadyProvided(DoltliteCmdOption *pOption){
-  if( pOption->pzValue && *pOption->pzValue ) return 1;
   if( pOption->pSeen && *pOption->pSeen ) return 1;
+  if( pOption->pzValue && *pOption->pzValue ) return 1;
   return 0;
 }
 
@@ -1104,6 +1104,18 @@ static int cmdSetOption(
   }
   if( pOption->eType==DOLTLITE_CMD_OPTION_FLAG ){
     if( pOption->pSeen ) *pOption->pSeen = 1;
+    return SQLITE_OK;
+  }
+  if( pOption->eType==DOLTLITE_CMD_OPTION_OPTIONAL_VALUE ){
+    zValue = zAttached;
+    if( !zValue && *pI+1<argc ){
+      rc = cmdValueText(ctx, argv[*pI+1], &zValue);
+      if( rc!=SQLITE_OK ) return rc;
+      if( zValue && zValue[0]=='-' ) zValue = 0;
+      if( zValue ) ++*pI;
+    }
+    if( pOption->pSeen ) *pOption->pSeen = 1;
+    if( pOption->pzValue ) *pOption->pzValue = zValue;
     return SQLITE_OK;
   }
   if( zAttached ){
@@ -1182,7 +1194,7 @@ int doltliteCmdParseArgs(
       const char *zEquals = strchr(zName, '=');
       int nName = zEquals ? (int)(zEquals-zName) : sqlite3Strlen30(zName);
       pOption = cmdFindLongOption(aOption, nOption, zName, nName);
-      if( !pOption || (zEquals && pOption->eType!=DOLTLITE_CMD_OPTION_VALUE) ){
+      if( !pOption || (zEquals && pOption->eType==DOLTLITE_CMD_OPTION_FLAG) ){
         cmdResultOptionError(ctx, "unknown option `%s`", zArg);
         doltliteCmdArgsClear(pArgs);
         return SQLITE_ERROR;
@@ -1215,7 +1227,7 @@ int doltliteCmdParseArgs(
         }
         rc = cmdSetOption(ctx, pOption,
             pOption->zLong ? pOption->zLong : zOpt,
-            (pOption->eType==DOLTLITE_CMD_OPTION_VALUE && zArg[j+1])
+            (pOption->eType!=DOLTLITE_CMD_OPTION_FLAG && zArg[j+1])
                 ? zArg+j+1 : 0,
             argc, argv, &i);
         if( rc!=SQLITE_OK ){
@@ -1223,6 +1235,9 @@ int doltliteCmdParseArgs(
           return rc;
         }
         if( pOption->eType==DOLTLITE_CMD_OPTION_VALUE ) break;
+        if( pOption->eType==DOLTLITE_CMD_OPTION_OPTIONAL_VALUE && zArg[j+1] ){
+          break;
+        }
       }
       continue;
     }

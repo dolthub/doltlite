@@ -57,7 +57,7 @@ SELECT group_concat(name) FROM dolt_branches;
 " "2
 2
 t|0|modified
-main,b" "$DB"
+b,main" "$DB"
 
 run_test "qo_state_unchanged" "
 SELECT count(*) FROM t;
@@ -69,7 +69,7 @@ SELECT table_name, staged, status FROM dolt_status;
 " "2
 2
 0
-main,b
+b,main
 0
 t|0|modified" "$DB"
 
@@ -89,7 +89,7 @@ run_test_error_match "immutable_dolt_commit_refused" "SELECT dolt_commit('--allo
 run_test_error_match "immutable_dolt_branch_refused" "SELECT dolt_branch('imm');" "$RO" "$IMM"
 run_test "immutable_state_unchanged" "SELECT count(*) FROM t; SELECT count(*) FROM dolt_log; SELECT group_concat(name) FROM dolt_branches;" "2
 3
-main,b" "$DB"
+b,main" "$DB"
 
 CANTOPEN="unable to open database"
 run_test_error_match "immutable_missing_main_refused" "CREATE TABLE x(a);" "$CANTOPEN" "file:$ROOT/missing.db?immutable=1"

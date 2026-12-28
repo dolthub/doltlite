@@ -10,6 +10,7 @@ typedef struct TagRef TagRef;
 typedef struct RemoteRef RemoteRef;
 typedef struct TrackingBranch TrackingBranch;
 typedef struct SequenceRef SequenceRef;
+typedef struct UpstreamRef UpstreamRef;
 typedef struct RefsTable RefsTable;
 typedef int (*CsRefsHashCb)(void *ctx, const ProllyHash *pHash);
 
@@ -39,6 +40,13 @@ struct TrackingBranch {
   ProllyHash commitHash;
 };
 
+/* Local configuration, like remotes: a push never carries it. */
+struct UpstreamRef {
+  char *zName;
+  char *zRemote;
+  char *zBranch;
+};
+
 /* Non-versioned AUTOINCREMENT high-water, shared across branches. */
 struct SequenceRef {
   char *zTableName;
@@ -48,6 +56,10 @@ struct SequenceRef {
 struct RefsTable {
   ProllyHash refsHash;
   ProllyHash committedRefsHash;
+  /* One block holding the branch and tag strings a decode produced. A string
+  ** inside it is not a separate allocation; csRefStrFree() tells them apart. */
+  char *zArena;
+  char *zArenaEnd;
   BranchRef *aBranches;
   int nBranches;
   char *zDefaultBranch;
@@ -62,6 +74,8 @@ struct RefsTable {
   int nTracking;
   SequenceRef *aSequences;
   int nSequences;
+  UpstreamRef *aUpstreams;
+  int nUpstreams;
 };
 
 void refsTableGetBranches(const RefsTable *rt, int *pn, const BranchRef **par);
@@ -83,6 +97,8 @@ void refsTableSetHash(RefsTable *rt, const ProllyHash *h);
 
 typedef struct SavedRefsState SavedRefsState;
 struct SavedRefsState {
+  char *zArena;
+  char *zArenaEnd;
   char *zDefaultBranch;
   int bDefaultExplicit;
   BranchRef *aBranches;
@@ -95,9 +111,13 @@ struct SavedRefsState {
   int nTracking;
   SequenceRef *aSequences;
   int nSequences;
+  UpstreamRef *aUpstreams;
+  int nUpstreams;
 };
 
 #define REFS_OWNED_COPY(D, S) do {             \
+  (D).zArena           = (S).zArena;           \
+  (D).zArenaEnd        = (S).zArenaEnd;        \
   (D).zDefaultBranch   = (S).zDefaultBranch;   \
   (D).bDefaultExplicit = (S).bDefaultExplicit; \
   (D).aBranches        = (S).aBranches;        \
@@ -110,9 +130,13 @@ struct SavedRefsState {
   (D).nTracking        = (S).nTracking;        \
   (D).aSequences       = (S).aSequences;       \
   (D).nSequences       = (S).nSequences;       \
+  (D).aUpstreams       = (S).aUpstreams;       \
+  (D).nUpstreams       = (S).nUpstreams;       \
 } while(0)
 
 #define REFS_OWNED_CLEAR(D) do {             \
+  (D).zArena         = 0;                    \
+  (D).zArenaEnd      = 0;                    \
   (D).zDefaultBranch = 0;                    \
   (D).bDefaultExplicit = 0;                  \
   (D).aBranches      = 0;                    \
@@ -125,6 +149,8 @@ struct SavedRefsState {
   (D).nTracking      = 0;                    \
   (D).aSequences     = 0;                    \
   (D).nSequences     = 0;                    \
+  (D).aUpstreams     = 0;                    \
+  (D).nUpstreams     = 0;                    \
 } while(0)
 
 struct ChunkStore;
@@ -140,9 +166,48 @@ int csMergeSavedRefsOntoDisk(struct ChunkStore *cs,
                              const RefsTable *pBase);
 int csEnsureDefaultBranch(struct ChunkStore *cs);
 
+void csRefStrFree(const RefsTable *rt, char *z);
+
+/* The kinds of ref, in the order the refs record holds them. */
+#define CS_REFS_DEFAULT  0
+#define CS_REFS_BRANCH   1
+#define CS_REFS_TAG      2
+#define CS_REFS_REMOTE   3
+#define CS_REFS_TRACKING 4
+#define CS_REFS_SEQUENCE 5
+#define CS_REFS_UPSTREAM 6
+#define CS_REFS_NGROUP   7
+
+/* A ref by name; z2 is a tracking branch's branch name. */
+typedef struct CsRefsKey CsRefsKey;
+struct CsRefsKey {
+  u8 group;
+  char *z;
+  char *z2;
+};
+
+void csRefsNoteAll(struct ChunkStore *cs);
+int csRefsFind(struct ChunkStore *cs, int g, const char *zName);
+int csRefsChanged(struct ChunkStore *cs, const ProllyHash **ppAnchor,
+                  const CsRefsKey **paKey, int *pnKey);
+void csRefsSetAnchor(struct ChunkStore *cs, const ProllyHash *pRoot);
+int csRefsEdit(struct ChunkStore *cs, int g, int idx);
+void csRefsEditNoFail(struct ChunkStore *cs, int g, int idx);
+int csRefsReserve(struct ChunkStore *cs, int n);
+int csRefsSetStr(struct ChunkStore *cs, int g, int idx, int iField,
+                 char *zNew);
+int csRefsAppend(struct ChunkStore *cs, int g, const void *pEntry);
+void csRefsRemove(struct ChunkStore *cs, int g, int idx, int bKeepOrder);
+int csRefsSetDefault(struct ChunkStore *cs, char *zNew, int bExplicit);
+void csRefsCheckpoint(struct ChunkStore *cs);
+void csRefsTrackFree(struct ChunkStore *cs);
+int csRefsGroupDrop(struct ChunkStore *cs, int g);
+int csRefsArenaDrop(struct ChunkStore *cs);
+void csFreeRefsArena(struct ChunkStore *cs);
 void csFreeBranches(struct ChunkStore *cs);
 void csFreeTags(struct ChunkStore *cs);
 void csFreeRemotes(struct ChunkStore *cs);
+void csFreeUpstreams(struct ChunkStore *cs);
 void csFreeTracking(struct ChunkStore *cs);
 void csFreeSequences(struct ChunkStore *cs);
 /* Savepoint rollback has to put back the counter a rolled-back
@@ -168,7 +233,5 @@ void csRestoreCommittedRefsHash(struct ChunkStore *cs);
 void csDetachSavedRefsState(struct ChunkStore *cs, SavedRefsState *pSaved);
 int csDeserializeRefs(struct ChunkStore *cs, const u8 *data, int nData);
 int csDeserializeRefsIntoTemp(struct ChunkStore *pTmp, const u8 *data, int nData);
-int csDecodeRefsV7(const u8 *data, int nData, RefsTable *pRefs,
-                   CsRefsHashCb xHash, void *pCtx);
 
 #endif

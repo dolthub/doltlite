@@ -60,8 +60,9 @@ cp "$FORMULA" "$TMP/doltlite.rb"
 if bash "$BUMP" --file "$TMP/doltlite.rb" 9.9.9 \
      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
    && formula_url "$TMP/doltlite.rb" | grep -q 'v9.9.9/doltlite-autoconf-9.9.9.tar.gz' \
-   && grep -q 'sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' \
-        "$TMP/doltlite.rb"; then
+   && grep -q '^  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' \
+        "$TMP/doltlite.rb" \
+   && grep -q 'v0.51.20/doltlite-lib-osx-arm64-0.51.20.zip' "$TMP/doltlite.rb"; then
   dltest_pass
 else
   dltest_fail "bump_formula_rewrites_url_and_sha256" "  $(formula_url "$TMP/doltlite.rb")"

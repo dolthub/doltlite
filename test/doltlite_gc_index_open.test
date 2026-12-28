@@ -1,0 +1,89 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+
+set testprefix doltlite-gc-index-open
+
+# A compacted file indexes its chunks with a page tree, so opening it reads a
+# few pages however many chunks it holds.
+
+db eval {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<300000)
+  INSERT INTO t SELECT x, printf('%d %.*c', x, 180, 'x') FROM c;
+  SELECT dolt_commit('-Am', 'seed');
+  DELETE FROM t WHERE id%1000=0;
+  SELECT dolt_commit('-Am', 'trim');
+}
+do_test 1.0 {
+  regexp {(\d+) chunks kept} [db one {SELECT dolt_gc()}] -> kept
+  expr {$kept>12000}
+} 1
+set state [db eval {SELECT count(*), sum(id), sum(length(v)) FROM t}]
+db close
+
+testvfs gcidx
+gcidx filter xRead
+set ::reads 0
+proc gcidx_vfs {method filename args} {
+  if {[string match *test.db $filename]} {incr ::reads}
+  return SQLITE_OK
+}
+gcidx script gcidx_vfs
+
+# Scanning one 32-byte entry per chunk took over a hundred reads here.
+do_test 1.1 {
+  sqlite3 db test.db -vfs gcidx
+  set ::reads 0
+  set row [db eval {SELECT id FROM t WHERE id=123457}]
+  list $row [expr {$::reads<60}]
+} {123457 1}
+do_test 1.2 {
+  db eval {SELECT count(*), sum(id), sum(length(v)) FROM t}
+} $state
+do_test 1.3 {
+  db eval {
+    INSERT INTO t VALUES(-1, 'after');
+    SELECT dolt_commit('-Am', 'after');
+  }
+  db close
+  sqlite3 db test.db -vfs gcidx
+  db eval {SELECT v FROM t WHERE id=-1; PRAGMA integrity_check}
+} {after ok}
+db close
+gcidx delete
+
+# The tree is named by a directory at the end of the file. If that cannot be
+# read, the chunks are found by reading them.
+do_test 2.0 {
+  sqlite3 db test.db
+  db eval {SELECT dolt_gc()}
+  set state [db eval {SELECT count(*), sum(id), sum(length(v)) FROM t}]
+  db close
+  expr {[file size test.db]>1000000}
+} 1
+do_test 2.1 {
+  set fd [open test.db r+b]
+  seek $fd [expr {[file size test.db]-193-10}]
+  puts -nonewline $fd [binary format c4 {85 85 85 85}]
+  close $fd
+  sqlite3 db test.db
+  list [db eval {SELECT count(*), sum(id), sum(length(v)) FROM t}] \
+       [db eval {PRAGMA integrity_check}]
+} [list $state ok]
+do_test 2.2 {
+  db eval {
+    INSERT INTO t VALUES(-2, 'repaired');
+    SELECT dolt_commit('-Am', 'repaired');
+  }
+  db close
+  sqlite3 db test.db
+  db eval {SELECT v FROM t WHERE id=-2; PRAGMA integrity_check}
+} {repaired ok}
+do_test 2.3 {
+  db eval {INSERT INTO t VALUES(-3, 'again'); SELECT dolt_gc()}
+  db close
+  sqlite3 db test.db
+  db eval {SELECT v FROM t WHERE id<0 ORDER BY id; PRAGMA integrity_check}
+} {again repaired after ok}
+
+finish_test

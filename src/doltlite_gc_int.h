@@ -25,6 +25,14 @@ struct GcMarks {
 int doltliteGcMarksInit(GcMarks *p, ChunkStore *cs);
 void doltliteGcMarksFree(GcMarks *p);
 int doltliteGcMarkReachable(sqlite3 *db, ChunkStore *cs, GcMarks *marked);
+/* What a compacted file holds, in the terms a store that adopts it needs. */
+typedef struct GcCompacted {
+  int nKept;
+  i64 nData;
+  i64 finalSize;
+  WalState wal;
+  ChunkIndexLazy lazy;
+} GcCompacted;
 int doltliteGcLockAndRefresh(
   sqlite3 *db,
   ChunkStore *cs,
@@ -39,10 +47,7 @@ int doltliteGcWriteCompactedTo(
   int bDeleteExisting,
   int *pbTargetNonEmpty,
   sqlite3_file **ppFileOut,
-  i64 *pFinalSize,
-  ChunkIndexEntry **ppNewIndex,
-  int *pnNewIndex,
-  i64 *pnNewData
+  GcCompacted *pOut
 );
 
 #endif

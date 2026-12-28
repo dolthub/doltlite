@@ -756,8 +756,8 @@ int doltliteNonlocalCatalogClaims(
     int nVal = 0;
     DoltliteRecordInfo info = {0};
     char *zPattern = 0;
-    prollyCursorValue(&cur, &pVal, &nVal);
-    rc = doltliteParseRecordStrict(pVal, nVal, &info);
+    rc = prollyCursorValueFull(&cur, &pVal, &nVal);
+    if( rc==SQLITE_OK ) rc = doltliteParseRecordStrict(pVal, nVal, &info);
     if( rc==SQLITE_OK ) rc = dlRecordTextField(pVal, nVal, &info, 0, &zPattern);
     if( rc==SQLITE_OK && zPattern ){
       nonlocalToLower(zPattern);
