@@ -247,7 +247,7 @@ int main(void){
   gFailOpenDest = 1;
   retainTmp = 0;
   replaced = 1;
-  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp, &replaced);
+  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", 0, &retainTmp, &replaced);
   if( rc==SQLITE_OK || !retainTmp || replaced || !oldDestinationIsIntact()
    || !replacementIsIntact() ) return fail("destination open failure");
 
@@ -255,14 +255,14 @@ int main(void){
   gFailWriteDest = 1;
   retainTmp = 0;
   replaced = 1;
-  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp, &replaced);
+  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", 0, &retainTmp, &replaced);
   if( rc==SQLITE_OK || !retainTmp || replaced || !oldDestinationIsIntact()
    || !replacementIsIntact() ) return fail("destination write failure");
 
   resetFiles();
   retainTmp = 0;
   replaced = 0;
-  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", &retainTmp, &replaced);
+  rc = sqlite3OsReplaceFile(&gVfs, "tmp", "dest", 0, &retainTmp, &replaced);
   if( rc!=SQLITE_OK || retainTmp || !replaced || gTmp.exists
    || !newDestinationIsIntact() ) return fail("successful replacement");
 
