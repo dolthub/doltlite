@@ -30,6 +30,14 @@ that would write. `optimize` may run `ANALYZE`, and `sqlite_stat1` is a
 versioned table like any other. On a clustered primary key, `foreign_key_check`
 reports the same synthetic rowid as `SELECT rowid`.
 
+On macOS, DoltLite defaults to `fullfsync=OFF`, as SQLite does. By default,
+acknowledged commits survive an application crash. A power failure can
+still cause data loss because `fsync()` may leave committed writes in the
+drive's cache. For stronger protection against power loss, set
+`PRAGMA fullfsync=ON;` on each writing connection and keep `synchronous`
+enabled. This requests `F_FULLFSYNC` to flush the drive's cache and falls
+back to `fsync()` if the request fails.
+
 ## Same intent, DoltLite mechanics
 
 | Pragma | Behaviour |
