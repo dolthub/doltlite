@@ -2916,6 +2916,329 @@ static void test_corrupt_empty_index_key_no_overread(void){
   dlTestRemoveDb(path);
 }
 
+static off_t last_wal_root_end(const char *path){
+  off_t rootOff = last_sealed_wal_root_offset(path);
+  return rootOff >= 0 ? rootOff + 1 + MANIFEST_SIZE : -1;
+}
+
+static int zero_chunk_body_at(const char *path, off_t chunkOff){
+  unsigned char tag = 0;
+  unsigned int len;
+  unsigned char *zeros;
+  int rc;
+  if( read_bytes(path, chunkOff, &tag, 1)!=0 || tag!=CS_WAL_TAG_CHUNK ){
+    return -1;
+  }
+  len = read_u32_le_at(path, chunkOff + CS_WAL_CHUNK_LEN_OFF);
+  if( len==0 || len==0xffffffffu ) return -1;
+  zeros = (unsigned char*)sqlite3_malloc((int)len);
+  if( !zeros ) return -1;
+  memset(zeros, 0, len);
+  rc = corrupt_bytes(path, chunkOff + CS_WAL_CHUNK_HDR_SIZE, zeros, len);
+  sqlite3_free(zeros);
+  return rc;
+}
+
+/* Issue #6633: A torn last commit whose sealed root landed on disk while one
+** of its chunk bodies did not must be reclaimed on the next write rather than
+** failing every write forever with SQLITE_BUSY_SNAPSHOT. Mid-stream corruption
+** (confirmed by a later root's durableTo) and genuine peer commits must still
+** never be truncated. */
+static void test_torn_last_commit_intact_root(void){
+  const char *base = DOLTLITE_TEST_TMPDIR "/test_corr_6633_base.db";
+  const char *work = DOLTLITE_TEST_TMPDIR "/test_corr_6633_work.db";
+  sqlite3 *db = 0, *dbR = 0, *dbW = 0;
+  ChunkStore cs;
+  off_t beforeEnd, chunkOff, lastBodyOff;
+  int rc;
+
+  printf("--- Test 34: Torn last commit with intact root recovers on write (#6633) ---\n");
+
+  /* Case 1: Exact #6633 repro (first chunk body of last commit zeroed,
+  ** sealed root intact at EOF, no clean-close marker). */
+  dlTestRemoveDb(base);
+  dlTestRemoveDb(work);
+  check("t6633_c1_open", sqlite3_open(base, &db)==SQLITE_OK);
+  check("t6633_c1_init", dlExecSqlQuiet(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+    "INSERT INTO t VALUES (1, hex(randomblob(2000)));")==SQLITE_OK);
+  beforeEnd = last_wal_root_end(base);
+  check("t6633_c1_before_end", beforeEnd > MANIFEST_SIZE);
+  check("t6633_c1_commit2", dlExecSqlQuiet(db,
+    "INSERT INTO t VALUES (2, hex(randomblob(2000)));")==SQLITE_OK);
+  /* Snapshot BEFORE sqlite3_close so no clean-close marker confirms commit 2. */
+  check("t6633_c1_copy", copy_file(base, work)==0);
+  sqlite3_close(db);
+  db = 0;
+  check("t6633_c1_zero_chunk", zero_chunk_body_at(work, beforeEnd)==0);
+
+  /* Round 1: read sees row 1, integrity_check is ok, write succeeds. */
+  check("t6633_c1_reopen1", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c1_read1",
+        strcmp(dlQueryScalarText(db, "SELECT group_concat(id, ',') FROM t"), "1")==0);
+  check("t6633_c1_ic1",
+        strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("t6633_c1_write1",
+        dlExecSqlQuiet(db, "INSERT INTO t VALUES (3, 'x');")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Round 2: reopen sees [1, 3] and integrity_check is ok. */
+  check("t6633_c1_reopen2", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c1_read2",
+        strcmp(dlQueryScalarText(db,
+          "SELECT group_concat(id, ',') FROM (SELECT id FROM t ORDER BY id)"),
+          "1,3")==0);
+  check("t6633_c1_ic2",
+        strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Case 2: Large (>64KB) torn last commit + corrupting the LAST chunk body
+  ** (1-byte flip rather than zeroing) exercises streaming body BLAKE3 verify. */
+  dlTestRemoveDb(base);
+  dlTestRemoveDb(work);
+  check("t6633_c2_open", sqlite3_open(base, &db)==SQLITE_OK);
+  check("t6633_c2_init", dlExecSqlQuiet(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);"
+    "INSERT INTO t VALUES (1, randomblob(1024));")==SQLITE_OK);
+  beforeEnd = last_wal_root_end(base);
+  check("t6633_c2_commit2", dlExecSqlQuiet(db,
+    "INSERT INTO t VALUES (2, randomblob(70000));")==SQLITE_OK);
+  check("t6633_c2_copy", copy_file(base, work)==0);
+  sqlite3_close(db);
+  db = 0;
+  lastBodyOff = last_wal_chunk_body_offset(work);
+  check("t6633_c2_last_chunk", lastBodyOff > beforeEnd);
+  {
+    unsigned char b = 0;
+    check("t6633_c2_read_b", read_bytes(work, lastBodyOff, &b, 1)==0);
+    b ^= 0xff;
+    check("t6633_c2_flip_b", corrupt_bytes(work, lastBodyOff, &b, 1)==0);
+  }
+  check("t6633_c2_reopen", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c2_read1",
+        strcmp(dlQueryScalarText(db, "SELECT count(*) FROM t"), "1")==0);
+  check("t6633_c2_write",
+        dlExecSqlQuiet(db, "INSERT INTO t VALUES (3, zeroblob(64));")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  check("t6633_c2_verify", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c2_rows",
+        strcmp(dlQueryScalarText(db,
+          "SELECT group_concat(id, ',') FROM (SELECT id FROM t ORDER BY id)"),
+          "1,3")==0);
+  check("t6633_c2_ic",
+        strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Case 3: Concurrent reader holds SHARED while writer starts a write/ref op
+  ** on a DB with a torn last commit (exercises csReadDiskRefsHash). */
+  dlTestRemoveDb(base);
+  dlTestRemoveDb(work);
+  check("t6633_c3_open", sqlite3_open(base, &db)==SQLITE_OK);
+  check("t6633_c3_init", dlExecSqlQuiet(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+    "INSERT INTO t VALUES (1, hex(randomblob(2000)));")==SQLITE_OK);
+  beforeEnd = last_wal_root_end(base);
+  check("t6633_c3_commit2", dlExecSqlQuiet(db,
+    "INSERT INTO t VALUES (2, hex(randomblob(2000)));")==SQLITE_OK);
+  check("t6633_c3_copy", copy_file(base, work)==0);
+  sqlite3_close(db);
+  db = 0;
+  check("t6633_c3_zero_chunk", zero_chunk_body_at(work, beforeEnd)==0);
+
+  check("t6633_c3_open_r", sqlite3_open(work, &dbR)==SQLITE_OK);
+  check("t6633_c3_r_hold", dlExecSqlQuiet(dbR, "BEGIN; SELECT count(*) FROM t;")==SQLITE_OK);
+  check("t6633_c3_open_w", sqlite3_open(work, &dbW)==SQLITE_OK);
+  /* Ref command while reader holds SHARED must not see SQLITE_BUSY_SNAPSHOT
+  ** from torn root; it gets SQLITE_BUSY (blocked on reader) until reader ends. */
+  rc = dlExecSqlQuiet(dbW, "SELECT dolt_branch('b1');");
+  check("t6633_c3_not_busy_snapshot", rc!=SQLITE_BUSY_SNAPSHOT);
+  check("t6633_c3_r_release", dlExecSqlQuiet(dbR, "COMMIT;")==SQLITE_OK);
+  sqlite3_close(dbR);
+  dbR = 0;
+  check("t6633_c3_branch_after_r",
+        dlExecSqlQuiet(dbW, "SELECT dolt_branch('b2');")==SQLITE_OK);
+  check("t6633_c3_write_after_r",
+        dlExecSqlQuiet(dbW, "INSERT INTO t VALUES (3, 'after_reader');")==SQLITE_OK);
+  sqlite3_close(dbW);
+  dbW = 0;
+  check("t6633_c3_verify", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c3_rows",
+        strcmp(dlQueryScalarText(db,
+          "SELECT group_concat(id, ',') FROM (SELECT id FROM t ORDER BY id)"),
+          "1,3")==0);
+  check("t6633_c3_ic",
+        strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Case 4: Compacted store (nWalData == 0) + torn first WAL commit. */
+  dlTestRemoveDb(base);
+  dlTestRemoveDb(work);
+  check("t6633_c4_open", sqlite3_open(base, &db)==SQLITE_OK);
+  check("t6633_c4_init", dlExecSqlQuiet(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+    "INSERT INTO t VALUES (1, hex(randomblob(2000)));"
+    "SELECT dolt_gc();")==SQLITE_OK);
+  beforeEnd = file_size(base);
+  check("t6633_c4_empty_wal",
+        read_i64_le_at(base, CS_MANIFEST_WAL_OFFSET_OFF)==beforeEnd);
+  check("t6633_c4_commit2", dlExecSqlQuiet(db,
+    "INSERT INTO t VALUES (2, hex(randomblob(2000)));")==SQLITE_OK);
+  check("t6633_c4_copy", copy_file(base, work)==0);
+  sqlite3_close(db);
+  db = 0;
+  check("t6633_c4_zero_chunk", zero_chunk_body_at(work, beforeEnd)==0);
+  check("t6633_c4_reopen", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c4_read1",
+        strcmp(dlQueryScalarText(db, "SELECT count(*) FROM t"), "1")==0);
+  check("t6633_c4_write",
+        dlExecSqlQuiet(db, "INSERT INTO t VALUES (3, 'post_gc_torn');")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  check("t6633_c4_verify", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c4_rows",
+        strcmp(dlQueryScalarText(db,
+          "SELECT group_concat(id, ',') FROM (SELECT id FROM t ORDER BY id)"),
+          "1,3")==0);
+  check("t6633_c4_ic",
+        strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Case 5: Torn last commit AFTER a V3 WAL checkpoint rolls back cleanly on
+  ** open (iTrustedBodyEnd verifies the unconfirmed final batch) and allows
+  ** subsequent writes. */
+  dlTestRemoveDb(base);
+  dlTestRemoveDb(work);
+  check("t6633_c5_open", sqlite3_open(base, &db)==SQLITE_OK);
+  check("t6633_c5_seed", dlExecSqlQuiet(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+    "INSERT INTO t VALUES (1, hex(randomblob(2000)));"
+    "SELECT dolt_commit('-Am', 'seed');")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), base,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("t6633_c5_cs_open", rc==SQLITE_OK);
+  if( rc==SQLITE_OK ){
+    int wroteCp = 0;
+    rc = csWriteWalCheckpoint(&cs, 1, &wroteCp);
+    check("t6633_c5_cp", rc==SQLITE_OK && wroteCp);
+    chunkStoreClose(&cs);
+  }
+  check("t6633_c5_open_post", sqlite3_open(base, &db)==SQLITE_OK);
+  check("t6633_c5_post1", dlExecSqlQuiet(db,
+    "INSERT INTO t VALUES (2, hex(randomblob(2000)));")==SQLITE_OK);
+  beforeEnd = last_wal_root_end(base);
+  check("t6633_c5_post2", dlExecSqlQuiet(db,
+    "INSERT INTO t VALUES (3, hex(randomblob(2000)));")==SQLITE_OK);
+  check("t6633_c5_copy", copy_file(base, work)==0);
+  sqlite3_close(db);
+  db = 0;
+  check("t6633_c5_zero_chunk", zero_chunk_body_at(work, beforeEnd)==0);
+  check("t6633_c5_reopen", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c5_read",
+        strcmp(dlQueryScalarText(db,
+          "SELECT group_concat(id, ',') FROM (SELECT id FROM t ORDER BY id)"),
+          "1,2")==0);
+  check("t6633_c5_ic1",
+        strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  check("t6633_c5_write",
+        dlExecSqlQuiet(db, "INSERT INTO t VALUES (4, 'after_cp');")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  check("t6633_c5_verify", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c5_rows",
+        strcmp(dlQueryScalarText(db,
+          "SELECT group_concat(id, ',') FROM (SELECT id FROM t ORDER BY id)"),
+          "1,2,4")==0);
+  check("t6633_c5_ic2",
+        strcmp(dlQueryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Case 6: Safety — mid-stream corruption (commit 2 damaged, commit 3
+  ** follows with durableTo > commit 2) past a stale handle's iFileSize MUST
+  ** NOT truncate commit 3; returns SQLITE_CORRUPT and leaves file intact
+  ** both when pinned (csTruncateUnsealedTail path) and unpinned (reload path). */
+  dlTestRemoveDb(work);
+  check("t6633_c6_open", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c6_c1", dlExecSqlQuiet(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+    "INSERT INTO t VALUES (1, hex(randomblob(2000)));")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), work,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("t6633_c6_stale_open", rc==SQLITE_OK);
+  chunkOff = (off_t)cs.file.iFileSize;
+  check("t6633_c6_peer_open", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c6_c2_c3", dlExecSqlQuiet(db,
+    "INSERT INTO t VALUES (2, hex(randomblob(2000)));"
+    "INSERT INTO t VALUES (3, hex(randomblob(2000)));")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  check("t6633_c6_corrupt_c2", zero_chunk_body_at(work, chunkOff)==0);
+  {
+    off_t damagedSz = file_size(work);
+    ProllyHash dummyHash;
+    cs.snapshotPinned = 1;
+    check("t6633_c6_put",
+          chunkStorePut(&cs, (const u8*)"stale_write", 11, &dummyHash)==SQLITE_OK);
+    rc = chunkStoreCommit(&cs);
+    check("t6633_c6_pinned_rejects_corrupt", rc==SQLITE_CORRUPT);
+    check("t6633_c6_pinned_not_truncated", file_size(work)==damagedSz);
+    cs.snapshotPinned = 0;
+    rc = chunkStoreCommit(&cs);
+    check("t6633_c6_unpinned_rejects_corrupt", rc==SQLITE_CORRUPT);
+    check("t6633_c6_unpinned_not_truncated", file_size(work)==damagedSz);
+  }
+  chunkStoreClose(&cs);
+
+  /* Case 7: Safety — genuine intact peer commit past a pinned stale handle's
+  ** iFileSize MUST still return SQLITE_BUSY_SNAPSHOT and never truncate. */
+  dlTestRemoveDb(work);
+  check("t6633_c7_open", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c7_c1", dlExecSqlQuiet(db,
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v);"
+    "INSERT INTO t VALUES (1, hex(randomblob(2000)));")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), work,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  check("t6633_c7_stale_open", rc==SQLITE_OK);
+  check("t6633_c7_peer_open", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c7_c2", dlExecSqlQuiet(db,
+    "INSERT INTO t VALUES (2, hex(randomblob(2000)));")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+  {
+    off_t peerSz = file_size(work);
+    ProllyHash dummyHash;
+    cs.snapshotPinned = 1;
+    check("t6633_c7_put",
+          chunkStorePut(&cs, (const u8*)"stale_write", 11, &dummyHash)==SQLITE_OK);
+    rc = chunkStoreCommit(&cs);
+    check("t6633_c7_busy_snapshot", rc==SQLITE_BUSY_SNAPSHOT);
+    check("t6633_c7_not_truncated", file_size(work)==peerSz);
+  }
+  chunkStoreClose(&cs);
+  check("t6633_c7_verify", sqlite3_open(work, &db)==SQLITE_OK);
+  check("t6633_c7_rows",
+        strcmp(dlQueryScalarText(db,
+          "SELECT group_concat(id, ',') FROM (SELECT id FROM t ORDER BY id)"),
+          "1,2")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  dlTestRemoveDb(base);
+  dlTestRemoveDb(work);
+}
+
 int main(void){
   printf("=== DoltLite Corruption Detection Tests ===\n\n");
 
@@ -2960,6 +3283,7 @@ int main(void){
   test_wal_checkpoint_verified_root_replay();
   test_explicit_txn_deferred_verify();
   test_corrupt_empty_index_key_no_overread();
+  test_torn_last_commit_intact_root();
 
   return dlTestSummary();
 }

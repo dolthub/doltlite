@@ -105,6 +105,11 @@ int csTailHasSealedRoot(ChunkStore *cs, i64 iFrom, i64 physSize,
 int csTruncateUnsealedTail(ChunkStore *cs, i64 iLogicalEnd, i64 iPhysSize,
                            int bNeedLock);
 int csTailIsZero(ChunkStore *cs, i64 iFrom, i64 iEnd, int *pZero);
+#define CS_DAMAGE_TORN      0
+#define CS_DAMAGE_MIDSTREAM 1
+#define CS_DAMAGE_RESUME    2
+int csWalClassifyDamage(ChunkStore *cs, i64 damageAbs, i64 iEnd,
+                        int *pAction, i64 *pResumeAbs);
 #define CS_NOLOCK_READ_RETRIES 5
 int csContentFileSize(ChunkStore *cs, i64 *pSize);
 void csAdoptPeerCloseMarker(ChunkStore *cs);

@@ -1145,10 +1145,10 @@ static int csCommitWithBusyHandler(
     }
     acquiredLock = 1;
   }
-  if( cs->movedReadOnly
+  if( cs->corruptMidStream || cs->movedReadOnly
    || (!cs->isBuffer && !acquiredLock && csFileStateNoFault(cs, &knownPhysSize)) ){
     if( acquiredLock ) chunkStoreUnlock(cs);
-    return SQLITE_READONLY;
+    return cs->corruptMidStream ? SQLITE_CORRUPT : SQLITE_READONLY;
   }
   if( cs->file.pFile
    && cs->staging.nPending==0 && cs->staging.nRecentUncommitted==0
