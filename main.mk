@@ -3052,6 +3052,7 @@ DOLTLITE_C_TESTS = \
 	sortkey_test$(T.exe) \
 	oom_dolt_fault_test$(T.exe) \
 	crash_recovery_test$(T.exe) \
+	power_loss_test$(T.exe) \
 	concurrent_branch_test$(T.exe) \
 	concurrent_refs_merge_test$(T.exe) \
 	doltlite_stmt_cache_test$(T.exe) \

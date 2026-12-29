@@ -86,7 +86,7 @@ int main(void){
   gFailRename = 1;
   retainTmp = 1;
   replaced = 1;
-  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp, &replaced);
+  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, 0, &retainTmp, &replaced);
   if( rc==SQLITE_OK || retainTmp || replaced || !fileEquals(zTmp, "new database")
    || !fileEquals(zDest, "old database") ) return fail("rename failure");
 
@@ -94,14 +94,14 @@ int main(void){
   gFailFsync = 1;
   retainTmp = 1;
   replaced = 0;
-  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp, &replaced);
+  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, 0, &retainTmp, &replaced);
   if( rc==SQLITE_OK || retainTmp || !replaced || fileExists(zTmp)
    || !fileEquals(zDest, "new database") ) return fail("sync failure");
 
   if( resetFiles(zTmp, zDest) ) return fail("success setup");
   retainTmp = 1;
   replaced = 0;
-  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, &retainTmp, &replaced);
+  rc = sqlite3OsReplaceFile(pVfs, zTmp, zDest, 0, &retainTmp, &replaced);
   if( rc!=SQLITE_OK || retainTmp || !replaced || fileExists(zTmp)
    || !fileEquals(zDest, "new database") ) return fail("success");
 

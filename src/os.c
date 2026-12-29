@@ -266,16 +266,18 @@ int sqlite3OsReplaceFile(
   sqlite3_vfs *pVfs,
   const char *zTmp,
   const char *zDest,
+  int fullFsync,
   int *pRetainTmp,
   int *pReplaced
 ){
 #if SQLITE_OS_WIN \
  || (SQLITE_OS_UNIX && !defined(SQLITE_WASM) && !defined(__EMSCRIPTEN__))
-  return sqlite3OsReplaceFileNative(pVfs, zTmp, zDest, pRetainTmp, pReplaced);
+  return sqlite3OsReplaceFileNative(pVfs, zTmp, zDest, fullFsync, pRetainTmp, pReplaced);
 #elif defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
   UNUSED_PARAMETER(pVfs);
   UNUSED_PARAMETER(zTmp);
   UNUSED_PARAMETER(zDest);
+  UNUSED_PARAMETER(fullFsync);
   *pRetainTmp = 0;
   *pReplaced = 0;
   return SQLITE_NOTFOUND;
@@ -317,7 +319,7 @@ int sqlite3OsReplaceFile(
     rc = sqlite3OsTruncate(pOut, nByte);
   }
   if( rc==SQLITE_OK ){
-    rc = sqlite3OsSync(pOut, SQLITE_SYNC_NORMAL);
+    rc = sqlite3OsSync(pOut, fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
   }
 
 wasm_replace_done:
