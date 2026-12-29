@@ -982,17 +982,20 @@ typedef struct HistoricalPrefixDesc HistoricalPrefixDesc;
 struct HistoricalPrefixDesc {
   const char *zPrefix;
   int nPrefix;
+  int bRequireSuffix;
   const sqlite3_module *pModule;
   const sqlite3_module *(*xModule)(void);
 };
 
+/* dolt_at_ allows an empty suffix because SQLite permits CREATE TABLE ""(...)
+** and dolt_dump queries main."dolt_at_"(ref) for empty-name tables. */
 static const HistoricalPrefixDesc aHistoricalPrefixes[] = {
-  { "dolt_at_",                    8, &atModule, 0 },
-  { "dolt_diff_",                 10, 0, doltliteDiffTableModule },
-  { "dolt_history_",              13, 0, doltliteHistoryTableModule },
-  { "dolt_workspace_",            15, 0, doltliteWorkspaceTableModule },
-  { "dolt_blame_",                11, 0, doltliteBlameTableModule },
-  { "dolt_constraint_violations_",27, 0, doltliteConstraintViolationTableModule },
+  { "dolt_at_",                    8, 0, &atModule, 0 },
+  { "dolt_diff_",                 10, 1, 0, doltliteDiffTableModule },
+  { "dolt_history_",              13, 1, 0, doltliteHistoryTableModule },
+  { "dolt_workspace_",            15, 1, 0, doltliteWorkspaceTableModule },
+  { "dolt_blame_",                11, 1, 0, doltliteBlameTableModule },
+  { "dolt_constraint_violations_",27, 1, 0, doltliteConstraintViolationTableModule },
 };
 
 Module *doltliteHistoricalModuleRegister(sqlite3 *db, const char *zName){
@@ -1004,7 +1007,7 @@ Module *doltliteHistoricalModuleRegister(sqlite3 *db, const char *zName){
   for(i=0; i<ArraySize(aHistoricalPrefixes); i++){
     const HistoricalPrefixDesc *p = &aHistoricalPrefixes[i];
     if( sqlite3_strnicmp(zName, p->zPrefix, p->nPrefix)==0
-     && zName[p->nPrefix]!=0 ){
+     && (!p->bRequireSuffix || zName[p->nPrefix]!=0) ){
       const sqlite3_module *pMod = p->pModule ? p->pModule : p->xModule();
       rc = atRegisterModule(db, p->zPrefix, zName + p->nPrefix, pMod);
       if( rc!=SQLITE_OK ){

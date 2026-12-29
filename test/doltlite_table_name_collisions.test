@@ -632,12 +632,12 @@ do_catchsql_test dynamic-stale-cv-gone-after-drop {
   SELECT count(*) FROM dolt_constraint_violations_t
 } {1 {no such table: dolt_constraint_violations_t}}
 
-do_catchsql_test empty-suffix-dolt-at-rejected {
-  SELECT * FROM dolt_at_
-} {1 {no such table: dolt_at_}}
-
-do_execsql_test empty-suffix-dolt-at-no-ghost-module {
-  SELECT count(*) FROM pragma_module_list WHERE lower(name) = 'dolt_at_';
-} {0}
+# SQLite permits CREATE TABLE ""(...) and dolt_dump queries dolt_at_ for it.
+do_execsql_test empty-name-table-dolt-at {
+  CREATE TABLE ""(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO "" VALUES (1, 'empty_name_ok');
+  SELECT length(dolt_commit('-Am', 'empty_name')) = 40;
+  SELECT v FROM "dolt_at_"('HEAD') WHERE id = 1;
+} {1 empty_name_ok}
 
 finish_test
