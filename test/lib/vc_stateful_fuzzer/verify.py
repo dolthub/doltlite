@@ -15,10 +15,11 @@ from .runner import (
     run_script,
     run_sql,
     schema_objects,
+    sql_ident,
     sql_quote,
     status_counts,
 )
-from .schema import GENERATED_CHECKS, SHAPE_TABLES
+from .schema import ADVERSARIAL_TABLE_NAMES_LOWER, GENERATED_CHECKS, SHAPE_TABLES
 
 
 def assert_rows(doltlite, db_path, branch, model):
@@ -447,6 +448,63 @@ def assert_triggers_fire(doltlite, db_path, branch):
         )
 
 
+def assert_dynamic_vtabs(doltlite, db_path, branch, rng):
+    """Exercise dolt_* built-ins and per-table dynamic vtabs alongside colliding
+    user table names in a single connection (regression probe for #6631 class)."""
+    schema = query_schema(doltlite, db_path, branch)
+    adv_tables = [
+        line.split("|", 2)[1]
+        for line in schema
+        if line.startswith("table|")
+        and line.split("|", 2)[1].lower() in ADVERSARIAL_TABLE_NAMES_LOWER
+    ]
+    if not adv_tables:
+        return
+    sample = list(adv_tables)
+    rng.shuffle(sample)
+    sample = sample[:3]
+    lines = [
+        ".mode list",
+        ".separator |",
+        "SELECT 'BUILTIN_STAT|' || count(*) FROM dolt_diff_stat('HEAD', 'WORKING');",
+        "SELECT 'BUILTIN_SUMM|' || count(*) FROM dolt_diff_summary('HEAD', 'WORKING');",
+        "SELECT 'BUILTIN_LOG|' || count(*) FROM dolt_log;",
+        "SELECT 'BUILTIN_STATUS|' || count(*) FROM dolt_status;",
+        "SELECT 'BUILTIN_CF|' || count(*) FROM dolt_conflicts;",
+        "SELECT 'BUILTIN_SCF|' || count(*) FROM dolt_schema_conflicts;",
+        "SELECT 'BUILTIN_ENG|' || count(*) FROM dolt_engine_stats;",
+    ]
+    for tbl in sample:
+        lines.append("SELECT count(*) FROM %s;" % sql_ident("dolt_diff_" + tbl))
+        lines.append("SELECT count(*) FROM %s;" % sql_ident("dolt_history_" + tbl))
+        lines.append("SELECT count(*) FROM %s('WORKING');" % sql_ident("dolt_at_" + tbl))
+        lines.append("SELECT count(*) FROM %s;" % sql_ident("dolt_workspace_" + tbl))
+        lines.append("SELECT count(*) FROM %s;" % sql_ident("dolt_conflicts_" + tbl))
+        lines.append("SELECT count(*) FROM %s;" % sql_ident("dolt_constraint_violations_" + tbl))
+        low = tbl.lower()
+        if low in ("stat", "summary"):
+            lines.append(
+                "SELECT count(*) FROM dolt_diff_%s('HEAD', 'WORKING') JOIN %s;"
+                % (low, sql_ident("dolt_diff_" + tbl))
+            )
+            lines.append(
+                "SELECT 'MODCNT_%s|' || count(*) FROM pragma_module_list "
+                "WHERE lower(name) = 'dolt_diff_%s';" % (low, low)
+            )
+    out = run_sql(
+        doltlite,
+        db_for_branch(db_path, branch),
+        "\n".join(lines) + "\n",
+        "dynamic_vtabs_%s" % branch,
+        timeout=30,
+    )
+    for line in (out or "").splitlines():
+        if line.startswith("MODCNT_stat|") and line != "MODCNT_stat|1":
+            raise AssertionError("duplicate dolt_diff_stat module on %s: %r" % (branch, line))
+        if line.startswith("MODCNT_summary|") and line != "MODCNT_summary|1":
+            raise AssertionError("duplicate dolt_diff_summary module on %s: %r" % (branch, line))
+
+
 def check_invariants(doltlite, db_path, branches, tags, model, rng):
     for branch in branches:
         assert_rows(doltlite, db_path, branch, model)
@@ -468,6 +526,8 @@ def check_invariants(doltlite, db_path, branches, tags, model, rng):
     assert_related_consistent(doltlite, db_path, branch)
     assert_generated_columns(doltlite, db_path, branch)
     assert_views_query(doltlite, db_path, branch)
+    if rng.randrange(3) == 0:
+        assert_dynamic_vtabs(doltlite, db_path, branch, rng)
     if rng.randrange(6) == 0:
         assert_triggers_fire(doltlite, db_path, branch)
     if rng.randrange(4) == 0:

@@ -21,6 +21,10 @@ def sql_quote(s):
     return "'" + s.replace("'", "''") + "'"
 
 
+def sql_ident(s):
+    return '"' + s.replace('"', '""') + '"'
+
+
 def vec4_literal(rng):
     """4-dim float32 vector hex literal for vec1."""
     vals = [rng.uniform(-2.0, 2.0) for _ in range(4)]
