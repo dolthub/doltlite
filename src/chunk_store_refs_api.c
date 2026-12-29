@@ -68,19 +68,22 @@ int csDiskStateMatchesMemory(ChunkStore *cs){
                 cs->refs.refsHash.data, PROLLY_HASH_SIZE)==0;
 }
 
-/* A peer's records followed by a zero tail: walk the record headers from
-** the logical end to find where its content stops. */
-static int csSkipZeroTail(ChunkStore *cs, i64 *pSize){
+/* Walk any WAL tail appended past this handle's logical end to find the
+** end of the last verified sealed root. Returns 1 if a valid sealed tail
+** end is known (stored in *pSize), 0 if the tail is unverified/corrupt. */
+static int csResolveWalTailEnd(ChunkStore *cs, i64 *pSize){
   i64 iPos = cs->file.iFileSize;
   i64 iEnd = *pSize;
-  u8 bLast = 0;
-  if( cs->wal.iWalOffset<=0 || iPos<=0 || iPos>=iEnd ) return SQLITE_OK;
-  if( sqlite3OsRead(cs->file.pFile, &bLast, 1, iEnd-1)!=SQLITE_OK ){
-    return SQLITE_IOERR;
+  int bHasRoot = 0;
+  i64 iLastRootEnd = 0;
+  if( cs->wal.iWalOffset<=0 || iPos<=0 || iPos>=iEnd ) return 1;
+  if( csWalkWalTail(cs, iPos, iEnd, csClampedSectorSize(cs->file.pFile),
+                    1, 0, &bHasRoot, &iLastRootEnd)!=SQLITE_OK ){
+    return 0;
   }
-  if( bLast ) return SQLITE_OK;
-  return csWalkWalTail(cs, iPos, iEnd, csClampedSectorSize(cs->file.pFile),
-                       1, 0, 0, pSize);
+  if( !bHasRoot && cs->wal.nWalData < (i64)(1 + CHUNK_MANIFEST_SIZE) ) return 0;
+  *pSize = bHasRoot ? iLastRootEnd : cs->wal.iWalOffset + cs->wal.nWalData;
+  return 1;
 }
 
 /* Fresh refs hash from the sealed tail. committedRefsHash is a proxy
@@ -106,7 +109,7 @@ int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut){
   }
   /* Tail from the file, not WAL bookkeeping: a peer may have appended. */
   if( csContentFileSize(cs, &physSize)!=SQLITE_OK ) return 0;
-  if( csSkipZeroTail(cs, &physSize)!=SQLITE_OK ) return 0;
+  if( !csResolveWalTailEnd(cs, &physSize) ) return 0;
   if( physSize < (i64)sizeof(aRoot) ) return 0;
   if( sqlite3OsRead(cs->file.pFile, aRoot, (int)sizeof(aRoot),
                     physSize - (i64)sizeof(aRoot))!=SQLITE_OK ){

@@ -414,6 +414,19 @@ int sqlite3OsOpenMalloc(
 ){
   int rc;
   sqlite3_file *pFile;
+#ifdef DOLTLITE_PROLLY
+  /* A VFS may call sqlite3_uri_boolean() even on plain paths. Keep the
+  ** sqlite3_create_filename() layout with the handle until xClose. */
+  if( zFile && (flags & SQLITE_OPEN_MAIN_DB)!=0 && (flags & SQLITE_OPEN_URI)==0 ){
+    size_t n = strlen(zFile);
+    pFile = (sqlite3_file *)sqlite3MallocZero((u64)pVfs->szOsFile + n + 10);
+    if( pFile ){
+      char *zName = (char*)pFile + pVfs->szOsFile + 4;
+      memcpy(zName, zFile, n);
+      zFile = zName;
+    }
+  }else
+#endif
   pFile = (sqlite3_file *)sqlite3MallocZero(pVfs->szOsFile);
   if( pFile ){
     rc = sqlite3OsOpen(pVfs, zFile, pFile, flags, pOutFlags);

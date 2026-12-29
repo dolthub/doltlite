@@ -641,7 +641,7 @@ SELECT dolt_add('-A');
 SELECT dolt_commit('-m','feat');
 SELECT dolt_checkout('main');
 SELECT dolt_merge('feat');
-" "SELECT sum(n)/count(*) AS a FROM t;"
+" "SELECT sum(n), count(*), sum(n)/count(*) = 25 AS avg_ok FROM t;"
 
 echo "--- conditional UPDATE + cell merge ---"
 

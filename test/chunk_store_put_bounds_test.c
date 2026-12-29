@@ -1277,6 +1277,9 @@ static int spyOpen(
   sqlite3_file *pReal = (sqlite3_file*)sqlite3_malloc(gSpyParentVfs->szOsFile);
   int rc;
   (void)pVfs;
+  if( zName && (flags & SQLITE_OPEN_MAIN_DB) ){
+    check("spy_main_db_filename", sqlite3_filename_database(zName)==zName);
+  }
   memset(sf, 0, sizeof(*sf));
   if( !pReal ) return SQLITE_NOMEM;
   memset(pReal, 0, (size_t)gSpyParentVfs->szOsFile);
@@ -1313,6 +1316,36 @@ static int spySleep(sqlite3_vfs *pVfs, int microseconds){
 static int spyCurrentTime(sqlite3_vfs *pVfs, double *prNow){
   (void)pVfs;
   return gSpyParentVfs->xCurrentTime(gSpyParentVfs, prNow);
+}
+
+static int filenameOpen(
+  sqlite3_vfs *pVfs, sqlite3_filename zName, sqlite3_file *pFile,
+  int flags, int *pOutFlags
+){
+  (void)pVfs; (void)pFile; (void)pOutFlags;
+  check("vfs_filename_database", sqlite3_filename_database(zName)==zName);
+  check("vfs_filename_exclusive",
+        sqlite3_uri_boolean(zName, "exclusive", 0)==((flags & SQLITE_OPEN_URI)!=0));
+  return SQLITE_CANTOPEN;
+}
+
+static void testVfsFilename(void){
+  sqlite3_vfs vfs = *sqlite3_vfs_find(0);
+  sqlite3_file *pFile = 0;
+  const char *azParam[] = {"exclusive", "1"};
+  sqlite3_filename z = sqlite3_create_filename("other.db", "test.db", "",
+                                               1, azParam);
+  int rc;
+  check("vfs_filename_alloc", z!=0);
+  if( !z ) return;
+  vfs.xOpen = filenameOpen;
+  rc = csOpenFile(&vfs, sqlite3_filename_journal(z), &pFile,
+                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB, 0);
+  check("vfs_filename_open", rc==SQLITE_CANTOPEN);
+  rc = csOpenFile(&vfs, z, &pFile,
+                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_URI, 0);
+  check("vfs_filename_uri_open", rc==SQLITE_CANTOPEN);
+  sqlite3_free_filename(z);
 }
 
 static void testNoReadLockPreservedAcrossReload(void){
@@ -4221,6 +4254,7 @@ int main(void){
 #ifndef _WIN32
   testZeroByteHardLinkSmallCommitReadOnly();
 #endif
+  testVfsFilename();
   testNoReadLockPreservedAcrossReload();
   testIdleConnAcrossTwoGcAndAmend();
   testPsowZeroTailSealedRootAndSkipZeroTail();

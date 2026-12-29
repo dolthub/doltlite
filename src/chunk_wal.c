@@ -621,70 +621,6 @@ static int csWalTailIsZero(
   return 1;
 }
 
-#define CS_DAMAGE_TORN      0
-#define CS_DAMAGE_MIDSTREAM 1
-#define CS_DAMAGE_RESUME    2
-
-/* Classify WAL damage: mid-stream, declared gap, or torn tail. */
-static int csWalResolveDamage(
-  ChunkStore *cs,
-  i64 damagePos,
-  i64 walSize,
-  int *pAction,
-  i64 *pResume
-){
-  u8 *buf;
-  int rc = SQLITE_OK;
-  i64 q = damagePos + 1;
-  i64 last = walSize - 5;
-  i64 damageAbs = cs->wal.iWalOffset + damagePos;
-  /* Scan to WAL end: a sealed root past a capped window proves the
-  ** damage was committed; stopping early would rewind it as TORN. */
-  *pAction = CS_DAMAGE_TORN;
-  *pResume = 0;
-  buf = sqlite3_malloc(CS_SCAN_WINDOW);
-  if( !buf ) return SQLITE_NOMEM;
-  while( q <= last ){
-    i64 nAvail = walSize - q;
-    int n = nAvail > (i64)CS_SCAN_WINDOW ? CS_SCAN_WINDOW : (int)nAvail;
-    int i;
-    rc = sqlite3OsRead(cs->file.pFile, buf, n, cs->wal.iWalOffset + q);
-    if( rc != SQLITE_OK ) goto damage_done;
-    for(i=0; i+5<=n && q+i<=last; i++){
-      if( buf[i]==CS_WAL_TAG_ROOT && CS_READ_U32(buf+i+1)==CHUNK_STORE_MAGIC ){
-        u8 aRoot[1 + CHUNK_MANIFEST_SIZE];
-        i64 cand = q + i;
-        if( cand + 1 + CHUNK_MANIFEST_SIZE > walSize ) continue;
-        aRoot[0] = CS_WAL_TAG_ROOT;
-        rc = sqlite3OsRead(cs->file.pFile, aRoot + 1, CHUNK_MANIFEST_SIZE,
-                           cs->wal.iWalOffset + cand + 1);
-        if( rc != SQLITE_OK ) goto damage_done;
-        if( csWalRootRecordValid(cs, aRoot, cs->wal.iWalOffset + cand, 1) ){
-          const u8 *m = aRoot + 1;
-          i64 durableTo = CS_READ_I64(m + CS_MANIFEST_DURABLE_TO_OFF);
-          i64 batchStart = CS_READ_I64(m + CS_MANIFEST_BATCH_START_OFF);
-          if( durableTo > damageAbs ){
-            cs->wal.recoveredMidStream = 1;
-            *pAction = CS_DAMAGE_MIDSTREAM;
-            goto damage_done;
-          }
-          if( batchStart > damageAbs ){
-            *pAction = CS_DAMAGE_RESUME;
-            *pResume = batchStart - cs->wal.iWalOffset;
-            goto damage_done;
-          }
-        }
-      }
-    }
-    if( (i64)n >= nAvail ) break;
-    q += n - 4;
-  }
-
-damage_done:
-  sqlite3_free(buf);
-  return rc;
-}
-
 typedef struct CsWalReplayCursor CsWalReplayCursor;
 struct CsWalReplayCursor {
   i64 pos;
@@ -734,7 +670,8 @@ static int csWalBufSpan(
 static int csWalReplayChunkRecord(
   ChunkStore *cs, const u8 *aPrefix, int havePrefix,
   i64 recPos, i64 walSize, i64 iLimit, int bTailMode,
-  i64 iTrustedRootOff, CsWalReadBuf *pR, i64 *pPos, int *pbDamage
+  i64 iTrustedRootOff, i64 iTrustedBodyEnd,
+  CsWalReadBuf *pR, i64 *pPos, int *pbDamage
 ){
   ProllyHash hash, bodyHash;
   u32 len;
@@ -762,10 +699,11 @@ static int csWalReplayChunkRecord(
   }
 
   /* When replaying committed batches before a verified post-checkpoint tail
-  ** root, skip body BLAKE3 here (csGet still verifies every chunk on read)
-  ** and fall back to strict replay if framing fails to land on that root. */
+  ** root, skip body BLAKE3 for already-durable batches (< iTrustedBodyEnd)
+  ** while still hashing the final unconfirmed batch so a torn last commit
+  ** (intact root, missing chunk body) rolls back cleanly on open. */
   bSkipBodyHash = iTrustedRootOff > 0
-               && cs->wal.iWalOffset + recPos < iTrustedRootOff;
+               && cs->wal.iWalOffset + recPos < iTrustedBodyEnd;
   if( bSkipBodyHash ){
     if( cs->wal.iWalOffset + pos + (i64)len > iTrustedRootOff ){
       *pbDamage = 1;
@@ -997,7 +935,7 @@ static int csWalReplayFinalizeRefs(
 
 static int csReplayWalFrom(
   ChunkStore *cs, i64 iStart, i64 iSkipStart, i64 iSkipEnd,
-  int bTailMode, i64 iEnd, i64 iTrustedRootOff
+  int bTailMode, i64 iEnd, i64 iTrustedRootOff, i64 iTrustedBodyEnd
 ){
   i64 walSize, iFileSizeBefore, resumePos = 0;
   ChunkStoreReplayState saved;
@@ -1100,7 +1038,7 @@ static int csReplayWalFrom(
       if( tag == CS_WAL_TAG_CHUNK ){
         rc = csWalReplayChunkRecord(cs, pPrefix, havePrefix, recPos, walSize,
                                     iLimit, bTailMode, iTrustedRootOff,
-                                    &rb, &cur.pos, &bDamage);
+                                    iTrustedBodyEnd, &rb, &cur.pos, &bDamage);
         if( rc != SQLITE_OK ) goto replay_error;
         if( bDamage ) goto wal_damage;
       } else if( tag == CS_WAL_TAG_ROOT ){
@@ -1134,10 +1072,14 @@ static int csReplayWalFrom(
 
     wal_damage:
       if( iTrustedRootOff > 0 && !bTrustedRootSeen ) goto replay_retry_strict;
-      rc = csWalResolveDamage(cs, recPos, walSize, &damageAction, &resumePos);
+      rc = csWalClassifyDamage(cs, cs->wal.iWalOffset + recPos,
+                               cs->wal.iWalOffset + walSize,
+                               &damageAction, &resumePos);
       if( rc != SQLITE_OK ) goto replay_error;
-      if( damageAction==CS_DAMAGE_RESUME ){
-        cur.pos = resumePos;
+      if( damageAction==CS_DAMAGE_MIDSTREAM ){
+        cs->wal.recoveredMidStream = 1;
+      }else if( damageAction==CS_DAMAGE_RESUME ){
+        cur.pos = resumePos - cs->wal.iWalOffset;
         continue;
       }
       /* Without an indexed base, damaged WAL start is not an empty store. */
@@ -1184,7 +1126,7 @@ static int csReplayWalFrom(
 replay_retry_strict:
   csRollbackReplayState(cs, &saved, nPendingBefore);
   sqlite3_free(chunkBuf);
-  return csReplayWalFrom(cs, iStart, iSkipStart, iSkipEnd, bTailMode, iEnd, 0);
+  return csReplayWalFrom(cs, iStart, iSkipStart, iSkipEnd, bTailMode, iEnd, 0, 0);
 
 replay_error:
   csRollbackReplayState(cs, &saved, nPendingBefore);
@@ -1195,7 +1137,7 @@ replay_error:
 /* Ingest records appended after iStart into the live store. The caller
 ** proved the prefix below iStart is the content it already holds. */
 int csReplayWalTail(ChunkStore *cs, i64 iStart){
-  return csReplayWalFrom(cs, iStart, 0, 0, 1, -1, 0);
+  return csReplayWalFrom(cs, iStart, 0, 0, 1, -1, 0, 0);
 }
 
 /* Verify that the file prefix up to cs->file.iFileSize still ends with
@@ -1306,7 +1248,7 @@ int csReplayWalSkipping(ChunkStore *cs, i64 iSkipStart, i64 iSkipEnd, i64 iEnd){
    || (iSkipStart>0 && (iSkipStart<cs->wal.iWalOffset || iSkipEnd<=iSkipStart)) ){
     return SQLITE_CORRUPT;
   }
-  return csReplayWalFrom(cs, cs->wal.iWalOffset, iSkipStart, iSkipEnd, 0, iEnd, 0);
+  return csReplayWalFrom(cs, cs->wal.iWalOffset, iSkipStart, iSkipEnd, 0, iEnd, 0, 0);
 }
 
 static int csBufAnyNonZero(const u8 *aBuf, int n){
@@ -1485,7 +1427,7 @@ static int csReadCheckpointDir(
 }
 
 static int csInstallWalCheckpointAndReplay(
-  ChunkStore *cs, const u8 *aRoot, i64 iRoot, i64 iTail,
+  ChunkStore *cs, const u8 *aRoot, i64 iRoot, i64 iTail, i64 iTailBodyEnd,
   const WalState *pStamp, i64 iEnd, int *pLoaded
 ){
   int rc;
@@ -1493,7 +1435,7 @@ static int csInstallWalCheckpointAndReplay(
   memcpy(cs->refs.refsHash.data, aRoot+1+CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
   walStateCopyCheckpoint(&cs->wal, pStamp);
   cs->wal.nWalData = iRoot + 1 + CHUNK_MANIFEST_SIZE - cs->wal.iWalOffset;
-  rc = csReplayWalFrom(cs, pStamp->iCheckpointReplay, 0, 0, 0, iEnd, iTail);
+  rc = csReplayWalFrom(cs, pStamp->iCheckpointReplay, 0, 0, 0, iEnd, iTail, iTailBodyEnd);
   if( rc!=SQLITE_OK ) return rc;
   *pLoaded = 1;
   return SQLITE_OK;
@@ -1501,7 +1443,8 @@ static int csInstallWalCheckpointAndReplay(
 
 static int csTryLoadTreeWalCheckpoint(
   ChunkStore *cs, const u8 *aHeader, const u8 *aRoot, i64 iRoot, i64 iTail,
-  WalState *pStamp, i64 iEnd, int *pLoaded, i64 *pSkipStart, i64 *pSkipEnd
+  i64 iTailBodyEnd, WalState *pStamp, i64 iEnd, int *pLoaded,
+  i64 *pSkipStart, i64 *pSkipEnd
 ){
   ChunkIndexRun aRun[CS_INDEX_MAX_RUNS];
   int nRun = 0, i, savedNChunks, savedCorruptMidStream, rc;
@@ -1532,7 +1475,8 @@ static int csTryLoadTreeWalCheckpoint(
   cs->index.lazy.active = 1;
   pStamp->nCheckpointRun = nRun;
   memcpy(pStamp->aCheckpointRun, aRun, nRun*sizeof(aRun[0]));
-  rc = csInstallWalCheckpointAndReplay(cs, aRoot, iRoot, iTail, pStamp, iEnd, pLoaded);
+  rc = csInstallWalCheckpointAndReplay(cs, aRoot, iRoot, iTail, iTailBodyEnd,
+                                       pStamp, iEnd, pLoaded);
   if( rc!=SQLITE_OK ){
     csIndexCacheFree(cs);
     memset(&cs->index.lazy, 0, sizeof(cs->index.lazy));
@@ -1627,10 +1571,13 @@ int csTryLoadWalCheckpoint(
     i64 iTailEnd = MAX(iTail + (i64)sizeof(aTail), stamp.iCheckpointReplay);
     if( iTailEnd <= nFile ) iReplayEnd = iTailEnd;
   }
-  rc = csTryLoadTreeWalCheckpoint(cs, aHeader, aRoot, iRoot, iTail, &stamp,
-                                  iReplayEnd, pLoaded, pSkipStart, pSkipEnd);
+  rc = csTryLoadTreeWalCheckpoint(cs, aHeader, aRoot, iRoot, iTail,
+      MIN(iTail, CS_READ_I64(aTail+1+CS_MANIFEST_DURABLE_TO_OFF)), &stamp,
+      iReplayEnd, pLoaded, pSkipStart, pSkipEnd);
 #if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
   if( rc==SQLITE_OK && *pLoaded && bHaveIdent && ident.bHasLivePeer
+   && !cs->wal.recoveredMidStream
+   && cs->wal.iWalOffset + cs->wal.nWalData == iTail + (i64)sizeof(aTail)
    && (iEnd<0 || iEnd==ident.fileSize) ){
     csTailCachePublish(cs, &ident, iTail, aTail);
   }

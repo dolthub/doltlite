@@ -560,65 +560,55 @@ static void csCommitPublishStaging(
   csMarkRefsCommitted(cs);
 }
 
-static int csCommitAcquirePublishLock(
+int csAcquirePublishLock(
   ChunkStore *cs,
   int (*xBusy)(void*),
   void *pBusyArg
 ){
-  int rc;
-  int publicationRetries = 0;
+  int rc, publicationRetries = 0, haveShared = 0, haveReserved = 0;
 
   rc = sqlite3OsFileControl(cs->file.pFile,
-                            SQLITE_FCNTL_DOLTLITE_FAST_LOCK,
-                            cs->file.pFile);
+                            SQLITE_FCNTL_DOLTLITE_FAST_LOCK, cs->file.pFile);
   if( rc==SQLITE_OK ) return SQLITE_OK;
   if( rc!=SQLITE_BUSY && rc!=SQLITE_NOTFOUND ) return rc;
 
-  rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_SHARED);
-  if( rc==SQLITE_OK ){
-    rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED);
-  }
-  if( rc==SQLITE_OK ){
-    int haveReserved = 1;
-    do {
-      if( !haveReserved ){
-        rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED);
-        if( rc==SQLITE_BUSY ){
-          /* Fall through and wait. Another publisher holds RESERVED. */
-        }else if( rc!=SQLITE_OK ){
-          break;
-        }else{
-          haveReserved = 1;
-        }
-      }
+  do {
+    if( !haveShared ){
+      rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_SHARED);
+      if( rc==SQLITE_OK ) haveShared = 1;
+      else if( rc!=SQLITE_BUSY ) break;
+    }
+    if( haveShared && !haveReserved ){
+      rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_RESERVED);
+      if( rc==SQLITE_OK ) haveReserved = 1;
+      else if( rc!=SQLITE_BUSY ) break;
+    }
+    if( haveReserved ){
+      rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_EXCLUSIVE);
+      if( rc!=SQLITE_BUSY ) break;
+    }
+    publicationRetries++;
+    /* Drop to SHARED during short waits so readers can use the pre-commit
+    ** snapshot. Keep PENDING on long waits to prevent writer starvation. */
+    if( publicationRetries<=8 && haveReserved ) continue;
+    if( publicationRetries<=40 ){
       if( haveReserved ){
-        rc = sqlite3OsLock(cs->file.pFile, SQLITE_LOCK_EXCLUSIVE);
-        if( rc!=SQLITE_BUSY ) break;
-      }
-      publicationRetries++;
-      /* Drop to SHARED during short waits so readers can use the pre-commit
-      ** snapshot. Keep PENDING on long waits to prevent writer starvation. */
-      if( publicationRetries<=8 && haveReserved ) continue;
-      if( publicationRetries<=40 ){
         rc = sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_SHARED);
         if( rc!=SQLITE_OK ) break;
         haveReserved = 0;
-        doltliteTestPause("DOLTLITE_PAUSE_DURING_PUBLISH");
       }
-      if( publicationRetries<=40 ){
-        sqlite3OsSleep(chunkFileGetVfs(&cs->file), 1);
-      }else if( publicationRetries<=140 ){
-        sqlite3_sleep(1);
-      }else if( !xBusy || !xBusy(pBusyArg) ){
-        rc = SQLITE_BUSY;
-        break;
-      }
+      doltliteTestPause("DOLTLITE_PAUSE_DURING_PUBLISH");
+      sqlite3OsSleep(chunkFileGetVfs(&cs->file), 1);
+    }else if( publicationRetries<=140 ){
+      sqlite3_sleep(1);
+    }else if( !xBusy || !xBusy(pBusyArg) ){
       rc = SQLITE_BUSY;
-    }while( rc==SQLITE_BUSY );
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
-  }
+      break;
+    }
+    rc = SQLITE_BUSY;
+  }while( rc==SQLITE_BUSY );
+
+  if( rc!=SQLITE_OK ) sqlite3OsUnlock(cs->file.pFile, SQLITE_LOCK_NONE);
   return rc;
 }
 
@@ -976,7 +966,7 @@ static int csCommitToFile(
   if( rc!=SQLITE_OK ) goto commit_done;
 
   if( !cs->isBuffer ){
-    rc = csCommitAcquirePublishLock(cs, xBusy, pBusyArg);
+    rc = csAcquirePublishLock(cs, xBusy, pBusyArg);
     if( rc!=SQLITE_OK ) goto commit_done;
     publicationLocked = 1;
     pPublicationFile = cs->file.pFile;
@@ -1155,10 +1145,10 @@ static int csCommitWithBusyHandler(
     }
     acquiredLock = 1;
   }
-  if( cs->movedReadOnly
+  if( cs->corruptMidStream || cs->movedReadOnly
    || (!cs->isBuffer && !acquiredLock && csFileStateNoFault(cs, &knownPhysSize)) ){
     if( acquiredLock ) chunkStoreUnlock(cs);
-    return SQLITE_READONLY;
+    return cs->corruptMidStream ? SQLITE_CORRUPT : SQLITE_READONLY;
   }
   if( cs->file.pFile
    && cs->staging.nPending==0 && cs->staging.nRecentUncommitted==0

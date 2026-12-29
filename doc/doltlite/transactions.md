@@ -27,7 +27,11 @@ nothing to commit has also already committed the transaction, as in Dolt;
 only option and author errors are raised before that point.
 
 Rows written before a `dolt_checkout` in the same transaction stay with the
-branch they were written on.
+branch they were written on. If the transaction writes to several branches
+of the same database, a successful `dolt_commit` saves all their working
+sets together. Only the target branch gets a new commit. Use
+[`dolt_commit_all`](dolt_commit.md#dolt_commit_all) to create a commit on
+each branch the transaction wrote to.
 
 ## Conflicts live only inside a transaction
 

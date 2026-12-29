@@ -1,0 +1,405 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+set testprefix doltlite_table_name_collisions
+
+# Comprehensive coverage for user table names that collide with dolt_* system
+# tables, table-valued functions, scalar functions, and dynamic prefixes:
+#   - stat / summary (collide with dolt_diff_stat / dolt_diff_summary, #6631)
+#   - resolve (dolt_conflicts_resolve vtab vs dolt_conflicts_resolve() function)
+#   - suffixes matching every built-in dolt_* table name
+#   - reserved dolt_* DDL guards (CREATE TABLE/VIEW/TEMP/VTAB, ALTER RENAME)
+#   - user-creatable dolt_* tables (dolt_ignore, dolt_docs, dolt_tests,
+#     dolt_nonlocal_tables) and dolt_schemas companion vtabs.
+
+# ---------------------------------------------------------------------------
+# 1. stat and summary: coexistence of TVF and per-table row-diff, views,
+#    joins, case sensitivity, all dolt_*_<t> vtabs, conflicts, and constraint
+#    violations.
+# ---------------------------------------------------------------------------
+foreach {tbl fnCol fnWhere fnAddVal fnModVal} {
+  stat    rows_added table_name    1     0
+  summary diff_type  to_table_name added modified
+} {
+  reset_db
+
+  # Before table exists: bare query requires TVF arguments.
+  do_catchsql_test $tbl-before-bare-needs-refs "SELECT * FROM dolt_diff_$tbl" \
+    [list 1 "dolt_diff_$tbl requires from_ref and to_ref"]
+  do_catchsql_test $tbl-before-empty-parens "SELECT * FROM dolt_diff_${tbl}()" \
+    [list 1 "dolt_diff_$tbl requires from_ref and to_ref"]
+
+  # Create table, insert, query BOTH TVF and bare row-diff on same connection.
+  do_execsql_test $tbl-create-and-insert "
+    CREATE TABLE ${tbl}(id INTEGER PRIMARY KEY, v TEXT, n INT CHECK(n > 0));
+    INSERT INTO ${tbl} VALUES (1, 'one', 10);
+  " {}
+
+  do_execsql_test $tbl-fn-working "
+    SELECT $fnCol FROM dolt_diff_${tbl}('HEAD', 'WORKING')
+     WHERE $fnWhere = '$tbl';
+  " [list $fnAddVal]
+
+  do_execsql_test $tbl-bare-working "
+    SELECT diff_type, to_id, to_v FROM dolt_diff_$tbl;
+  " {added 1 one}
+
+  # Empty parens always mean the TVF, even when the user table exists.
+  do_catchsql_test $tbl-empty-parens-with-table "SELECT * FROM dolt_diff_${tbl}()" \
+    [list 1 "dolt_diff_$tbl requires from_ref and to_ref"]
+
+  # Same-query JOIN of TVF and bare row-diff in both orders.
+  do_execsql_test $tbl-join-fn-first "
+    SELECT f.$fnCol, d.diff_type, d.to_id
+      FROM dolt_diff_${tbl}('HEAD', 'WORKING') f
+      JOIN dolt_diff_$tbl d
+     WHERE f.$fnWhere = '$tbl';
+  " [list $fnAddVal added 1]
+
+  do_execsql_test $tbl-join-tbl-first "
+    SELECT d.diff_type, d.to_v, f.$fnCol
+      FROM dolt_diff_$tbl d
+      JOIN dolt_diff_${tbl}('HEAD', 'WORKING') f
+     WHERE f.$fnWhere = '$tbl';
+  " [list added one $fnAddVal]
+
+  # Views wrapping each variant can also be joined together.
+  do_execsql_test $tbl-views-join "
+    CREATE VIEW v_${tbl}_fn AS
+      SELECT $fnWhere AS tname, $fnCol AS metric
+        FROM dolt_diff_${tbl}('HEAD', 'WORKING');
+    CREATE VIEW v_${tbl}_row AS
+      SELECT diff_type, to_id FROM dolt_diff_$tbl;
+    SELECT f.tname, f.metric, r.diff_type, r.to_id
+      FROM v_${tbl}_fn f JOIN v_${tbl}_row r
+     WHERE f.tname = '$tbl';
+    DROP VIEW v_${tbl}_fn;
+    DROP VIEW v_${tbl}_row;
+  " [list $tbl $fnAddVal added 1]
+
+  # PRAGMA module_list must not expose duplicate/internal companion modules.
+  do_execsql_test $tbl-module-list-unique "
+    SELECT count(*) FROM pragma_module_list WHERE lower(name) = 'dolt_diff_$tbl';
+  " {1}
+
+  # Commit, modify, commit; verify 1-arg range, 2-arg, 3-arg TVF, case-insensitive
+  # bare row-diff, plus dolt_history_, dolt_at_, dolt_blame_, dolt_workspace_.
+  do_execsql_test $tbl-commit-and-modify "
+    SELECT length(dolt_commit('-Am', 'c1')) = 40;
+    UPDATE $tbl SET v = 'two', n = 20 WHERE id = 1;
+    SELECT length(dolt_commit('-Am', 'c2')) = 40;
+  " {1 1}
+
+  set upperTbl [string toupper $tbl]
+  do_execsql_test $tbl-case-insensitive-bare "
+    SELECT diff_type, from_v, to_v FROM dolt_diff_$upperTbl WHERE diff_type = 'modified';
+  " {modified one two}
+
+  do_execsql_test $tbl-tvf-range-1arg "
+    SELECT count(*) FROM dolt_diff_${tbl}('HEAD~1..HEAD') WHERE $fnWhere = '$tbl';
+  " {1}
+
+  do_execsql_test $tbl-tvf-3arg "
+    SELECT count(*) FROM dolt_diff_${tbl}('HEAD~1', 'HEAD', '$tbl');
+  " {1}
+
+  do_execsql_test $tbl-history-at-blame-workspace "
+    SELECT count(*) FROM dolt_history_$tbl;
+    SELECT v FROM dolt_at_${tbl}('HEAD~1') WHERE id = 1;
+    SELECT v FROM dolt_at_${tbl}('HEAD') WHERE id = 1;
+    SELECT message FROM dolt_blame_$tbl WHERE id = 1;
+    UPDATE $tbl SET v = 'wip' WHERE id = 1;
+    SELECT diff_type, from_v, to_v FROM dolt_workspace_$tbl WHERE id = 1;
+    SELECT dolt_reset('--hard');
+  " {2 one two c2 modified two wip 0}
+
+  # Real merge conflict on stat/summary: dolt_conflicts_<tbl> + resolve.
+  do_execsql_test $tbl-merge-conflict "
+    SELECT dolt_checkout('-b', 'side');
+    UPDATE $tbl SET v = 'side_v' WHERE id = 1;
+    SELECT length(dolt_commit('-Am', 'side')) = 40;
+    SELECT dolt_checkout('main');
+    UPDATE $tbl SET v = 'main_v' WHERE id = 1;
+    SELECT length(dolt_commit('-Am', 'main')) = 40;
+  " {0 1 0 1}
+
+  do_execsql_test $tbl-conflicts-vtab-and-resolve "
+    BEGIN;
+  " {}
+  do_catchsql_test $tbl-merge-produces-conflict "SELECT dolt_merge('side')" \
+    {1 {Merge has 1 conflict(s). Resolve and then commit with dolt_commit.}}
+  do_execsql_test $tbl-conflicts-inspect-and-resolve "
+    SELECT base_v, our_v, their_v FROM dolt_conflicts_$tbl;
+    SELECT dolt_conflicts_resolve('--ours', '$tbl');
+    SELECT count(*) FROM dolt_conflicts;
+    ROLLBACK;
+  " {two main_v side_v 0 0}
+
+  # Constraint violation on stat/summary during merge.
+  do_execsql_test $tbl-constraint-violation-setup "
+    SELECT dolt_checkout('side');
+    INSERT INTO $tbl VALUES (2, 'ok_side', 5);
+    SELECT length(dolt_commit('-Am', 'side adds 2')) = 40;
+    SELECT dolt_checkout('main');
+    CREATE UNIQUE INDEX idx_${tbl}_v ON ${tbl}(v);
+    INSERT INTO $tbl VALUES (3, 'ok_side', 7);
+    SELECT length(dolt_commit('-Am', 'main adds unique dup')) = 40;
+  " {0 1 0 1}
+  do_execsql_test $tbl-cv-begin "BEGIN;" {}
+  do_catchsql_test $tbl-cv-merge "SELECT dolt_merge('--no-commit', 'side')" \
+    {1 {Merge has 1 conflict(s) and constraint violations. Resolve dolt_conflicts and dolt_constraint_violations, then commit with dolt_commit.}}
+  # Verify dolt_constraint_violations_<tbl> exposes both colliding UNIQUE rows.
+  do_execsql_test $tbl-cv-queryable "
+    SELECT count(*) FROM dolt_constraint_violations_$tbl;
+    ROLLBACK;
+  " {2}
+
+  # Branch switching: table absent on no_tbl -> bare reverts to TVF.
+  do_execsql_test $tbl-branch-switch-absent "
+    SELECT dolt_checkout('-b', 'no_tbl', 'HEAD~2');
+    DROP TABLE $tbl;
+    SELECT length(dolt_commit('-Am', 'drop $tbl')) = 40;
+  " {0 1}
+  do_catchsql_test $tbl-bare-on-absent-branch "SELECT * FROM dolt_diff_$tbl" \
+    [list 1 "dolt_diff_$tbl requires from_ref and to_ref"]
+  set dropCol [expr {$tbl eq "stat" ? "table_name" : "from_table_name"}]
+  do_execsql_test $tbl-tvf-on-absent-branch "
+    SELECT count(*) FROM dolt_diff_${tbl}('HEAD~1', 'HEAD') WHERE $dropCol = '$tbl';
+  " {1}
+  do_execsql_test $tbl-branch-switch-back "
+    SELECT dolt_checkout('main');
+    SELECT count(*) >= 1 FROM dolt_diff_$tbl;
+  " {0 1}
+
+  # ALTER TABLE RENAME away from and back to stat/summary.
+  do_execsql_test $tbl-rename-away "
+    ALTER TABLE $tbl RENAME TO ${tbl}_renamed;
+  " {}
+  do_catchsql_test $tbl-bare-after-rename-away "SELECT * FROM dolt_diff_$tbl" \
+    [list 1 "dolt_diff_$tbl requires from_ref and to_ref"]
+  do_execsql_test $tbl-rename-back "
+    ALTER TABLE ${tbl}_renamed RENAME TO $tbl;
+    SELECT count(*) >= 1 FROM dolt_diff_$tbl;
+    PRAGMA integrity_check;
+  " {1 ok}
+}
+
+# ---------------------------------------------------------------------------
+# 2. Non-ordinary objects named stat/summary (TEMP TABLE, VIEW, VIRTUAL TABLE)
+#    must NOT hijack dolt_diff_stat / dolt_diff_summary; WITHOUT ROWID and
+#    keyless ordinary tables MUST work.
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test non-ordinary-temp-table "
+  CREATE TABLE seed(id INTEGER PRIMARY KEY);
+  SELECT length(dolt_commit('-Am', 'seed')) = 40;
+  CREATE TEMP TABLE stat(id INTEGER PRIMARY KEY);
+  INSERT INTO temp.stat VALUES (1);
+" {1}
+do_catchsql_test temp-stat-does-not-shadow "SELECT * FROM dolt_diff_stat" \
+  {1 {dolt_diff_stat requires from_ref and to_ref}}
+do_execsql_test drop-temp-stat "DROP TABLE temp.stat;" {}
+
+do_execsql_test view-stat-does-not-shadow-setup "
+  CREATE VIEW stat AS SELECT id FROM seed;
+" {}
+do_catchsql_test view-stat-does-not-shadow "SELECT * FROM dolt_diff_stat" \
+  {1 {dolt_diff_stat requires from_ref and to_ref}}
+do_execsql_test drop-view-stat "DROP VIEW stat;" {}
+
+do_execsql_test vtab-summary-does-not-shadow-setup "
+  CREATE VIRTUAL TABLE summary USING fts5(body);
+  INSERT INTO summary VALUES ('hello');
+" {}
+do_catchsql_test vtab-summary-does-not-shadow "SELECT * FROM dolt_diff_summary" \
+  {1 {dolt_diff_summary requires from_ref and to_ref}}
+do_execsql_test drop-vtab-summary "DROP TABLE summary;" {}
+
+do_execsql_test without-rowid-stat-and-keyless-summary "
+  CREATE TABLE stat(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+  INSERT INTO stat VALUES ('a', 1);
+  CREATE TABLE summary(a INT, b TEXT);
+  INSERT INTO summary VALUES (10, 'x');
+  SELECT diff_type, to_k, to_v FROM dolt_diff_stat;
+  SELECT rows_added FROM dolt_diff_stat('HEAD', 'WORKING') WHERE table_name = 'stat';
+  SELECT diff_type, to_a, to_b FROM dolt_diff_summary;
+  SELECT diff_type FROM dolt_diff_summary('HEAD', 'WORKING') WHERE to_table_name = 'summary';
+  SELECT length(dolt_commit('-Am', 'wr and keyless')) = 40;
+  PRAGMA integrity_check;
+" {added a 1 1 added 10 x added 1 ok}
+
+# ---------------------------------------------------------------------------
+# 3. User table named 'resolve' (dolt_conflicts_resolve vtab vs scalar func).
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test resolve-table-conflict-and-func "
+  CREATE TABLE resolve(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO resolve VALUES (1, 'base');
+  SELECT length(dolt_commit('-Am', 'base')) = 40;
+  SELECT dolt_checkout('-b', 'side');
+  UPDATE resolve SET v = 'theirs' WHERE id = 1;
+  SELECT length(dolt_commit('-Am', 'side')) = 40;
+  SELECT dolt_checkout('main');
+  UPDATE resolve SET v = 'ours' WHERE id = 1;
+  SELECT length(dolt_commit('-Am', 'main')) = 40;
+  BEGIN;
+" {1 0 1 0 1}
+do_catchsql_test resolve-table-merge-conflict "SELECT dolt_merge('side')" \
+  {1 {Merge has 1 conflict(s). Resolve and then commit with dolt_commit.}}
+do_execsql_test resolve-table-vtab-and-scalar-both-work "
+  SELECT base_v, our_v, their_v FROM dolt_conflicts_resolve;
+  SELECT dolt_conflicts_resolve('--theirs', 'resolve');
+  SELECT count(*) FROM dolt_conflicts;
+  SELECT v FROM resolve WHERE id = 1;
+  SELECT length(dolt_commit('-Am', 'resolved')) = 40;
+  COMMIT;
+  SELECT count(*) FROM dolt_diff_resolve;
+  SELECT count(*) FROM dolt_history_resolve;
+  SELECT v FROM dolt_at_resolve('HEAD') WHERE id = 1;
+  SELECT count(*) FROM dolt_blame_resolve;
+  SELECT count(*) FROM dolt_workspace_resolve;
+  PRAGMA integrity_check;
+" {base ours theirs 0 0 theirs 1 4 4 theirs 1 0 ok}
+
+# ---------------------------------------------------------------------------
+# 4. Every suffix matching a built-in dolt_* system table name.
+#    Verify both the per-table dolt_*_<suffix> vtabs AND the built-in
+#    dolt_<suffix> system tables continue to work side by side.
+# ---------------------------------------------------------------------------
+reset_db
+set colliding_suffixes {
+  log status diff branches remote_branches tags conflicts schema_conflicts
+  schemas merge_status merge_bases commit_ancestors schema_diff patch docs
+  ignore tests test_run remotes creds_ls constraint_violations json_diff
+  nonlocal_tables engine_stats rebase at history blame workspace
+}
+
+do_execsql_test suffixes-create-and-seed [join [lmap t $colliding_suffixes {
+  string cat "CREATE TABLE \"$t\"(id INTEGER PRIMARY KEY, v TEXT);\n" \
+             "INSERT INTO \"$t\" VALUES (1, 'v1_$t');\n"
+}] ""] {}
+
+do_execsql_test suffixes-commit1 {
+  SELECT length(dolt_commit('-Am', 'seed all colliding suffixes')) = 40;
+} {1}
+
+do_execsql_test suffixes-update-all [join [lmap t $colliding_suffixes {
+  string cat "UPDATE \"$t\" SET v = 'v2_$t' WHERE id = 1;\n"
+}] ""] {}
+
+do_execsql_test suffixes-commit2 {
+  SELECT length(dolt_commit('-Am', 'update all colliding suffixes')) = 40;
+} {1}
+
+foreach t $colliding_suffixes {
+  do_execsql_test suffix-$t-vtabs "
+    SELECT diff_type, from_v, to_v FROM \"dolt_diff_$t\" WHERE diff_type = 'modified';
+    SELECT count(*) FROM \"dolt_history_$t\";
+    SELECT v FROM \"dolt_at_$t\"('HEAD~1') WHERE id = 1;
+    SELECT v FROM \"dolt_at_$t\"('HEAD') WHERE id = 1;
+    SELECT message FROM \"dolt_blame_$t\" WHERE id = 1;
+    SELECT count(*) FROM \"dolt_workspace_$t\";
+  " [list modified v1_$t v2_$t 2 v1_$t v2_$t {update all colliding suffixes} 0]
+}
+
+# Built-in dolt_* system tables remain healthy alongside all those user tables.
+do_execsql_test suffixes-builtins-still-work {
+  SELECT count(*) >= 3 FROM dolt_log;
+  SELECT count(*) FROM dolt_status;
+  SELECT count(*) > 0 FROM dolt_diff;
+  SELECT count(*) >= 1 FROM dolt_branches;
+  SELECT count(*) >= 0 FROM dolt_remote_branches;
+  SELECT count(*) >= 0 FROM dolt_tags;
+  SELECT count(*) FROM dolt_conflicts;
+  SELECT count(*) FROM dolt_schema_conflicts;
+  SELECT count(*) >= 0 FROM dolt_schemas;
+  SELECT is_merging FROM dolt_merge_status;
+  SELECT count(*) >= 1 FROM dolt_commit_ancestors;
+  SELECT count(*) >= 0 FROM dolt_remotes;
+  SELECT count(*) FROM dolt_constraint_violations;
+  SELECT count(*) = 29 FROM dolt_diff_stat('HEAD~1', 'HEAD');
+  SELECT count(*) = 29 FROM dolt_diff_summary('HEAD~1', 'HEAD');
+  PRAGMA integrity_check;
+} {1 0 1 1 1 1 0 0 1 0 1 1 0 1 1 ok}
+
+# ---------------------------------------------------------------------------
+# 5. Reserved dolt_* direct collision guards (CREATE / TEMP / VIEW / VTAB /
+#    ALTER RENAME).
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test reserved-seed {
+  CREATE TABLE normal_tbl(id INTEGER PRIMARY KEY);
+} {}
+
+foreach bad {
+  dolt_log dolt_status dolt_diff dolt_diff_stat dolt_diff_summary
+  dolt_branches dolt_tags dolt_conflicts dolt_schemas dolt_rebase dolt_custom
+  DOLT_LOG Dolt_Diff_Stat
+} {
+  do_catchsql_test reserved-table-$bad "CREATE TABLE ${bad}(id INTEGER PRIMARY KEY)" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+  do_catchsql_test reserved-temp-$bad "CREATE TEMP TABLE ${bad}(id INTEGER PRIMARY KEY)" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+  do_catchsql_test reserved-view-$bad "CREATE VIEW $bad AS SELECT 1" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+  do_catchsql_test reserved-vtab-$bad "CREATE VIRTUAL TABLE $bad USING fts5(body)" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+  do_catchsql_test reserved-rename-$bad "ALTER TABLE normal_tbl RENAME TO $bad" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+}
+
+# ---------------------------------------------------------------------------
+# 6. The 4 user-creatable dolt_* system tables (dolt_ignore, dolt_docs,
+#    dolt_tests, dolt_nonlocal_tables) and their per-table dolt_* vtabs,
+#    alongside dolt_diff_dolt_schemas / dolt_history_dolt_schemas /
+#    dolt_blame_dolt_schemas.
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test user-system-tables-lifecycle {
+  CREATE TABLE dolt_ignore(pattern TEXT NOT NULL PRIMARY KEY, ignored INTEGER NOT NULL);
+  INSERT INTO dolt_ignore VALUES ('tmp_%', 1);
+
+  CREATE TABLE dolt_docs(doc_name TEXT NOT NULL PRIMARY KEY, doc_text TEXT NOT NULL);
+  INSERT INTO dolt_docs VALUES ('README.md', 'v1');
+
+  INSERT INTO dolt_tests VALUES ('t1', 'g', 'SELECT 1', 'expected_single_value', '==', '1');
+
+  CREATE TABLE dolt_nonlocal_tables(
+    table_name TEXT NOT NULL PRIMARY KEY,
+    target_ref TEXT NOT NULL,
+    ref_table TEXT,
+    options TEXT
+  );
+
+  CREATE VIEW v_schema_probe AS SELECT 1 AS x;
+  SELECT length(dolt_commit('-Am', 'sys1')) = 40;
+
+  UPDATE dolt_docs SET doc_text = 'v2' WHERE doc_name = 'README.md';
+  UPDATE dolt_ignore SET ignored = 0 WHERE pattern = 'tmp_%';
+  UPDATE dolt_tests SET assertion_value = '2' WHERE test_name = 't1';
+  SELECT length(dolt_commit('-Am', 'sys2')) = 40;
+} {1 1}
+
+do_execsql_test user-system-tables-vtabs {
+  SELECT diff_type, from_doc_text, to_doc_text FROM dolt_diff_dolt_docs WHERE diff_type = 'modified';
+  SELECT count(*) FROM dolt_history_dolt_docs;
+  SELECT doc_text FROM dolt_at_dolt_docs('HEAD~1') WHERE doc_name = 'README.md';
+  SELECT message FROM dolt_blame_dolt_docs WHERE doc_name = 'README.md';
+  SELECT count(*) FROM dolt_workspace_dolt_docs;
+
+  SELECT diff_type, from_ignored, to_ignored FROM dolt_diff_dolt_ignore WHERE diff_type = 'modified';
+  SELECT count(*) FROM dolt_history_dolt_ignore;
+  SELECT ignored FROM dolt_at_dolt_ignore('HEAD~1') WHERE pattern = 'tmp_%';
+
+  SELECT diff_type, from_assertion_value, to_assertion_value FROM dolt_diff_dolt_tests WHERE diff_type = 'modified';
+  SELECT count(*) FROM dolt_history_dolt_tests;
+
+  SELECT count(*) FROM dolt_diff_dolt_nonlocal_tables;
+  SELECT count(*) FROM dolt_history_dolt_nonlocal_tables;
+
+  SELECT count(*) >= 1 FROM dolt_history_dolt_schemas;
+  SELECT count(*) >= 1 FROM dolt_blame_dolt_schemas;
+  SELECT count(*) >= 0 FROM dolt_diff_dolt_schemas('HEAD~1', 'HEAD');
+  PRAGMA integrity_check;
+} {modified v1 v2 2 v1 sys2 0 modified 1 0 2 1 modified 1 2 2 0 0 1 1 1 ok}
+
+finish_test

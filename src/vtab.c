@@ -76,6 +76,12 @@ Module *sqlite3VtabCreateModule(
       pMod = 0;
     }else{
       sqlite3VtabEponymousTableClear(db, pDel);
+#ifdef DOLTLITE_PROLLY
+      {
+        Module *pAlt = doltliteShieldAltModule(pDel);
+        if( pAlt ) sqlite3VtabEponymousTableClear(db, pAlt);
+      }
+#endif
       sqlite3VtabModuleUnref(db, pDel);
     }
   }
@@ -1364,9 +1370,6 @@ int sqlite3VtabEponymousTableInit(Parse *pParse, Module *pMod){
   int rc;
   sqlite3 *db = pParse->db;
 #ifdef DOLTLITE_PROLLY
-  /* dolt_diff_stat / dolt_diff_summary share a name with a user table.
-  ** Pick the row-diff module before the cached columns are reused. */
-  doltliteDiffShadowPrepare(db, pMod);
   /* The first xConnect caches this eponymous table's columns. A later
   ** literal ref can name a different snapshot schema. Detach a stale
   ** cache entry even when another active Parse/SrcItem still references
@@ -1458,9 +1461,13 @@ void sqlite3VtabEponymousSchemaClear(sqlite3 *db, Schema *pSchema){
   if( pSchema==0 ) return;
   for(p=sqliteHashFirst(&db->aModule); p; p=pNext){
     Module *pMod = (Module*)sqliteHashData(p);
+    Module *pAlt = doltliteShieldAltModule(pMod);
     pNext = sqliteHashNext(p);
     if( pMod->pEpoTab && pMod->pEpoTab->pSchema==pSchema ){
       sqlite3VtabEponymousTableClear(db, pMod);
+    }
+    if( pAlt && pAlt->pEpoTab && pAlt->pEpoTab->pSchema==pSchema ){
+      sqlite3VtabEponymousTableClear(db, pAlt);
     }
   }
 }
@@ -1474,6 +1481,12 @@ void sqlite3VtabEponymousTableClearAll(sqlite3 *db){
   HashElem *pElem;
   for(pElem=sqliteHashFirst(&db->aModule); pElem; pElem=sqliteHashNext(pElem)){
     sqlite3VtabEponymousTableClear(db, (Module*)sqliteHashData(pElem));
+#ifdef DOLTLITE_PROLLY
+    {
+      Module *pAlt = doltliteShieldAltModule((Module*)sqliteHashData(pElem));
+      if( pAlt ) sqlite3VtabEponymousTableClear(db, pAlt);
+    }
+#endif
   }
 }
 

@@ -147,8 +147,8 @@ mechanism.
   either branch after this transaction read it, the stale write is refused
   with `database is locked` (`SQLITE_BUSY_SNAPSHOT`) and the peer's rows
   survive.
-- `dolt_commit` is refused while another branch of the store has uncommitted
-  writes in the transaction, as in Dolt.
+- A successful `dolt_commit` publishes all the transaction's working sets
+  together and advances only the target branch's head.
   [`dolt_commit_all`](dolt_commit.md#dolt_commit_all) commits every branch
   the transaction wrote, and publishes all their heads and working sets as
   one root. Other version-control commands run; one that commits the

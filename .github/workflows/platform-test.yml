@@ -74,6 +74,29 @@ jobs:
       shell: msys2 {0}
       run: tar -xzf checked-build-windows.tar.gz
 
+    - name: Check out the Node binding
+      if: matrix.platform == 'windows'
+      uses: actions/checkout@v4
+      with:
+        repository: dolthub/doltlite-node
+        ref: 5917efb805215dd49ff6798f78383be02e75a548
+        path: build/node-binding
+        persist-credentials: false
+
+    - uses: actions/setup-node@v4
+      if: matrix.platform == 'windows'
+      with:
+        node-version: '24'
+
+    - uses: oven-sh/setup-bun@v2
+      if: matrix.platform == 'windows'
+
+    - name: Test Windows native binding with Node and Bun
+      if: matrix.platform == 'windows'
+      shell: bash
+      run: bash packaging/node/test-build.sh build/node-binding build --bun
+      timeout-minutes: 10
+
     - name: iOS export integration
       if: matrix.platform == 'macos'
       run: bash test/ios_dump_test.sh build

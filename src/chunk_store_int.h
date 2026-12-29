@@ -64,6 +64,7 @@ static SQLITE_INLINE int csMaxWriteSlice(sqlite3_file *pFile){
 int csFileLock(sqlite3_vfs *pVfs, const char *path, int openFlags,
                CsFileLock *ppFile, char **pzName);
 int csOsLockExclusive(sqlite3_file *pFile, int maxRetries);
+int csAcquirePublishLock(ChunkStore *cs, int (*xBusy)(void*), void *pBusyArg);
 int csReadLock(ChunkStore *cs, CsReadLock *pLock);
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
 int csWasmReplaceLockedFile(ChunkStore *cs, const char *zTmp, int *pRetainTmp, int *pReplaced);
@@ -104,6 +105,11 @@ int csTailHasSealedRoot(ChunkStore *cs, i64 iFrom, i64 physSize,
 int csTruncateUnsealedTail(ChunkStore *cs, i64 iLogicalEnd, i64 iPhysSize,
                            int bNeedLock);
 int csTailIsZero(ChunkStore *cs, i64 iFrom, i64 iEnd, int *pZero);
+#define CS_DAMAGE_TORN      0
+#define CS_DAMAGE_MIDSTREAM 1
+#define CS_DAMAGE_RESUME    2
+int csWalClassifyDamage(ChunkStore *cs, i64 damageAbs, i64 iEnd,
+                        int *pAction, i64 *pResumeAbs);
 #define CS_NOLOCK_READ_RETRIES 5
 int csContentFileSize(ChunkStore *cs, i64 *pSize);
 void csAdoptPeerCloseMarker(ChunkStore *cs);
