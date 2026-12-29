@@ -1225,7 +1225,7 @@ static int diffRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteDiffModule = {
+static const sqlite3_module doltliteDiffModule = {
   0, 0, doltliteVtabConnectSpec, diffBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, diffClose, diffFilter, diffNext, diffEof,
   diffColumn, diffRowid,

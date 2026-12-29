@@ -190,7 +190,7 @@ static int mergeStatusColumn(sqlite3_vtab_cursor *pCursor,
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteMergeStatusModule = {
+static const sqlite3_module doltliteMergeStatusModule = {
   0, 0, doltliteVtabConnectSpec, mergeStatusBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, mergeStatusClose, mergeStatusFilter, doltliteRowCursorNext,
   doltliteRowCursorEof, mergeStatusColumn, doltliteRowCursorRowid0,

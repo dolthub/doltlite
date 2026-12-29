@@ -566,7 +566,7 @@ static const DoltliteSimpleVtabSpec cvSummarySpec = {
   sizeof(CvSumCur)
 };
 
-static sqlite3_module cvSummaryModule = {
+static const sqlite3_module cvSummaryModule = {
   0, 0, doltliteVtabConnectSpec, cvsBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, cvsClose,
   cvsFilter, doltliteRowCursorNext, doltliteRowCursorEof, cvsColumn, cvsRowid,
@@ -764,7 +764,7 @@ static int cvrUpdate(
       nArg, apArg);
 }
 
-static sqlite3_module cvRowModule = {
+static const sqlite3_module cvRowModule = {
   0,
   cvrConnect,
   cvrConnect,

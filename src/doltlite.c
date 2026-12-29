@@ -165,13 +165,27 @@ Module *doltliteLazyModuleRegister(sqlite3 *db, const char *zName){
    && sqlite3StrNICmp(zName, "dolt_", 5)==0
    && db->nDb>0 && sqlite3BtreeIsDoltliteFormat(db->aDb[0].pBt) ){
     if( sqlite3StrNICmp(zName, "dolt_conflicts_", 15)==0 && zName[15]!=0 ){
+      Module *pMod;
       rc = doltliteRegisterMissingConflictTables(db);
       if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
         sqlite3OomFault(db);
         return 0;
       }
       if( rc!=SQLITE_OK ) return 0;
-      return (Module*)sqlite3HashFind(&db->aModule, zName);
+      pMod = (Module*)sqlite3HashFind(&db->aModule, zName);
+      if( pMod==0 ){
+        Table *pTab = sqlite3FindTable(db, zName + 15, "main");
+        if( pTab && IsOrdinaryTable(pTab) ){
+          rc = doltliteRegisterConflictTable(db, pTab->zName);
+          if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+            sqlite3OomFault(db);
+            return 0;
+          }
+          if( rc!=SQLITE_OK ) return 0;
+          pMod = (Module*)sqlite3HashFind(&db->aModule, zName);
+        }
+      }
+      return pMod;
     }
     return doltliteHistoricalModuleRegister(db, zName);
   }

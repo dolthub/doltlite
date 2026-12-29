@@ -1240,7 +1240,7 @@ static int remBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
   return doltliteBestIndexEq(p, 0);
 }
 
-static sqlite3_module remotesModule = {
+static const sqlite3_module remotesModule = {
   0,0,doltliteVtabConnectSpec,remBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,remClose,remFilter,doltliteRowCursorNext,
   doltliteRowCursorEof,remColumn,doltliteRowCursorRowid0,

@@ -1904,7 +1904,7 @@ static int wsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
   return wsQueueChange(p, pRows, r, newStaged, 0);
 }
 
-static sqlite3_module workspaceModule = {
+static const sqlite3_module workspaceModule = {
   0, wsConnect, wsConnect, wsBestIndex, wsDisconnect, wsDisconnect,
   wsOpen, wsClose, wsFilter, wsNext, wsEof, wsColumn, wsRowid,
   wsUpdate,0,0,0,0,0,0,0,0,0,0,0

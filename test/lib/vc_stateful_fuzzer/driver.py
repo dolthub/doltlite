@@ -47,6 +47,7 @@ from .runner import (
 )
 from .schema import (
     SHAPE_TABLES,
+    mutate_adversarial,
     mutate_branch,
     mutate_flex,
     mutate_related,
@@ -57,6 +58,7 @@ from .schema import (
     setup_repo,
 )
 from .verify import (
+    assert_dynamic_vtabs,
     assert_generated_columns,
     assert_hash_shape,
     assert_patch_and_dump,
@@ -72,6 +74,7 @@ OPERATIONS = (
     + ["mutate_vtabs"] * 2
     + ["mutate_shapes"] * 3
     + ["mutate_flex"] * 2
+    + ["mutate_adversarial"] * 2
     + ["schema_objects"] * 2
     + ["ddl"] * 3
     + ["wrap_vc_rollback", "temp_shadow"]
@@ -305,6 +308,8 @@ def _dispatch_operation(op, doltlite, db_path, remote_path, branch, branches,
         mutate_shapes(doltlite, db_path, branch, rng, step)
     elif op == "mutate_flex":
         mutate_flex(doltlite, db_path, branch, rng, step)
+    elif op == "mutate_adversarial":
+        mutate_adversarial(doltlite, db_path, branch, rng, step)
     elif op == "wrap_vc_rollback":
         wrap_vc_rollback(doltlite, db_path, branch, model)
     elif op == "temp_shadow":
@@ -410,6 +415,10 @@ def main():
     flags = [a for a in sys.argv[1:] if a.startswith("--")]
     doltlite = resolve_engine(args[0] if args else "./doltlite")
     setup_db = args[1] if len(args) > 1 else None
+    if "--no-adversarial-tables" in flags:
+        os.environ["DOLTLITE_VC_STATEFUL_ADVERSARIAL_TABLES"] = "0"
+    elif "--adversarial-tables" in flags:
+        os.environ["DOLTLITE_VC_STATEFUL_ADVERSARIAL_TABLES"] = "1"
     if ("--setup-check" in flags or "--reset-staged-check" in flags
             or "--commit-flag-staged-check" in flags):
         return _run_self_checks(doltlite, flags, setup_db)

@@ -1,3 +1,4 @@
+import os
 import shutil
 
 from .runner import (
@@ -9,9 +10,41 @@ from .runner import (
     query_schema,
     run_sql,
     schema_objects,
+    sql_ident,
     sql_quote,
     vec4_literal,
 )
+
+# Adversarial user table names that collide with dolt_* system tables, TVFs
+# (dolt_diff_stat / dolt_diff_summary, #6631), scalar functions
+# (dolt_conflicts_resolve), dynamic prefixes, mixed case, and SQL quoting
+# edge cases.
+ADVERSARIAL_TABLE_NAMES = (
+    "stat",
+    "summary",
+    "STAT",
+    "Summary",
+    "diff",
+    "log",
+    "status",
+    "branches",
+    "tags",
+    "conflicts",
+    "schema_conflicts",
+    "diff_stat",
+    "diff_summary",
+    "resolve",
+    "workspace",
+    "history",
+    "blame",
+    "at",
+    "engine_stats",
+    "test_run",
+    "a b",
+    "a'b",
+    'a"b',
+)
+ADVERSARIAL_TABLE_NAMES_LOWER = frozenset(n.lower() for n in ADVERSARIAL_TABLE_NAMES)
 
 # kv is modelled row by row. The related tables below are not: they carry the
 # shapes whose index maintenance runs outside the VDBE (a foreign key, a plain
@@ -179,7 +212,7 @@ def aux_create_sql(name, rng, step=0):
         "CREATE TABLE {n}(id INTEGER PRIMARY KEY, n INTEGER CHECK (n >= 0), payload TEXT);",
         "CREATE TABLE {n}(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), payload TEXT);",
     )
-    sql = rng.choice(templates).format(n=name)
+    sql = rng.choice(templates).format(n=sql_ident(name))
     if rng.randrange(3) == 0:
         sql = sql.replace("(", "(/* col %d */ " % step, 1)
     return maybe_comment_ddl(sql, rng, step)
@@ -515,16 +548,18 @@ def _build_ddl_sql(action, doltlite, db_path, branch, tables, indexes, shape_tar
     if action == "create_table":
         return aux_create_sql(name, rng, step)
     if action == "add_column":
-        return "ALTER TABLE %s ADD COLUMN xcol_%d TEXT;" % (rng.choice(shape_targets), step)
+        return "ALTER TABLE %s ADD COLUMN xcol_%d TEXT;" % (
+            sql_ident(rng.choice(shape_targets)), step,
+        )
     if action == "add_column_default":
         return (
             "ALTER TABLE %s ADD COLUMN xcol_%d TEXT DEFAULT %s;"
-            % (rng.choice(shape_targets), step, sql_quote("d%d" % step))
+            % (sql_ident(rng.choice(shape_targets)), step, sql_quote("d%d" % step))
         )
     if action == "add_column_notnull":
         return (
             "ALTER TABLE %s ADD COLUMN xcol_%d INTEGER NOT NULL DEFAULT 0;"
-            % (rng.choice(shape_targets), step)
+            % (sql_ident(rng.choice(shape_targets)), step)
         )
     if action == "add_column_generated":
         target = rng.choice(shape_targets)
@@ -534,35 +569,43 @@ def _build_ddl_sql(action, doltlite, db_path, branch, tables, indexes, shape_tar
         return (
             "ALTER TABLE %s ADD COLUMN xgen_%d INTEGER "
             "GENERATED ALWAYS AS (length(coalesce(%s, '')) + 1) VIRTUAL;"
-            % (target, step, cols[0])
+            % (sql_ident(target), step, sql_ident(cols[0]))
         )
     if action == "drop_generated_column":
         target = rng.choice(shape_targets)
         gens = extra_generated_columns(doltlite, db_path, branch, target)
-        return "ALTER TABLE %s DROP COLUMN %s;" % (target, rng.choice(gens)) if gens else ""
+        return (
+            "ALTER TABLE %s DROP COLUMN %s;"
+            % (sql_ident(target), sql_ident(rng.choice(gens)))
+            if gens else ""
+        )
     if action == "drop_column":
         target = rng.choice(shape_targets)
         extras = extra_columns(doltlite, db_path, branch, target)
-        return "ALTER TABLE %s DROP COLUMN %s;" % (target, rng.choice(extras)) if extras else ""
+        return (
+            "ALTER TABLE %s DROP COLUMN %s;"
+            % (sql_ident(target), sql_ident(rng.choice(extras)))
+            if extras else ""
+        )
     if action == "rename_column":
         target = rng.choice(shape_targets)
         extras = extra_columns(doltlite, db_path, branch, target)
         if not extras:
             return ""
         return "ALTER TABLE %s RENAME COLUMN %s TO xcol_%d;" % (
-            target, rng.choice(extras), step,
+            sql_ident(target), sql_ident(rng.choice(extras)), step,
         )
     if action == "drop_data_column":
         cols = flex_indexed_columns(doltlite, db_path, branch) or flex_data_columns(
             doltlite, db_path, branch
         )
-        return "ALTER TABLE t_flex DROP COLUMN %s;" % rng.choice(cols) if len(cols) > 1 else ""
+        return "ALTER TABLE t_flex DROP COLUMN %s;" % sql_ident(rng.choice(cols)) if len(cols) > 1 else ""
     if action == "rename_data_column":
         cols = flex_data_columns(doltlite, db_path, branch)
         if not cols:
             return ""
         src = rng.choice(cols)
-        return "ALTER TABLE t_flex RENAME COLUMN %s TO flex_%d;" % (src, step)
+        return "ALTER TABLE t_flex RENAME COLUMN %s TO flex_%d;" % (sql_ident(src), step)
     if action == "rename_swap":
         cols = flex_data_columns(doltlite, db_path, branch)
         if len(cols) < 2:
@@ -574,13 +617,13 @@ def _build_ddl_sql(action, doltlite, db_path, branch, tables, indexes, shape_tar
             "ALTER TABLE t_flex RENAME COLUMN %s TO %s;\n"
             "ALTER TABLE t_flex RENAME COLUMN %s TO %s;\n"
             "ALTER TABLE t_flex RENAME COLUMN %s TO %s;"
-            % (a, tmp, b, a, tmp, b)
+            % (sql_ident(a), sql_ident(tmp), sql_ident(b), sql_ident(a), sql_ident(tmp), sql_ident(b))
         )
     if action == "expr_unique":
         cols = flex_data_columns(doltlite, db_path, branch)
         if not cols:
             return ""
-        col = rng.choice(cols)
+        col = sql_ident(rng.choice(cols))
         return maybe_comment_ddl(
             "CREATE UNIQUE INDEX flex_xu_%d ON t_flex("
             "length(coalesce(%s, '')));" % (step, col),
@@ -590,16 +633,18 @@ def _build_ddl_sql(action, doltlite, db_path, branch, tables, indexes, shape_tar
         cols = flex_data_columns(doltlite, db_path, branch)
         if not cols:
             return ""
-        col = rng.choice(cols)
+        col = sql_ident(rng.choice(cols))
         return maybe_comment_ddl(
             "CREATE UNIQUE INDEX flex_pu_%d ON t_flex(%s) "
             "WHERE %s IS NOT NULL;" % (step, col, col),
             rng, step,
         )
     if action == "rename_table":
-        return "ALTER TABLE %s RENAME TO %s;" % (rng.choice(tables), name)
+        return "ALTER TABLE %s RENAME TO %s;" % (
+            sql_ident(rng.choice(tables)), sql_ident(name),
+        )
     if action == "drop_table":
-        return "DROP TABLE %s;" % rng.choice(tables)
+        return "DROP TABLE %s;" % sql_ident(rng.choice(tables))
     if action == "create_index":
         target = rng.choice(tables)
         cols = data_columns(doltlite, db_path, branch, target) or extra_columns(
@@ -608,7 +653,8 @@ def _build_ddl_sql(action, doltlite, db_path, branch, tables, indexes, shape_tar
         if not cols:
             return ""
         return maybe_comment_ddl(
-            "CREATE INDEX aux_idx_%d ON %s(%s);" % (step, target, cols[0]),
+            "CREATE INDEX aux_idx_%d ON %s(%s);"
+            % (step, sql_ident(target), sql_ident(cols[0])),
             rng, step,
         )
     if action == "create_partial_index":
@@ -616,9 +662,10 @@ def _build_ddl_sql(action, doltlite, db_path, branch, tables, indexes, shape_tar
         cols = data_columns(doltlite, db_path, branch, target)
         if not cols:
             return ""
+        qcol = sql_ident(cols[0])
         return maybe_comment_ddl(
             "CREATE INDEX aux_idx_%d ON %s(%s) WHERE %s IS NOT NULL;"
-            % (step, target, cols[0], cols[0]),
+            % (step, sql_ident(target), qcol, qcol),
             rng, step,
         )
     if action == "add_unique":
@@ -627,15 +674,40 @@ def _build_ddl_sql(action, doltlite, db_path, branch, tables, indexes, shape_tar
         if not cols:
             return ""
         return maybe_comment_ddl(
-            "CREATE UNIQUE INDEX aux_idx_%d ON %s(%s);" % (step, target, cols[0]),
+            "CREATE UNIQUE INDEX aux_idx_%d ON %s(%s);"
+            % (step, sql_ident(target), sql_ident(cols[0])),
             rng, step,
         )
-    return "DROP INDEX %s;" % rng.choice(indexes)
+    return "DROP INDEX %s;" % sql_ident(rng.choice(indexes))
+
+
+def _pick_dynamic_table_name(schema, rng, step):
+    if os.environ.get("DOLTLITE_VC_STATEFUL_ADVERSARIAL_TABLES", "1") != "0":
+        if rng.randrange(2) == 0:
+            used = {
+                line.split("|", 2)[1].lower()
+                for line in schema
+                if line.startswith(("table|", "view|"))
+            }
+            available = [
+                n for n in ADVERSARIAL_TABLE_NAMES if n.lower() not in used
+            ]
+            if available:
+                return rng.choice(available)
+    return "aux_%d" % step
 
 
 def mutate_schema(doltlite, db_path, branch, rng, step):
     schema = query_schema(doltlite, db_path, branch)
-    tables = [line.split("|", 2)[1] for line in schema if line.startswith("table|aux_")]
+    tables = [
+        line.split("|", 2)[1]
+        for line in schema
+        if line.startswith("table|")
+        and (
+            line.split("|", 2)[1].startswith("aux_")
+            or line.split("|", 2)[1].lower() in ADVERSARIAL_TABLE_NAMES_LOWER
+        )
+    ]
     indexes = [line.split("|", 2)[1] for line in schema if line.startswith("index|aux_idx_")]
     shape_targets = list(SHAPE_TABLES) + tables
     actions = ["create_table", "add_column_generated"]
@@ -660,7 +732,7 @@ def mutate_schema(doltlite, db_path, branch, rng, step):
     if indexes:
         actions.append("drop_index")
     action = rng.choice(actions)
-    name = "aux_%d" % step
+    name = _pick_dynamic_table_name(schema, rng, step)
     sql = _build_ddl_sql(
         action, doltlite, db_path, branch, tables, indexes, shape_targets,
         name, rng, step,
@@ -690,6 +762,119 @@ def mutate_schema(doltlite, db_path, branch, rng, step):
             raise AssertionError("DDL %s did not persist on %s" % (action, branch))
     if changed != query_schema(doltlite, db_path, branch):
         raise AssertionError("DDL %s did not persist on %s" % (action, branch))
+
+
+def mutate_adversarial(doltlite, db_path, branch, rng, step):
+    """Create (if none exist) and write/update/delete rows in an adversarial-named table."""
+    if os.environ.get("DOLTLITE_VC_STATEFUL_ADVERSARIAL_TABLES", "1") == "0":
+        return
+    schema = query_schema(doltlite, db_path, branch)
+    adv_tables = [
+        line.split("|", 2)[1]
+        for line in schema
+        if line.startswith("table|")
+        and line.split("|", 2)[1].lower() in ADVERSARIAL_TABLE_NAMES_LOWER
+    ]
+    if not adv_tables:
+        used = {
+            line.split("|", 2)[1].lower()
+            for line in schema
+            if line.startswith(("table|", "view|"))
+        }
+        available = [n for n in ADVERSARIAL_TABLE_NAMES if n.lower() not in used]
+        if not available:
+            return
+        name = rng.choice(available)
+        q = sql_ident(name)
+        run_sql(
+            doltlite,
+            db_for_branch(db_path, branch),
+            "CREATE TABLE %s(id INTEGER PRIMARY KEY, payload TEXT, n INTEGER);\n"
+            "INSERT INTO %s(id, payload, n) VALUES(%d, %s, %d);"
+            % (q, q, branch_base(branch) + 1, sql_quote("seed_%s_%d" % (branch, step)), step),
+            "adv_create_%s" % branch,
+            allowed_errors=("already exists",),
+        )
+        return
+
+    table = rng.choice(adv_tables)
+    cols = query_list(
+        doltlite,
+        db_path,
+        branch,
+        ".mode list\n.separator |\n"
+        "SELECT name, pk FROM pragma_table_info(%s) ORDER BY cid;\n"
+        % sql_quote(table),
+        "adv_cols_%s" % branch,
+    )
+    if not cols:
+        return
+    col_info = [c.split("|", 1) for c in cols if "|" in c]
+    pk_cols = [c[0] for c in col_info if c[1] != "0"]
+    non_pk = [c[0] for c in col_info if c[1] == "0"]
+    q = sql_ident(table)
+    key = branch_base(branch) + 1 + rng.randrange(12)
+    action = rng.choice(("insert", "update", "delete"))
+
+    if action == "delete" and pk_cols:
+        pk0 = pk_cols[0]
+        val = sql_quote("k%d" % key) if pk0 == "k" else str(key)
+        sql = "DELETE FROM %s WHERE %s=%s;" % (q, sql_ident(pk0), val)
+    elif pk_cols == ["id"]:
+        ins_cols = ["id"]
+        ins_vals = [str(key)]
+        if "payload" in non_pk:
+            ins_cols.append("payload")
+            ins_vals.append(sql_quote("adv_%s_%d" % (branch, step)))
+        if "n" in non_pk:
+            ins_cols.append("n")
+            ins_vals.append(str(rng.randrange(1000)))
+        if "parent_id" in non_pk:
+            ins_cols.append("parent_id")
+            ins_vals.append(str(rng.randrange(1, SEED_PARENTS + 1)))
+        sql = (
+            "INSERT OR REPLACE INTO %s(%s) VALUES(%s);"
+            % (q, ", ".join(sql_ident(c) for c in ins_cols), ", ".join(ins_vals))
+        )
+    elif pk_cols == ["k"]:
+        ins_cols = ["k"]
+        ins_vals = [sql_quote("k%d" % key)]
+        if "payload" in non_pk:
+            ins_cols.append("payload")
+            ins_vals.append(sql_quote("adv_%s_%d" % (branch, step)))
+        if "n" in non_pk:
+            ins_cols.append("n")
+            ins_vals.append(str(rng.randrange(1000)))
+        sql = (
+            "INSERT OR REPLACE INTO %s(%s) VALUES(%s);"
+            % (q, ", ".join(sql_ident(c) for c in ins_cols), ", ".join(ins_vals))
+        )
+    elif pk_cols == ["a", "b"]:
+        ins_cols = ["a", "b"]
+        ins_vals = [str(key), str(branch_base(branch))]
+        if "payload" in non_pk:
+            ins_cols.append("payload")
+            ins_vals.append(sql_quote("adv_%s_%d" % (branch, step)))
+        sql = (
+            "INSERT OR REPLACE INTO %s(%s) VALUES(%s);"
+            % (q, ", ".join(sql_ident(c) for c in ins_cols), ", ".join(ins_vals))
+        )
+    else:
+        return
+
+    run_sql(
+        doltlite,
+        db_for_branch(db_path, branch),
+        sql,
+        "mutate_adv_%s" % branch,
+        allowed_errors=(
+            "UNIQUE constraint failed",
+            "CHECK constraint failed",
+            "NOT NULL constraint failed",
+            "FOREIGN KEY constraint failed",
+            "no such column",
+        ),
+    )
 
 
 def mutate_shapes(doltlite, db_path, branch, rng, step):

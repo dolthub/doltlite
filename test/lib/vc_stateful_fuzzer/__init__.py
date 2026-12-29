@@ -71,11 +71,14 @@ from .runner import (
     run_script,
     run_sql,
     schema_objects,
+    sql_ident,
     sql_quote,
     status_counts,
     vec4_literal,
 )
 from .schema import (
+    ADVERSARIAL_TABLE_NAMES,
+    ADVERSARIAL_TABLE_NAMES_LOWER,
     GENERATED_CHECKS,
     RELATED_SCHEMA,
     SEED_PARENTS,
@@ -87,6 +90,7 @@ from .schema import (
     extra_generated_columns,
     flex_data_columns,
     flex_indexed_columns,
+    mutate_adversarial,
     mutate_branch,
     mutate_flex,
     mutate_related,
@@ -98,6 +102,7 @@ from .schema import (
 )
 from .verify import (
     assert_clean_commit_stable,
+    assert_dynamic_vtabs,
     assert_generated_columns,
     assert_generated_indexes,
     assert_hash_shape,
@@ -118,6 +123,8 @@ from .verify import (
 )
 
 __all__ = [
+    "ADVERSARIAL_TABLE_NAMES",
+    "ADVERSARIAL_TABLE_NAMES_LOWER",
     "GENERATED_CHECKS",
     "MERGE_ROLLED_BACK",
     "MergeBaseModel",
@@ -129,6 +136,7 @@ __all__ = [
     "VirtualBaseConflict",
     "add_branch",
     "assert_clean_commit_stable",
+    "assert_dynamic_vtabs",
     "assert_generated_columns",
     "assert_generated_indexes",
     "assert_hash_shape",
@@ -178,6 +186,7 @@ __all__ = [
     "merge_branch",
     "merge_prediction",
     "merge_prediction_state",
+    "mutate_adversarial",
     "mutate_branch",
     "mutate_flex",
     "mutate_related",
@@ -211,6 +220,7 @@ __all__ = [
     "secondary_index_hashes",
     "setup_check",
     "setup_repo",
+    "sql_ident",
     "sql_quote",
     "state_of",
     "status_counts",

@@ -794,7 +794,7 @@ static int testRunRowid(sqlite3_vtab_cursor *pCursor,
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteTestRunModule = {
+static const sqlite3_module doltliteTestRunModule = {
   0, 0, testRunConnect, testRunBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, testRunClose, testRunFilter, doltliteRowCursorNext,
   doltliteRowCursorEof, testRunColumn, testRunRowid,
@@ -808,6 +808,10 @@ int doltliteTestsRegister(sqlite3 *db){
                                       doltliteLazyTableModule(),
                                       (void*)&testsLazySpec);
   }
+  /* dolt_test_run intentionally avoids doltliteCreateShieldedModule: xFilter
+  ** runs user-authored test queries and chains its sandbox authorizer onto any
+  ** connection authorizer (db->xAuth), which the shield would clear. xConnect
+  ** still shields sqlite3_declare_vtab via doltliteVtabConnectSimple. */
   if( rc==SQLITE_OK
    && sqlite3HashFind(&db->aModule, "dolt_test_run")==0 ){
     rc = sqlite3_create_module(db, "dolt_test_run",

@@ -483,7 +483,7 @@ static const DoltliteSimpleVtabSpec conflictsSpec = {
   sizeof(ConflictsCur)
 };
 
-static sqlite3_module conflictsModule = {
+static const sqlite3_module conflictsModule = {
   0,0,doltliteVtabConnectSpec,cfBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,cfClose,cfFilter,doltliteRowCursorNext,doltliteRowCursorEof,
   cfColumn,cfRowid,0,0,0,0,0,0,0,0,0,0,0,0
@@ -961,7 +961,7 @@ static const DoltliteSimpleVtabSpec schemaConflictsSpec = {
   sizeof(SchemaConflictsCur)
 };
 
-static sqlite3_module schemaConflictsModule = {
+static const sqlite3_module schemaConflictsModule = {
   0,0,doltliteVtabConnectSpec,scBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,scClose,scFilter,doltliteRowCursorNext,doltliteRowCursorEof,
   scColumn,doltliteRowCursorRowid1,

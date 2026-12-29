@@ -863,7 +863,7 @@ static int bmConnect(sqlite3 *db, void *pAux, int argc,
   v->intPkCid = -1;
 
   zMod = argv[0];
-  if( zMod && strncmp(zMod, "dolt_blame_", 11)==0 ){
+  if( zMod && sqlite3_strnicmp(zMod, "dolt_blame_", 11)==0 ){
     v->zTableName = sqlite3_mprintf("%s", zMod + 11);
   }else if( argc>3 ){
     v->zTableName = sqlite3_mprintf("%s", argv[3]);
@@ -1141,7 +1141,7 @@ static int bmRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteBlameModule = {
+static const sqlite3_module doltliteBlameModule = {
   0, bmConnect, bmConnect, bmBestIndex, bmDisconnect, bmDisconnect,
   bmOpen, bmClose, bmFilter, doltliteRowCursorNext, doltliteRowCursorEof,
   bmColumn, bmRowid,

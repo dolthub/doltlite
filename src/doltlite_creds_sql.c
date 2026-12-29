@@ -317,7 +317,7 @@ static int credsColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   else if( !r->pub ) sqlite3_result_text(ctx, "unreadable or invalid credential", -1, SQLITE_STATIC);
   return SQLITE_OK;
 }
-static sqlite3_module credsModule = {
+static const sqlite3_module credsModule = {
   0,0,credsConnect,credsBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,credsClose,credsFilter,doltliteRowCursorNext,
   doltliteRowCursorEof,credsColumn,doltliteRowCursorRowid0,

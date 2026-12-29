@@ -404,7 +404,7 @@ static int dlDbpageRollbackTo(sqlite3_vtab *pBase, int iSavepoint){
   return pVtab->pStock->xRollbackTo(pVtab->pStockTab, iSavepoint);
 }
 
-static sqlite3_module doltliteDbpageModule = {
+static const sqlite3_module doltliteDbpageModule = {
   2, dlDbpageConnect, dlDbpageConnect, dlDbpageBestIndex, dlDbpageDisconnect,
   dlDbpageDisconnect, dlDbpageOpen, dlDbpageClose, dlDbpageFilter,
   dlDbpageNext, dlDbpageEof, dlDbpageColumn, dlDbpageRowid, dlDbpageUpdate,
