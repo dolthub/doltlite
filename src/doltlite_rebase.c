@@ -105,7 +105,7 @@ static int rebaseReadActive(
   int rc;
 
   *pActive = 0;
-  rc = chunkStoreLockAndRefresh(cs);
+  rc = doltliteLockAndRefreshBusy(db, cs);
   if( rc!=SQLITE_OK ) return rc;
   rc = chunkStoreForceRefresh(cs);
   if( rc==SQLITE_OK ) rc = doltliteLoadWorkingSet(db, zWorkingBranch);
@@ -222,7 +222,7 @@ static int rebaseClaimActiveEnd(
   zBranch = doltliteGetSessionBranch(db);
   if( !zBranch || !zBranch[0] ) zBranch = "main";
 
-  rc = chunkStoreLockAndRefresh(cs);
+  rc = doltliteLockAndRefreshBusy(db, cs);
   if( rc!=SQLITE_OK ) return rc;
   locked = 1;
   rc = chunkStoreForceRefresh(cs);

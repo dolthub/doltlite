@@ -290,7 +290,7 @@ static int rebaseLockAndVerifyOrigBranch(
   int rc;
 
   memset(&lockedHead, 0, sizeof(lockedHead));
-  rc = chunkStoreLockAndRefresh(cs);
+  rc = doltliteLockAndRefreshBusy(db, cs);
   if( rc!=SQLITE_OK ) return rc;
   pOut->graphLocked = 1;
   rc = chunkStoreForceRefresh(cs);

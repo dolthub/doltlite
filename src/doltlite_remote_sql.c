@@ -461,6 +461,7 @@ static int remoteSqlResetSessionToCommit(
 ** clone and the undo would not land. SQLITE_OK means disk matches the
 ** pre-clone snapshot. Any other code means that clone is still the root. */
 static int remoteSqlUndoInstalledClone(
+  sqlite3 *db,
   ChunkStore *cs,
   const DoltliteTxnState *pSaved
 ){
@@ -478,7 +479,7 @@ static int remoteSqlUndoInstalledClone(
     return SQLITE_OK;
   }
 
-  rc = chunkStoreLockAndRefresh(cs);
+  rc = doltliteLockAndRefreshBusy(db, cs);
   if( rc!=SQLITE_OK ) return rc;
   locked = 1;
   if( cs->staging.nPending>0 || cs->staging.nRecentUncommitted>0 ){
@@ -519,7 +520,7 @@ static void remoteSqlFailAfterCloneCommit(
   const char *zMsg
 ){
   int undoRc;
-  undoRc = remoteSqlUndoInstalledClone(cs, pSaved);
+  undoRc = remoteSqlUndoInstalledClone(db, cs, pSaved);
   if( undoRc==SQLITE_OK ){
     remoteSqlRestoreAndReport(ctx, db, pSaved, opRc, zMsg);
     return;

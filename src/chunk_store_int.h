@@ -63,9 +63,14 @@ static SQLITE_INLINE int csMaxWriteSlice(sqlite3_file *pFile){
 
 int csFileLock(sqlite3_vfs *pVfs, const char *path, int openFlags,
                CsFileLock *ppFile, char **pzName);
+int csFileLockWithBusy(sqlite3_vfs *pVfs, const char *path, int openFlags,
+                       int (*xBusy)(void*), void *pBusyArg,
+                       CsFileLock *ppFile, char **pzName);
 int csOsLockExclusive(sqlite3_file *pFile, int maxRetries);
 int csAcquirePublishLock(ChunkStore *cs, int (*xBusy)(void*), void *pBusyArg);
 int csReadLock(ChunkStore *cs, CsReadLock *pLock);
+i64 csPendingDrainLimit(void);
+void csNotePendingDrain(void);
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
 int csWasmReplaceLockedFile(ChunkStore *cs, const char *zTmp, int *pRetainTmp, int *pReplaced);
 int csWasmReplacementPending(ChunkStore *cs, int *pPending);
@@ -114,6 +119,7 @@ int csWalClassifyDamage(ChunkStore *cs, i64 damageAbs, i64 iEnd,
 int csContentFileSize(ChunkStore *cs, i64 *pSize);
 void csAdoptPeerCloseMarker(ChunkStore *cs);
 int csScrubFailedRoot(ChunkStore *cs);
+int csScrubFailedRootWithBusy(ChunkStore *cs, int (*xBusy)(void*), void *pBusyArg);
 int csReadSlicedFile(sqlite3_file *pFile, void *pBuf, i64 nByte, i64 iOff);
 int csReadChunk(ChunkStore *cs, const ChunkIndexEntry *e,
                 const ProllyHash *pHash, u8 **ppData, int *pnData);

@@ -716,6 +716,9 @@ int chunkStorePutChecked(ChunkStore *cs, const ProllyHash *pExpected,
                          const u8 *pData, int nData);
 /* True when the staged write buffer has reached the drain threshold. */
 int chunkStoreStagingExceedsDrain(ChunkStore *cs);
+/* Test-only pending WAL drain threshold override and counter. */
+void chunkStoreSetPendingDrainLimitForTest(i64 nBytes);
+u64 chunkStorePendingDrainCountForTest(void);
 int chunkStorePutSparse(ChunkStore *cs, const u8 *pPrefix, int nPrefix,
                         i64 nZeroTail, ProllyHash *pHash);
 

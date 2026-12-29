@@ -164,7 +164,9 @@ static int csScrubFailedRootLocked(ChunkStore *cs){
 }
 
 /* Only on the handle that wrote it: a reopen by path may be another file. */
-int csScrubFailedRoot(ChunkStore *cs){
+int csScrubFailedRootWithBusy(
+  ChunkStore *cs, int (*xBusy)(void*), void *pBusyArg
+){
   CsFileLock pLock = 0;
   char *zLock = 0;
   int rc;
@@ -175,12 +177,17 @@ int csScrubFailedRoot(ChunkStore *cs){
     return SQLITE_OK;
   }
   if( cs->lockDepth<=0 ){
-    rc = csFileLock(cs->file.pVfs, cs->file.zFilename, 0, &pLock, &zLock);
+    rc = csFileLockWithBusy(cs->file.pVfs, cs->file.zFilename, 0,
+                            xBusy, pBusyArg, &pLock, &zLock);
     if( rc!=SQLITE_OK ) return rc;
   }
   rc = csScrubFailedRootLocked(cs);
   if( pLock ) csFileUnlock(pLock, &zLock);
   return rc;
+}
+
+int csScrubFailedRoot(ChunkStore *cs){
+  return csScrubFailedRootWithBusy(cs, cs->xDefaultBusy, cs->pDefaultBusyArg);
 }
 
 static int csRestoreCommittedRefsStateInner(ChunkStore *cs){
@@ -287,6 +294,8 @@ static int csCommitToMemory(ChunkStore *cs){
 
 static int csCommitResolveAppendPoint(
   ChunkStore *cs,
+  int (*xBusy)(void*),
+  void *pBusyArg,
   int hadFile,
   int lockHeld,
   CsFileLock *pLockFd,
@@ -321,7 +330,8 @@ static int csCommitResolveAppendPoint(
   }
 
   if( !lockHeld ){
-    rc = csFileLock(cs->file.pVfs, cs->file.zFilename, 0, pLockFd, pzLockName);
+    rc = csFileLockWithBusy(cs->file.pVfs, cs->file.zFilename, 0,
+                            xBusy, pBusyArg, pLockFd, pzLockName);
     if( rc!=SQLITE_OK ) return rc;
   }
 
@@ -940,7 +950,7 @@ static int csCommitToFile(
   sqlite3_file *pRetiredFile = 0;
 
   rc = csCommitResolveAppendPoint(
-      cs, hadFile, lockHeld, &lockFd, &lockName,
+      cs, xBusy, pBusyArg, hadFile, lockHeld, &lockFd, &lockName,
       &fileSize, &origFileSize, &durableTo, &batchStart, &pendingStart,
       &sectorSize);
   if( rc!=SQLITE_OK ){
@@ -1094,7 +1104,7 @@ static int csCommitWithBusyHandler(
   memset(&savedRefs, 0, sizeof(savedRefs));
   if( cs->notADatabase ) return SQLITE_NOTADB;
   if( cs->iFailedRootOff ){
-    rc = csScrubFailedRoot(cs);
+    rc = csScrubFailedRootWithBusy(cs, xBusy, pBusyArg);
     if( rc!=SQLITE_OK ) return rc;
   }
   if( cs->corruptMidStream ) return SQLITE_CORRUPT;

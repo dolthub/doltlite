@@ -1315,7 +1315,7 @@ int chunkStoreClose(ChunkStore *cs){
   ** A non-writing handle closing while a live peer in this process holds the
   ** inode open skips advisory close-marker I/O; the remaining peer handles it. */
   sqlite3BeginBenignMalloc();
-  (void)csScrubFailedRoot(cs);
+  (void)csScrubFailedRootWithBusy(cs, 0, 0);
   {
     int bSkipPeerClose = 0;
 #if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)

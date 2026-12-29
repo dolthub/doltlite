@@ -2,17 +2,6 @@
 
 #include "chunk_store_int.h"
 
-static i64 csPendingDrainLimit(void){
-#if defined(SQLITE_TEST) || defined(DOLTLITE_MECH_REPRO)
-  const char *zEnv = getenv("DOLTLITE_CHUNK_PENDING_DRAIN_LIMIT");
-  if( zEnv && zEnv[0] ){
-    int n = atoi(zEnv);
-    if( n>0 ) return (i64)n;
-  }
-#endif
-  return (i64)CS_PENDING_DRAIN_LIMIT;
-}
-
 int chunkStoreStagingExceedsDrain(ChunkStore *cs){
   if( !cs ) return 0;
   return cs->staging.nWriteBuf >= csPendingDrainLimit();
@@ -946,6 +935,7 @@ int csDrainPendingToWal(ChunkStore *cs){
 
   csResetPendingWriteBuf(cs);
   if( drainLocked ) sqlite3OsUnlock(pDrainFile, SQLITE_LOCK_NONE);
+  if( !toSpill ) csNotePendingDrain();
   return SQLITE_OK;
 
 drain_error:

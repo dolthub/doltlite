@@ -354,6 +354,51 @@ int csTailHasSealedRoot(
   return csWalkWalTail(cs, iFrom, physSize, sectorSize, 0, 1, pHas, 0);
 }
 
+static i64 csTestPendingDrainLimit = 0;
+static u64 csTestPendingDrainCount = 0;
+
+void chunkStoreSetPendingDrainLimitForTest(i64 nBytes){
+  csTestPendingDrainLimit = nBytes > 0 ? nBytes : 0;
+}
+
+u64 chunkStorePendingDrainCountForTest(void){
+  return csTestPendingDrainCount;
+}
+
+void csNotePendingDrain(void){
+  csTestPendingDrainCount++;
+}
+
+i64 csPendingDrainLimit(void){
+  if( csTestPendingDrainLimit > 0 ) return csTestPendingDrainLimit;
+#if defined(SQLITE_TEST) || defined(DOLTLITE_MECH_REPRO)
+  {
+    const char *zEnv = getenv("DOLTLITE_CHUNK_PENDING_DRAIN_LIMIT");
+    if( zEnv && zEnv[0] ){
+      int n = atoi(zEnv);
+      if( n>0 ) return (i64)n;
+    }
+  }
+#endif
+  return (i64)CS_PENDING_DRAIN_LIMIT;
+}
+
+int csFileLockWithBusy(
+  sqlite3_vfs *pVfs,
+  const char *path,
+  int openFlags,
+  int (*xBusy)(void*),
+  void *pBusyArg,
+  CsFileLock *ppFile,
+  char **pzName
+){
+  int rc;
+  do {
+    rc = csFileLock(pVfs, path, openFlags, ppFile, pzName);
+  }while( rc==SQLITE_BUSY && xBusy && xBusy(pBusyArg) );
+  return rc;
+}
+
 int csTruncateUnsealedTail(
   ChunkStore *cs,
   i64 iLogicalEnd,
@@ -369,6 +414,9 @@ int csTruncateUnsealedTail(
     if( rc!=SQLITE_OK ) return rc;
     if( bSealed ) return SQLITE_BUSY_SNAPSHOT;
     if( bNeedLock ){
+      /* Only called with bNeedLock=1 from best-effort csReclaimTail() on
+      ** rollback/reload, where callers ignore failure and must not stall
+      ** for a long busy_timeout while a reader holds SHARED. */
       rc = csOsLockExclusive(cs->file.pFile, 100);
       if( rc!=SQLITE_OK ) return rc;
     }
