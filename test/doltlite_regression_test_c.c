@@ -29340,6 +29340,218 @@ static void run_fast_lock_wait_fairness(void){
 #endif
 }
 
+static void check_diff_shadow_pair(const char *zTable, int bReversePrep,
+                                   int bReverseFin, int bCloseV2First){
+  char zPath[256];
+  char zSql[512];
+  sqlite3 *db = 0;
+  sqlite3_stmt *sFn = 0;
+  sqlite3_stmt *sTbl = 0;
+  const char *zFnCol = strcmp(zTable, "stat")==0 ? "rows_added" : "diff_type";
+  const char *zFnExpect = strcmp(zTable, "stat")==0 ? "1" : "added";
+  const char *zFnWhere = strcmp(zTable, "stat")==0 ? "table_name" : "to_table_name";
+  int rc;
+
+  snprintf(zPath, sizeof(zPath),
+      DOLTLITE_TEST_TMPDIR "/diff_shadow_%s_%d_%d_%d.db",
+      zTable, bReversePrep, bReverseFin, bCloseV2First);
+  removeDbFiles(zPath);
+  check("dsh_open", open_db(zPath, &db)==SQLITE_OK);
+  snprintf(zSql, sizeof(zSql),
+      "CREATE TABLE %s(id INTEGER PRIMARY KEY, v TEXT);"
+      "INSERT INTO %s VALUES(1, 'init');", zTable, zTable);
+  check("dsh_seed", execSql(db, zSql)==SQLITE_OK);
+
+  if( !bReversePrep ){
+    snprintf(zSql, sizeof(zSql),
+        "SELECT %s FROM dolt_diff_%s('HEAD', 'WORKING') WHERE %s='%s'",
+        zFnCol, zTable, zFnWhere, zTable);
+    check("dsh_prep_fn", sqlite3_prepare_v2(db, zSql, -1, &sFn, 0)==SQLITE_OK);
+    check("dsh_step_fn1", sqlite3_step(sFn)==SQLITE_ROW);
+    check("dsh_val_fn1", sqlite3_column_text(sFn, 0)
+        && strcmp((const char*)sqlite3_column_text(sFn, 0), zFnExpect)==0);
+    check("dsh_done_fn1", sqlite3_step(sFn)==SQLITE_DONE);
+
+    snprintf(zSql, sizeof(zSql),
+        "SELECT diff_type, to_id FROM dolt_diff_%s WHERE to_id=1", zTable);
+    check("dsh_prep_tbl", sqlite3_prepare_v2(db, zSql, -1, &sTbl, 0)==SQLITE_OK);
+    check("dsh_step_tbl1", sqlite3_step(sTbl)==SQLITE_ROW);
+    check("dsh_val_tbl1", sqlite3_column_text(sTbl, 0)
+        && strcmp((const char*)sqlite3_column_text(sTbl, 0), "added")==0
+        && sqlite3_column_int(sTbl, 1)==1);
+    check("dsh_done_tbl1", sqlite3_step(sTbl)==SQLITE_DONE);
+  }else{
+    snprintf(zSql, sizeof(zSql),
+        "SELECT diff_type, to_id FROM dolt_diff_%s WHERE to_id=1", zTable);
+    check("dsh_rprep_tbl", sqlite3_prepare_v2(db, zSql, -1, &sTbl, 0)==SQLITE_OK);
+    check("dsh_rstep_tbl1", sqlite3_step(sTbl)==SQLITE_ROW);
+    check("dsh_rval_tbl1", sqlite3_column_text(sTbl, 0)
+        && strcmp((const char*)sqlite3_column_text(sTbl, 0), "added")==0
+        && sqlite3_column_int(sTbl, 1)==1);
+    check("dsh_rdone_tbl1", sqlite3_step(sTbl)==SQLITE_DONE);
+
+    snprintf(zSql, sizeof(zSql),
+        "SELECT %s FROM dolt_diff_%s('HEAD', 'WORKING') WHERE %s='%s'",
+        zFnCol, zTable, zFnWhere, zTable);
+    check("dsh_rprep_fn", sqlite3_prepare_v2(db, zSql, -1, &sFn, 0)==SQLITE_OK);
+    check("dsh_rstep_fn1", sqlite3_step(sFn)==SQLITE_ROW);
+    check("dsh_rval_fn1", sqlite3_column_text(sFn, 0)
+        && strcmp((const char*)sqlite3_column_text(sFn, 0), zFnExpect)==0);
+    check("dsh_rdone_fn1", sqlite3_step(sFn)==SQLITE_DONE);
+  }
+
+  /* Both statements are still alive: reset and re-step both to verify neither
+  ** vtab lost its inner module dispatch. */
+  sqlite3_reset(sFn);
+  check("dsh_restep_fn", sqlite3_step(sFn)==SQLITE_ROW);
+  check("dsh_reval_fn", sqlite3_column_text(sFn, 0)
+      && strcmp((const char*)sqlite3_column_text(sFn, 0), zFnExpect)==0);
+  check("dsh_redone_fn", sqlite3_step(sFn)==SQLITE_DONE);
+
+  sqlite3_reset(sTbl);
+  check("dsh_restep_tbl", sqlite3_step(sTbl)==SQLITE_ROW);
+  check("dsh_reval_tbl", sqlite3_column_text(sTbl, 0)
+      && strcmp((const char*)sqlite3_column_text(sTbl, 0), "added")==0);
+  check("dsh_redone_tbl", sqlite3_step(sTbl)==SQLITE_DONE);
+
+  if( bCloseV2First ){
+    rc = sqlite3_close_v2(db);
+    check("dsh_close_v2", rc==SQLITE_OK);
+  }
+  if( !bReverseFin ){
+    check("dsh_fin_fn", sqlite3_finalize(sFn)==SQLITE_OK);
+    check("dsh_fin_tbl", sqlite3_finalize(sTbl)==SQLITE_OK);
+  }else{
+    check("dsh_rfin_tbl", sqlite3_finalize(sTbl)==SQLITE_OK);
+    check("dsh_rfin_fn", sqlite3_finalize(sFn)==SQLITE_OK);
+  }
+  if( !bCloseV2First ){
+    check("dsh_close", sqlite3_close(db)==SQLITE_OK);
+  }
+  removeDbFiles(zPath);
+}
+
+static void run_dolt_diff_shadow_stmt_lifecycle(void){
+  static const char *const azTables[] = { "stat", "summary" };
+  int ti, rp, rf, cv2;
+
+  printf("=== Dolt Diff Shadow Statement Lifecycle Test (#6631) ===\n\n");
+
+  for(ti=0; ti<2; ti++){
+    for(rp=0; rp<2; rp++){
+      for(rf=0; rf<2; rf++){
+        for(cv2=0; cv2<2; cv2++){
+          check_diff_shadow_pair(azTables[ti], rp, rf, cv2);
+        }
+      }
+    }
+  }
+
+  /* Same-query joins, views, ALTER/DROP while both statements remain open,
+  ** empty-paren TVF call, PRAGMA module_list, and sqlite3_drop_modules(). */
+  for(ti=0; ti<2; ti++){
+    const char *zTbl = azTables[ti];
+    const char *zFnCol = ti==0 ? "rows_added" : "diff_type";
+    const char *zFnExpect = ti==0 ? "1" : "added";
+    const char *zFnWhere = ti==0 ? "table_name" : "to_table_name";
+    char zPath[256];
+    char zSql[512];
+    sqlite3 *db = 0;
+    sqlite3_stmt *sFn = 0;
+    sqlite3_stmt *sTbl = 0;
+    sqlite3_stmt *sTbl2 = 0;
+
+    snprintf(zPath, sizeof(zPath),
+        DOLTLITE_TEST_TMPDIR "/diff_shadow_coexist_%s.db", zTbl);
+    removeDbFiles(zPath);
+    check("dsh_co_open", open_db(zPath, &db)==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql),
+        "CREATE TABLE %s(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO %s VALUES(1, 'a');", zTbl, zTbl);
+    check("dsh_co_seed", execSql(db, zSql)==SQLITE_OK);
+
+    /* Join TVF and row-diff in one query, both orders. */
+    snprintf(zSql, sizeof(zSql),
+        "SELECT f.%s || '|' || d.diff_type || '|' || d.to_id "
+        "FROM dolt_diff_%s('HEAD','WORKING') f "
+        "JOIN dolt_diff_%s d ON d.to_id=1 WHERE f.%s='%s'",
+        zFnCol, zTbl, zTbl, zFnWhere, zTbl);
+    {
+      char zExpect[64];
+      snprintf(zExpect, sizeof(zExpect), "%s|added|1", zFnExpect);
+      check("dsh_join_fn_tbl", strcmp(queryScalarText(db, zSql), zExpect)==0);
+    }
+    snprintf(zSql, sizeof(zSql),
+        "SELECT d.diff_type || '|' || f.%s "
+        "FROM dolt_diff_%s d "
+        "JOIN dolt_diff_%s('HEAD','WORKING') f ON f.%s='%s' WHERE d.to_id=1",
+        zFnCol, zTbl, zTbl, zFnWhere, zTbl);
+    {
+      char zExpect[64];
+      snprintf(zExpect, sizeof(zExpect), "added|%s", zFnExpect);
+      check("dsh_join_tbl_fn", strcmp(queryScalarText(db, zSql), zExpect)==0);
+    }
+
+    /* Empty-paren call stays TVF and requires refs even when table exists. */
+    snprintf(zSql, sizeof(zSql), "SELECT * FROM dolt_diff_%s()", zTbl);
+    {
+      char zNeed[64];
+      snprintf(zNeed, sizeof(zNeed), "dolt_diff_%s requires from_ref and to_ref", zTbl);
+      check("dsh_empty_parens_is_tvf", execErrorHas(db, zSql, zNeed, 0));
+    }
+
+    /* PRAGMA module_list reports exactly one entry for dolt_diff_<tbl>. */
+    snprintf(zSql, sizeof(zSql),
+        "SELECT count(*) FROM pragma_module_list WHERE lower(name)='dolt_diff_%s'",
+        zTbl);
+    check("dsh_module_list_single", strcmp(queryScalarText(db, zSql), "1")==0);
+
+    /* Keep both statements live (prepared, reset, unfinalized) across ALTER
+    ** TABLE, DROP TABLE, and sqlite3_drop_modules(). */
+    snprintf(zSql, sizeof(zSql),
+        "SELECT %s FROM dolt_diff_%s('HEAD','WORKING') WHERE %s='%s'",
+        zFnCol, zTbl, zFnWhere, zTbl);
+    check("dsh_live_fn", sqlite3_prepare_v2(db, zSql, -1, &sFn, 0)==SQLITE_OK);
+    check("dsh_live_fn_step", sqlite3_step(sFn)==SQLITE_ROW);
+    check("dsh_live_fn_reset", sqlite3_reset(sFn)==SQLITE_OK);
+
+    snprintf(zSql, sizeof(zSql),
+        "SELECT diff_type, to_id FROM dolt_diff_%s WHERE to_id=1", zTbl);
+    check("dsh_live_tbl", sqlite3_prepare_v2(db, zSql, -1, &sTbl, 0)==SQLITE_OK);
+    check("dsh_live_tbl_step", sqlite3_step(sTbl)==SQLITE_ROW);
+    check("dsh_live_tbl_reset", sqlite3_reset(sTbl)==SQLITE_OK);
+
+    snprintf(zSql, sizeof(zSql), "ALTER TABLE %s ADD COLUMN extra TEXT;", zTbl);
+    check("dsh_alter_live", execSql(db, zSql)==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql),
+        "SELECT to_extra FROM dolt_diff_%s WHERE to_id=1", zTbl);
+    check("dsh_live_tbl2", sqlite3_prepare_v2(db, zSql, -1, &sTbl2, 0)==SQLITE_OK);
+    check("dsh_live_tbl2_step", sqlite3_step(sTbl2)==SQLITE_ROW);
+    check("dsh_live_tbl2_reset", sqlite3_reset(sTbl2)==SQLITE_OK);
+
+    /* Commit so HEAD~1..HEAD exists after DROP TABLE. */
+    check("dsh_commit_before_drop",
+        execSql(db, "SELECT dolt_commit('-Am','with table');")==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql), "DROP TABLE %s;", zTbl);
+    check("dsh_drop_live", execSql(db, zSql)==SQLITE_OK);
+    snprintf(zSql, sizeof(zSql), "SELECT * FROM dolt_diff_%s", zTbl);
+    {
+      char zNeed[64];
+      snprintf(zNeed, sizeof(zNeed), "dolt_diff_%s requires from_ref and to_ref", zTbl);
+      check("dsh_bare_after_drop_is_tvf", execErrorHas(db, zSql, zNeed, 0));
+    }
+
+    /* Dropping all modules while statements still hold both pMod and pAltMod
+    ** must keep each module alive until its statement finalizes. */
+    check("dsh_drop_modules", sqlite3_drop_modules(db, 0)==SQLITE_OK);
+    check("dsh_fin_live_tbl2", sqlite3_finalize(sTbl2)==SQLITE_OK);
+    check("dsh_fin_live_fn", sqlite3_finalize(sFn)==SQLITE_OK);
+    check("dsh_fin_live_tbl", sqlite3_finalize(sTbl)==SQLITE_OK);
+    check("dsh_co_close", sqlite3_close(db)==SQLITE_OK);
+    removeDbFiles(zPath);
+  }
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -29683,7 +29895,8 @@ static const RegressionCase aCases[] = {
   { "fast_open_lazy_register", "Fast Cold Open, Lazy Registration & PRAGMA table_list Test", run_fast_open_lazy_register },
   { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache },
   { "json_diff_and_merge", "JSON Diff & Key-Level 3-Way JSON Merge Test", run_json_diff_and_merge },
-  { "fast_lock_wait_fairness", "Fast Exclusive Lock FIFO Waiter Fairness & Same-Second Moved DB Test", run_fast_lock_wait_fairness }
+  { "fast_lock_wait_fairness", "Fast Exclusive Lock FIFO Waiter Fairness & Same-Second Moved DB Test", run_fast_lock_wait_fairness },
+  { "dolt_diff_shadow_stmt_lifecycle", "Dolt Diff Shadow Statement Lifecycle Test (#6631)", run_dolt_diff_shadow_stmt_lifecycle }
 };
 
 static int run_case_by_name(const char *zName){

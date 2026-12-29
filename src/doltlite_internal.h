@@ -523,7 +523,8 @@ int doltliteCatalogRenameMate(
 const sqlite3_module *doltliteBlameTableModule(void);
 const sqlite3_module *doltliteDiffTableModule(void);
 const sqlite3_module *doltliteShieldInner(Module*);
-void doltliteShieldSetInner(Module*, const sqlite3_module*);
+Module *doltliteShieldGetOrCreateAltModule(sqlite3*, Module*,
+                                           const sqlite3_module*, void*);
 const sqlite3_module *doltliteWorkspaceTableModule(void);
 int doltliteRefreshConstraintViolationTables(sqlite3 *db);
 const sqlite3_module *doltliteConstraintViolationTableModule(void);

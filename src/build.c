@@ -506,6 +506,9 @@ Table *sqlite3LocateTable(
       if( pMod==0 ){
         pMod = doltliteLazyModuleRegister(db, zName);
       }
+      if( pMod ){
+        pMod = doltliteDiffShadowModule(db, pMod);
+      }
 #endif
       if( pMod==0 && sqlite3_strnicmp(zName, "pragma_", 7)==0 ){
         pMod = sqlite3PragmaVtabRegister(db, zName);
@@ -577,6 +580,7 @@ Table *sqlite3LocateTableItem(
   const char *zDb;
 #if defined(DOLTLITE_PROLLY) && !defined(SQLITE_OMIT_VIRTUALTABLE)
   ExprList *pSavedHistoricalArgs;
+  u8 bSavedTabFunc;
   Table *pTab;
 #endif
   if( p->fg.fixedSchema ){
@@ -589,10 +593,13 @@ Table *sqlite3LocateTableItem(
   }
 #if defined(DOLTLITE_PROLLY) && !defined(SQLITE_OMIT_VIRTUALTABLE)
   pSavedHistoricalArgs = pParse->db->pDoltliteHistoricalArgs;
+  bSavedTabFunc = pParse->db->bDoltliteTabFunc;
   pParse->db->pDoltliteHistoricalArgs =
       p->fg.isTabFunc ? p->u1.pFuncArg : 0;
+  pParse->db->bDoltliteTabFunc = p->fg.isTabFunc;
   pTab = sqlite3LocateTable(pParse, flags, p->zName, zDb);
   pParse->db->pDoltliteHistoricalArgs = pSavedHistoricalArgs;
+  pParse->db->bDoltliteTabFunc = bSavedTabFunc;
   if( pTab && IsVirtual(pTab)
    && pTab->u.vtab.nArg>0
    && pTab->u.vtab.azArg[0]

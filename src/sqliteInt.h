@@ -1866,6 +1866,7 @@ struct sqlite3 {
 #ifdef DOLTLITE_PROLLY
   ExprList *pDoltliteHistoricalArgs;
   u8 bDoltliteHistoricalCheck;  /* Inside a per-ref schema comparison */
+  u8 bDoltliteTabFunc;          /* Current SrcItem used table-valued call syntax */
 #endif
 #endif
   Hash aFunc;                   /* Hash table of connection functions */
@@ -5710,7 +5711,8 @@ Module *doltliteHistoricalModuleRegister(sqlite3*,const char*);
 int doltliteHistoricalModuleStale(sqlite3*,Module*);
 int doltliteBlameModuleStale(sqlite3*,Module*);
 void doltliteHistoricalModulesReset(sqlite3*);
-void doltliteDiffShadowPrepare(sqlite3*,Module*);
+Module *doltliteDiffShadowModule(sqlite3*,Module*);
+Module *doltliteShieldAltModule(Module*);
 #endif
 #if !defined(SQLITE_OMIT_BLOB_LITERAL)
 void *sqlite3HexToBlob(sqlite3*, const char *z, int n);

@@ -1292,6 +1292,14 @@ static void disconnectAllVtab(sqlite3 *db){
     if( pMod->pEpoTab ){
       sqlite3VtabDisconnect(db, pMod->pEpoTab);
     }
+#ifdef DOLTLITE_PROLLY
+    {
+      Module *pAlt = doltliteShieldAltModule(pMod);
+      if( pAlt && pAlt->pEpoTab ){
+        sqlite3VtabDisconnect(db, pAlt->pEpoTab);
+      }
+    }
+#endif
   }
   sqlite3VtabUnlockList(db);
   sqlite3BtreeLeaveAll(db);
@@ -1522,6 +1530,12 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   for(i=sqliteHashFirst(&db->aModule); i; i=sqliteHashNext(i)){
     Module *pMod = (Module *)sqliteHashData(i);
     sqlite3VtabEponymousTableClear(db, pMod);
+#ifdef DOLTLITE_PROLLY
+    {
+      Module *pAlt = doltliteShieldAltModule(pMod);
+      if( pAlt ) sqlite3VtabEponymousTableClear(db, pAlt);
+    }
+#endif
     sqlite3VtabModuleUnref(db, pMod);
   }
   sqlite3HashClear(&db->aModule);
