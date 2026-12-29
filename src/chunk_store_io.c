@@ -893,7 +893,7 @@ int csDrainPendingToWal(ChunkStore *cs){
     origWalOffset = cs->wal.iWalOffset;
 
     if( !cs->isBuffer ){
-      rc = csOsLockExclusive(cs->file.pFile, 100);
+      rc = csAcquirePublishLock(cs, cs->xDefaultBusy, cs->pDefaultBusyArg);
       if( rc!=SQLITE_OK ) return rc;
       drainLocked = 1;
       pDrainFile = cs->file.pFile;

@@ -1,4 +1,5 @@
 #include <unistd.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -2308,6 +2309,173 @@ static void test_reader_during_publication_wait(void){
   remove(readyPath);
 }
 
+static void test_pending_drain_respects_busy_timeout(void){
+  const char *path = DOLTLITE_TEST_TMPDIR "/multi_process_drain_busy.db";
+  sqlite3 *db = 0;
+  int holdReady[2], holdRelease[2];
+  pid_t holder, writer;
+  int status;
+  char ch;
+
+  printf("--- Pending WAL drain respects busy_timeout (#6638) ---\n");
+  remove(path);
+
+  check("mp_drain_busy_setup_open", sqlite3_open(path, &db)==SQLITE_OK);
+  check("mp_drain_busy_setup_ddl",
+        dlExecSqlQuiet(db,
+          "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);"
+          "SELECT dolt_commit('-Am','init');")==SQLITE_OK);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Case 1: reader holds SHARED for 500ms (> old 100ms drain cap); writer with
+  ** 10s busy_timeout triggers multiple pending drains and commits cleanly. */
+  mpPipe(holdReady);
+  mpPipe(holdRelease);
+  holder = fork();
+  if( holder<0 ){ perror("fork"); _exit(1); }
+  if( holder==0 ){
+    sqlite3_vfs *vfs = sqlite3_vfs_find(0);
+    sqlite3_file *file = (sqlite3_file*)calloc(1, vfs->szOsFile);
+    char zOpen[512];
+    int flags = 0;
+    alarm(30);
+    close(holdReady[0]);
+    close(holdRelease[1]);
+    memset(zOpen, 0, sizeof(zOpen));
+    snprintf(zOpen, sizeof(zOpen)-2, "%s", path);
+    if( vfs->xOpen(vfs, zOpen, file,
+        SQLITE_OPEN_MAIN_DB|SQLITE_OPEN_READWRITE, &flags)!=SQLITE_OK ){
+      _exit(2);
+    }
+    if( file->pMethods->xLock(file, SQLITE_LOCK_SHARED)!=SQLITE_OK ) _exit(3);
+    mpWrite(holdReady[1], "r");
+    mpRead(holdRelease[0], &ch);
+    if( file->pMethods->xUnlock(file, SQLITE_LOCK_NONE)!=SQLITE_OK ) _exit(4);
+    if( file->pMethods->xClose(file)!=SQLITE_OK ) _exit(5);
+    free(file);
+    _exit(0);
+  }
+  close(holdReady[1]);
+  close(holdRelease[0]);
+  mpRead(holdReady[0], &ch);
+
+  writer = fork();
+  if( writer<0 ){ perror("fork"); _exit(1); }
+  if( writer==0 ){
+    int rc;
+    alarm(30);
+    close(holdReady[0]);
+    close(holdRelease[1]);
+    setenv("DOLTLITE_CHUNK_PENDING_DRAIN_LIMIT", "32768", 1);
+    if( sqlite3_open(path, &db)!=SQLITE_OK ) _exit(1);
+    sqlite3_busy_timeout(db, 10000);
+    rc = dlExecSqlQuiet(db,
+      "BEGIN;"
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<600)"
+      "  INSERT INTO t(v) SELECT randomblob(2000) FROM n;"
+      "COMMIT;");
+    sqlite3_close(db);
+    if( rc==SQLITE_OK ) _exit(0);
+    if( rc==SQLITE_BUSY ) _exit(10);
+    _exit(3);
+  }
+
+  sqlite3_sleep(500);
+  mpWrite(holdRelease[1], "g");
+  check("mp_drain_busy_holder1_exit", waitpid(holder, &status, 0)==holder);
+  check("mp_drain_busy_holder1_ok", WIFEXITED(status) && WEXITSTATUS(status)==0);
+  check("mp_drain_busy_writer1_exit", waitpid(writer, &status, 0)==writer);
+  check("mp_drain_busy_writer1_committed",
+        WIFEXITED(status) && WEXITSTATUS(status)==0);
+  close(holdReady[0]);
+  close(holdRelease[1]);
+
+  check("mp_drain_busy_reopen1", sqlite3_open(path, &db)==SQLITE_OK);
+  check("mp_drain_busy_count1",
+        strcmp(queryScalarText(db, "SELECT count(*) FROM t"), "600")==0);
+  check("mp_drain_busy_integrity1",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  sqlite3_close(db);
+  db = 0;
+
+  /* Case 2: reader keeps SHARED held past the writer's 400ms busy_timeout;
+  ** writer must wait out the timeout, return SQLITE_BUSY, and leave DB intact. */
+  mpPipe(holdReady);
+  mpPipe(holdRelease);
+  holder = fork();
+  if( holder<0 ){ perror("fork"); _exit(1); }
+  if( holder==0 ){
+    sqlite3_vfs *vfs = sqlite3_vfs_find(0);
+    sqlite3_file *file = (sqlite3_file*)calloc(1, vfs->szOsFile);
+    char zOpen[512];
+    int flags = 0;
+    alarm(30);
+    close(holdReady[0]);
+    close(holdRelease[1]);
+    memset(zOpen, 0, sizeof(zOpen));
+    snprintf(zOpen, sizeof(zOpen)-2, "%s", path);
+    if( vfs->xOpen(vfs, zOpen, file,
+        SQLITE_OPEN_MAIN_DB|SQLITE_OPEN_READWRITE, &flags)!=SQLITE_OK ){
+      _exit(2);
+    }
+    if( file->pMethods->xLock(file, SQLITE_LOCK_SHARED)!=SQLITE_OK ) _exit(3);
+    mpWrite(holdReady[1], "r");
+    mpRead(holdRelease[0], &ch);
+    if( file->pMethods->xUnlock(file, SQLITE_LOCK_NONE)!=SQLITE_OK ) _exit(4);
+    if( file->pMethods->xClose(file)!=SQLITE_OK ) _exit(5);
+    free(file);
+    _exit(0);
+  }
+  close(holdReady[1]);
+  close(holdRelease[0]);
+  mpRead(holdReady[0], &ch);
+
+  writer = fork();
+  if( writer<0 ){ perror("fork"); _exit(1); }
+  if( writer==0 ){
+    int rc;
+    struct timeval tv0, tv1;
+    long elapsedMs;
+    alarm(30);
+    close(holdReady[0]);
+    close(holdRelease[1]);
+    setenv("DOLTLITE_CHUNK_PENDING_DRAIN_LIMIT", "32768", 1);
+    if( sqlite3_open(path, &db)!=SQLITE_OK ) _exit(1);
+    sqlite3_busy_timeout(db, 400);
+    gettimeofday(&tv0, 0);
+    rc = dlExecSqlQuiet(db,
+      "BEGIN;"
+      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<600)"
+      "  INSERT INTO t(v) SELECT randomblob(2000) FROM n;"
+      "COMMIT;");
+    gettimeofday(&tv1, 0);
+    elapsedMs = (tv1.tv_sec - tv0.tv_sec)*1000L
+              + (tv1.tv_usec - tv0.tv_usec)/1000L;
+    sqlite3_close(db);
+    if( rc==SQLITE_BUSY && elapsedMs>=350 ) _exit(10);
+    if( rc==SQLITE_BUSY ) _exit(11);
+    _exit(3);
+  }
+
+  check("mp_drain_busy_writer2_exit", waitpid(writer, &status, 0)==writer);
+  check("mp_drain_busy_writer2_timed_out",
+        WIFEXITED(status) && WEXITSTATUS(status)==10);
+  mpWrite(holdRelease[1], "g");
+  check("mp_drain_busy_holder2_exit", waitpid(holder, &status, 0)==holder);
+  check("mp_drain_busy_holder2_ok", WIFEXITED(status) && WEXITSTATUS(status)==0);
+  close(holdReady[0]);
+  close(holdRelease[1]);
+
+  check("mp_drain_busy_reopen2", sqlite3_open(path, &db)==SQLITE_OK);
+  check("mp_drain_busy_count2",
+        strcmp(queryScalarText(db, "SELECT count(*) FROM t"), "600")==0);
+  check("mp_drain_busy_integrity2",
+        strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0);
+  sqlite3_close(db);
+  remove(path);
+}
+
 static int schemaRaceSend = -1;
 static int schemaRaceRecv = -1;
 static int schemaRaceFired = 0;
@@ -2448,6 +2616,7 @@ int main(){
   test_many_process_commit_contention();
   test_reader_waits_for_publishing_writer();
   test_reader_during_publication_wait();
+  test_pending_drain_respects_busy_timeout();
 
   return dlTestSummary();
 }

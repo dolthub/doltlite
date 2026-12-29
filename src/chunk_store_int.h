@@ -64,6 +64,7 @@ static SQLITE_INLINE int csMaxWriteSlice(sqlite3_file *pFile){
 int csFileLock(sqlite3_vfs *pVfs, const char *path, int openFlags,
                CsFileLock *ppFile, char **pzName);
 int csOsLockExclusive(sqlite3_file *pFile, int maxRetries);
+int csAcquirePublishLock(ChunkStore *cs, int (*xBusy)(void*), void *pBusyArg);
 int csReadLock(ChunkStore *cs, CsReadLock *pLock);
 #if defined(SQLITE_WASM) || defined(__EMSCRIPTEN__)
 int csWasmReplaceLockedFile(ChunkStore *cs, const char *zTmp, int *pRetainTmp, int *pReplaced);
