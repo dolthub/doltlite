@@ -1,0 +1,36 @@
+# Allowlisted direct calls to csOsLockExclusive(), csFileLock(), and
+# sqlite3OsLock() in DoltLite-owned sources.
+#
+# User-facing paths must use csAcquirePublishLock(cs, xBusy, pBusyArg) or
+# csFileLockWithBusy(..., xBusy, pBusyArg, ...) so PRAGMA busy_timeout is
+# respected (see #6638). Entries here are limited to low-level lock
+# primitives, busy-retry wrappers themselves, and explicitly best-effort
+# non-blocking maintenance paths (such as close-time cleanup and rollback
+# tail reclaim).
+
+# Busy-handler retry wrapper around csFileLock() itself.
+src/chunk_file.c:csFileLockWithBusy
+
+# Best-effort unsealed tail reclaim (only called with bNeedLock=1 from
+# csReclaimTail() on rollback/reload, where callers ignore failure and must
+# not stall on busy_timeout while a reader holds SHARED).
+src/chunk_file.c:csTruncateUnsealedTail
+
+# Best-effort close-time maintenance: skip silently if contended.
+src/chunk_store.c:csTrimZeroTail
+src/chunk_store.c:csWriteCleanCloseMarker
+
+# Busy-handler publish-lock escalation helper itself (SHARED -> RESERVED ->
+# EXCLUSIVE with xBusy retries).
+src/chunk_store_commit.c:csAcquirePublishLock
+
+# Low-level lock primitives and graph-lock acquire helpers whose callers
+# wrap them in busy-handler loops (chunkStoreLockAndRefresh*, csOpenWithOptions).
+src/chunk_store_lock.c:csReadLock
+src/chunk_store_lock.c:csFileLockPromote
+src/chunk_store_lock.c:csOsLockExclusive
+src/chunk_store_lock.c:csFileRelockEx
+src/chunk_store_lock.c:csAcquireGraphFileLockEx
+
+# Best-effort non-blocking close-marker adoption (void; skips if busy).
+src/chunk_store_lock.c:csAdoptPeerCloseMarker

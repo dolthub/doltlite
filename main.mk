@@ -335,6 +335,8 @@ lint:
 	@bash $(TOP)/test/lint_no_raw_os_fileio.sh $(TOP)/src
 	@bash $(TOP)/test/lint_ref_writers.sh $(TOP)
 	@bash $(TOP)/test/lint_ref_writers.sh --selftest
+	@bash $(TOP)/test/lint_lock_busy.sh $(TOP)
+	@bash $(TOP)/test/lint_lock_busy.sh --selftest
 	@bash $(TOP)/test/lint_sql_qualification.sh $(TOP)/src
 	@bash $(TOP)/test/lint_sql_qualification.sh --selftest
 	@bash $(TOP)/test/lint_export_filters.sh $(TOP)/src
