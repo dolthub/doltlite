@@ -402,4 +402,242 @@ do_execsql_test user-system-tables-vtabs {
   PRAGMA integrity_check;
 } {modified v1 v2 2 v1 sys2 0 modified 1 0 2 1 modified 1 2 2 0 0 1 1 1 ok}
 
+# ---------------------------------------------------------------------------
+# 7. Case-insensitive collisions (STAT, Summary, Diff_Stat) and prefix-chaining
+#    user table names (diff_stat, diff_summary, schema_conflicts).
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test mixed-case-stat-summary-create {
+  CREATE TABLE "STAT"(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO "STAT" VALUES (1, 's1');
+  CREATE TABLE "Summary"(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO "Summary" VALUES (1, 'm1');
+  CREATE TABLE "Diff_Stat"(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO "Diff_Stat" VALUES (1, 'ds1');
+  CREATE TABLE diff_summary(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO diff_summary VALUES (1, 'dsum1');
+  CREATE TABLE schema_conflicts(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO schema_conflicts VALUES (1, 'sc1');
+  SELECT length(dolt_commit('-Am', 'mixed case seed')) = 40;
+  UPDATE "STAT" SET v = 's2' WHERE id = 1;
+  UPDATE "Summary" SET v = 'm2' WHERE id = 1;
+  UPDATE "Diff_Stat" SET v = 'ds2' WHERE id = 1;
+  UPDATE diff_summary SET v = 'dsum2' WHERE id = 1;
+  UPDATE schema_conflicts SET v = 'sc2' WHERE id = 1;
+} {1}
+
+do_execsql_test mixed-case-stat-summary-coexist {
+  SELECT diff_type, to_v FROM "dolt_diff_STAT" WHERE diff_type = 'modified';
+  SELECT diff_type, to_v FROM dolt_diff_stat WHERE diff_type = 'modified';
+  SELECT rows_modified FROM "dolt_diff_STAT"('HEAD', 'WORKING') WHERE table_name = 'STAT';
+  SELECT rows_modified FROM dolt_diff_stat('HEAD', 'WORKING') WHERE table_name = 'STAT';
+  SELECT diff_type, to_v FROM "dolt_diff_Summary" WHERE diff_type = 'modified';
+  SELECT diff_type, to_v FROM dolt_diff_summary WHERE diff_type = 'modified';
+  SELECT diff_type FROM "dolt_diff_Summary"('HEAD', 'WORKING') WHERE to_table_name = 'Summary';
+  SELECT diff_type FROM dolt_diff_summary('HEAD', 'WORKING') WHERE to_table_name = 'Summary';
+  SELECT f.rows_modified, d.to_v
+    FROM "dolt_diff_STAT"('HEAD', 'WORKING') f
+    JOIN "dolt_diff_STAT" d
+   WHERE f.table_name = 'STAT' AND d.diff_type = 'modified';
+  SELECT diff_type, to_v FROM "dolt_diff_Diff_Stat" WHERE diff_type = 'modified';
+  SELECT diff_type, to_v FROM dolt_diff_diff_summary WHERE diff_type = 'modified';
+  SELECT diff_type, to_v FROM dolt_diff_schema_conflicts WHERE diff_type = 'modified';
+  SELECT count(*) FROM dolt_schema_conflicts;
+} {modified s2 modified s2 1 1 modified m2 modified m2 modified modified 1 s2 modified ds2 modified dsum2 modified sc2 0}
+
+do_execsql_test mixed-case-stat-alter-rename-drop {
+  ALTER TABLE "STAT" ADD COLUMN extra TEXT;
+  SELECT count(to_extra) FROM "dolt_diff_STAT";
+  SELECT count(our_extra) FROM "dolt_conflicts_STAT";
+  SELECT count(extra) FROM "dolt_constraint_violations_STAT";
+  ALTER TABLE "STAT" RENAME TO "STAT_REN";
+  SELECT count(*) >= 1 FROM "dolt_diff_STAT_REN";
+  SELECT count(*) FROM "dolt_conflicts_STAT_REN";
+} {0 0 0 1 0}
+
+do_catchsql_test mixed-case-stat-bare-after-rename {
+  SELECT * FROM dolt_diff_stat
+} {1 {dolt_diff_stat requires from_ref and to_ref}}
+
+do_catchsql_test mixed-case-stat-conflicts-gone-after-rename {
+  SELECT * FROM "dolt_conflicts_STAT"
+} {1 {no such table: dolt_conflicts_STAT}}
+
+# Prefix-chaining dolt_diff_t is blocked by reserved dolt_* guard.
+do_catchsql_test reserved-dolt-diff-t {
+  CREATE TABLE dolt_diff_t(id INTEGER PRIMARY KEY)
+} {1 {table names beginning with dolt_ are reserved for internal use}}
+
+# ---------------------------------------------------------------------------
+# 8. Special-character & very long table names (and special column names)
+#    across all 7 dynamic vtab prefix families, diff_stat/summary, patch,
+#    merge conflict/resolve, and workspace discard.
+# ---------------------------------------------------------------------------
+reset_db
+execsql { CREATE TABLE sentinel_x(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO sentinel_x VALUES(1, 'safe'); }
+
+set long_tbl [string repeat "t" 180]
+set special_names [list \
+  {space}       {a b} \
+  {dquote}      {a"b} \
+  {squote}      {a'b} \
+  {metachar}    {t;DROP TABLE sentinel_x} \
+  {longname}    $long_tbl \
+]
+
+proc sql_ident {s} {
+  return "\"[string map {\" \"\"} $s]\""
+}
+proc sql_str {s} {
+  return "'[string map {' ''} $s]'"
+}
+
+foreach {label tname} $special_names {
+  set qt [sql_ident $tname]
+  set sq [sql_str $tname]
+  set qdiff [sql_ident "dolt_diff_$tname"]
+  set qhist [sql_ident "dolt_history_$tname"]
+  set qat   [sql_ident "dolt_at_$tname"]
+  set qws   [sql_ident "dolt_workspace_$tname"]
+  set qbl   [sql_ident "dolt_blame_$tname"]
+  set qcf   [sql_ident "dolt_conflicts_$tname"]
+  set qcv   [sql_ident "dolt_constraint_violations_$tname"]
+
+  do_execsql_test special-$label-vtabs "
+    CREATE TABLE ${qt}(id INTEGER PRIMARY KEY, \"v\"\"1\" TEXT);
+    INSERT INTO $qt VALUES (1, 'base');
+    SELECT count(*) FROM $qcf;
+    SELECT count(*) FROM $qcv;
+    SELECT length(dolt_commit('-Am', 'seed $label')) = 40;
+    UPDATE $qt SET \"v\"\"1\" = 'work' WHERE id = 1;
+    SELECT diff_type, \"from_v\"\"1\", \"to_v\"\"1\" FROM $qdiff WHERE diff_type = 'modified';
+    SELECT count(*) FROM $qhist;
+    SELECT \"v\"\"1\" FROM ${qat}('HEAD') WHERE id = 1;
+    SELECT \"v\"\"1\" FROM ${qat}('WORKING') WHERE id = 1;
+    SELECT count(*) FROM $qws;
+    UPDATE $qws SET staged = 1 WHERE id = 1;
+    UPDATE $qws SET staged = 0 WHERE id = 1;
+    DELETE FROM $qws WHERE staged = 0;
+    SELECT \"v\"\"1\" FROM $qt WHERE id = 1;
+    SELECT message FROM $qbl WHERE id = 1;
+    UPDATE $qt SET \"v\"\"1\" = 'work2' WHERE id = 1;
+    SELECT rows_modified FROM dolt_diff_stat('HEAD', 'WORKING', $sq);
+    SELECT diff_type FROM dolt_diff_summary('HEAD', 'WORKING', $sq);
+    SELECT count(*) >= 1 FROM dolt_patch('HEAD', 'WORKING', $sq);
+    SELECT length(dolt_commit('-Am', 'work2 $label')) = 40;
+    SELECT v FROM sentinel_x WHERE id = 1;
+  " [list 0 0 1 modified base work 1 base work 1 base "seed $label" 1 modified 1 1 safe]
+
+  # Merge conflict + resolve on special-char table name.
+  do_execsql_test special-$label-merge-setup "
+    SELECT dolt_checkout('-b', 'side_$label');
+    UPDATE $qt SET \"v\"\"1\" = 'theirs' WHERE id = 1;
+    SELECT length(dolt_commit('-Am', 'side $label')) = 40;
+    SELECT dolt_checkout('main');
+    UPDATE $qt SET \"v\"\"1\" = 'ours' WHERE id = 1;
+    SELECT length(dolt_commit('-Am', 'main $label')) = 40;
+    BEGIN;
+  " {0 1 0 1}
+  do_catchsql_test special-$label-merge-conflict "SELECT dolt_merge('side_$label')" \
+    {1 {Merge has 1 conflict(s). Resolve and then commit with dolt_commit.}}
+  do_execsql_test special-$label-merge-resolve "
+    SELECT \"our_v\"\"1\", \"their_v\"\"1\" FROM $qcf;
+    SELECT dolt_conflicts_resolve('--ours', $sq);
+    SELECT count(*) FROM $qcf;
+    ROLLBACK;
+    SELECT v FROM sentinel_x WHERE id = 1;
+  " {ours theirs 0 0 safe}
+}
+
+# ---------------------------------------------------------------------------
+# 9. dolt_engine_stats & dolt_test_run: reserved DDL guards and coexistence
+#    alongside/after DDL.
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test engine-stats-test-run-seed {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+  INSERT INTO t VALUES (1, 'a');
+  INSERT INTO dolt_tests VALUES ('t_ok', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '1');
+} {}
+
+foreach bad {dolt_engine_stats dolt_test_run DOLT_ENGINE_STATS Dolt_Test_Run} {
+  do_catchsql_test reserved-extra-table-$bad "CREATE TABLE ${bad}(id INT)" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+  do_catchsql_test reserved-extra-temp-$bad "CREATE TEMP TABLE ${bad}(id INT)" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+  do_catchsql_test reserved-extra-view-$bad "CREATE VIEW $bad AS SELECT 1" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+  do_catchsql_test reserved-extra-vtab-$bad "CREATE VIRTUAL TABLE $bad USING fts5(b)" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+  do_catchsql_test reserved-extra-rename-$bad "ALTER TABLE t RENAME TO $bad" \
+    {1 {table names beginning with dolt_ are reserved for internal use}}
+}
+
+do_execsql_test engine-stats-test-run-across-ddl {
+  SELECT count(*) > 0 FROM dolt_engine_stats;
+  SELECT test_name, status FROM dolt_test_run('*');
+  ALTER TABLE t ADD COLUMN b TEXT;
+  CREATE TABLE t2(id INTEGER PRIMARY KEY);
+  SELECT count(*) > 0 FROM dolt_engine_stats;
+  SELECT test_name, status FROM dolt_test_run('*');
+  DROP TABLE t2;
+  SELECT count(*) > 0 FROM dolt_engine_stats;
+  SELECT test_name, status FROM dolt_test_run('*');
+} {1 t_ok PASS 1 t_ok PASS 1 t_ok PASS}
+
+# ---------------------------------------------------------------------------
+# 10. Dynamic vtab staleness (dolt_conflicts_, dolt_constraint_violations_)
+#     across ALTER/DROP/RENAME/checkout, case-insensitive CREATE VIRTUAL TABLE,
+#     and empty-suffix dolt_at_ guard.
+# ---------------------------------------------------------------------------
+reset_db
+do_execsql_test dynamic-stale-setup {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT);
+  INSERT INTO t VALUES (1, 'x');
+  SELECT count(*) FROM dolt_conflicts_t;
+  SELECT count(*) FROM dolt_constraint_violations_t;
+  SELECT length(dolt_commit('-Am', 'c1')) = 40;
+  SELECT dolt_checkout('-b', 'wide');
+  ALTER TABLE t ADD COLUMN b TEXT;
+  SELECT length(dolt_commit('-Am', 'c2')) = 40;
+  SELECT dolt_checkout('main');
+} {0 0 1 0 1 0}
+
+do_execsql_test dynamic-stale-checkout-and-alter {
+  SELECT count(our_a) FROM dolt_conflicts_t;
+  SELECT count(a) FROM dolt_constraint_violations_t;
+  SELECT dolt_checkout('wide');
+  SELECT count(our_b) FROM dolt_conflicts_t;
+  SELECT count(b) FROM dolt_constraint_violations_t;
+  ALTER TABLE t ADD COLUMN c INT;
+  SELECT count(our_c) FROM dolt_conflicts_t;
+  SELECT count(c) FROM dolt_constraint_violations_t;
+  CREATE VIRTUAL TABLE vt_ci_diff USING DOLT_DIFF_t;
+  CREATE VIRTUAL TABLE vt_ci_blame USING DOLT_BLAME_t;
+  CREATE VIRTUAL TABLE vt_ci_cf USING DOLT_CONFLICTS_t;
+  SELECT count(*) >= 1 FROM vt_ci_diff;
+  SELECT count(*) >= 1 FROM vt_ci_blame;
+  SELECT count(*) FROM vt_ci_cf;
+  DROP TABLE vt_ci_diff;
+  DROP TABLE vt_ci_blame;
+  DROP TABLE vt_ci_cf;
+  DROP TABLE t;
+} {0 0 0 0 0 0 0 1 1 0}
+
+do_catchsql_test dynamic-stale-conflicts-gone-after-drop {
+  SELECT count(*) FROM dolt_conflicts_t
+} {1 {no such table: dolt_conflicts_t}}
+
+do_catchsql_test dynamic-stale-cv-gone-after-drop {
+  SELECT count(*) FROM dolt_constraint_violations_t
+} {1 {no such table: dolt_constraint_violations_t}}
+
+do_catchsql_test empty-suffix-dolt-at-rejected {
+  SELECT * FROM dolt_at_
+} {1 {no such table: dolt_at_}}
+
+do_execsql_test empty-suffix-dolt-at-no-ghost-module {
+  SELECT count(*) FROM pragma_module_list WHERE lower(name) = 'dolt_at_';
+} {0}
+
 finish_test

@@ -1508,7 +1508,7 @@ static const DoltliteSimpleVtabSpec patchVtabSpec = {
   sizeof(PatchCursor)
 };
 
-static sqlite3_module patchModule = {
+static const sqlite3_module patchModule = {
   0,0,doltliteVtabConnectSpec,patchBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,patchClose,patchFilter,
   doltliteRowCursorNext,doltliteRowCursorEof,patchColumn,patchRowid,

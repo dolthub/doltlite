@@ -58,7 +58,7 @@ struct CfRowCur {
   int nTargetBlob;
 };
 
-static sqlite3_module cfRowModule;
+static const sqlite3_module cfRowModule;
 
 static int cfrHashBuckets(int nRows){
   int n = 16;
@@ -924,7 +924,7 @@ static int cfrUpdate(
       "only DELETE is supported on conflict tables", nArg, apArg);
 }
 
-static sqlite3_module cfRowModule = {
+static const sqlite3_module cfRowModule = {
   0,
   cfrConnect,
   cfrConnect,
@@ -941,6 +941,23 @@ static sqlite3_module cfRowModule = {
   cfrUpdate,
   0,0,0,0,0,0,0,0,0,0,0
 };
+
+const sqlite3_module *doltliteConflictTableModule(void){
+  return &cfRowModule;
+}
+
+int doltliteRegisterConflictTable(sqlite3 *db, const char *zTableName){
+  char *zMod;
+  int rc = SQLITE_OK;
+  if( !db || !zTableName || !zTableName[0] ) return SQLITE_OK;
+  zMod = sqlite3_mprintf("dolt_conflicts_%s", zTableName);
+  if( !zMod ) return SQLITE_NOMEM;
+  if( sqlite3HashFind(&db->aModule, zMod)==0 ){
+    rc = doltliteCreateShieldedModule(db, zMod, &cfRowModule, 0);
+  }
+  sqlite3_free(zMod);
+  return rc;
+}
 
 static int registerConflictTablesImpl(sqlite3 *db, int bSkipExisting){
   ProllyHash hash;

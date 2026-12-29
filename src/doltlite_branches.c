@@ -268,7 +268,7 @@ static int brBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
   p->estimatedRows=5;
   return doltliteBestIndexEq(p, 0);
 }
-static sqlite3_module doltliteBranchesModule = {
+static const sqlite3_module doltliteBranchesModule = {
   0,0,doltliteVtabConnectSpec,brBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,brClose,brFilter,brNext,doltliteRowCursorEof,brColumn,brRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
@@ -330,7 +330,7 @@ static int rbFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteRemoteBranchesModule = {
+static const sqlite3_module doltliteRemoteBranchesModule = {
   0,0,doltliteVtabConnectSpec,brBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,brClose,rbFilter,brNext,doltliteRowCursorEof,brColumn,brRowid,
   0,0,0,0,0,0,0,0,0,0,0,0

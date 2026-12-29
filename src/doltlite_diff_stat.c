@@ -1267,7 +1267,7 @@ static int dstRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   return SQLITE_OK;
 }
 
-static sqlite3_module diffStatModule = {
+static const sqlite3_module diffStatModule = {
   0, 0, doltliteVtabConnectSpec, dstBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, dstClose, dstFilter, dstNext, dstEof,
   dstColumn, dstRowid,
@@ -1655,7 +1655,7 @@ static int dssRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   return SQLITE_OK;
 }
 
-static sqlite3_module diffSummaryModule = {
+static const sqlite3_module diffSummaryModule = {
   0, 0, doltliteVtabConnectSpec, dssBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, dssClose, dssFilter, dssNext, dssEof,
   dssColumn, dssRowid,

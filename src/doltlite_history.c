@@ -365,7 +365,7 @@ static int htColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   return SQLITE_OK;
 }
 
-static sqlite3_module historyModule = {
+static const sqlite3_module historyModule = {
   0, htConnect, htConnect, htBestIndex,
   doltliteVtabCommonDisconnect, doltliteVtabCommonDisconnect,
   htOpen, htClose, htFilter, htNext,

@@ -1953,7 +1953,7 @@ static int statusBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteStatusModule = {
+static const sqlite3_module doltliteStatusModule = {
   0,0,doltliteVtabConnectSpec,statusBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,statusClose,statusFilter,doltliteRowCursorNext,
   doltliteRowCursorEof,statusColumn,statusRowid,

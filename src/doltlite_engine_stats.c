@@ -124,13 +124,17 @@ static const DoltliteSimpleVtabSpec engineStatsSpec = {
   sizeof(EngineStatsCursor)
 };
 
-static sqlite3_module engineStatsModule = {
+static const sqlite3_module engineStatsModule = {
   0, 0, doltliteVtabConnectSpec, statsBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, doltliteVtabClose, statsFilter, doltliteRowCursorNext,
   doltliteRowCursorEof, statsColumn, doltliteRowCursorRowid0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
+/* Registered directly rather than via doltliteCreateShieldedModule: it runs no
+** internal SQL (doltliteVtabConnectSpec already shields sqlite3_declare_vtab),
+** works on stock SQLite databases, and must not trigger doltliteBeginSessionRead
+** in xOpen before snapshotting ProllyStats counters. */
 int doltliteEngineStatsRegister(sqlite3 *db){
   return sqlite3_create_module(db, "dolt_engine_stats", &engineStatsModule,
                                (void*)&engineStatsSpec);

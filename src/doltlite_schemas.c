@@ -213,7 +213,7 @@ static int schemasRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteSchemasModule = {
+static const sqlite3_module doltliteSchemasModule = {
   0, 0, doltliteVtabConnectSpec, schemasBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, schemasClose, schemasFilter, doltliteRowCursorNext,
   doltliteRowCursorEof, schemasColumn, schemasRowid,
@@ -723,7 +723,7 @@ static int shColumn(sqlite3_vtab_cursor *pCursor,
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteSchemasHistoryModule = {
+static const sqlite3_module doltliteSchemasHistoryModule = {
   0, 0, shConnect, shBestIndex, doltliteVtabDisconnect, 0,
   shOpen, shClose, shFilter, doltliteRowCursorNext, doltliteRowCursorEof,
   shColumn, doltliteRowCursorRowid1,

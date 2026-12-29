@@ -622,7 +622,7 @@ static int doltliteLogBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   return SQLITE_OK;
 }
 
-static sqlite3_module doltliteLogModule = {
+static const sqlite3_module doltliteLogModule = {
   0, 0,
   doltliteVtabConnectSpec, doltliteLogBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, doltliteLogClose, doltliteLogFilter, doltliteLogNext,

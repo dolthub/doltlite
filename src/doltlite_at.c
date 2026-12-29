@@ -954,7 +954,7 @@ static int atRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *pRowid){
   return doltliteVtabCommonRowid(cur, pRowid);
 }
 
-static sqlite3_module atModule = {
+static const sqlite3_module atModule = {
   0, atConnect, atConnect, atBestIndex,
   doltliteVtabCommonDisconnect, doltliteVtabCommonDisconnect,
   atOpen, atClose,
@@ -982,18 +982,17 @@ typedef struct HistoricalPrefixDesc HistoricalPrefixDesc;
 struct HistoricalPrefixDesc {
   const char *zPrefix;
   int nPrefix;
-  int bRequireSuffix;
   const sqlite3_module *pModule;
   const sqlite3_module *(*xModule)(void);
 };
 
 static const HistoricalPrefixDesc aHistoricalPrefixes[] = {
-  { "dolt_at_",                    8, 0, &atModule, 0 },
-  { "dolt_diff_",                 10, 1, 0, doltliteDiffTableModule },
-  { "dolt_history_",              13, 1, 0, doltliteHistoryTableModule },
-  { "dolt_workspace_",            15, 1, 0, doltliteWorkspaceTableModule },
-  { "dolt_blame_",                11, 1, 0, doltliteBlameTableModule },
-  { "dolt_constraint_violations_",27, 1, 0, doltliteConstraintViolationTableModule },
+  { "dolt_at_",                    8, &atModule, 0 },
+  { "dolt_diff_",                 10, 0, doltliteDiffTableModule },
+  { "dolt_history_",              13, 0, doltliteHistoryTableModule },
+  { "dolt_workspace_",            15, 0, doltliteWorkspaceTableModule },
+  { "dolt_blame_",                11, 0, doltliteBlameTableModule },
+  { "dolt_constraint_violations_",27, 0, doltliteConstraintViolationTableModule },
 };
 
 Module *doltliteHistoricalModuleRegister(sqlite3 *db, const char *zName){
@@ -1005,7 +1004,7 @@ Module *doltliteHistoricalModuleRegister(sqlite3 *db, const char *zName){
   for(i=0; i<ArraySize(aHistoricalPrefixes); i++){
     const HistoricalPrefixDesc *p = &aHistoricalPrefixes[i];
     if( sqlite3_strnicmp(zName, p->zPrefix, p->nPrefix)==0
-     && (!p->bRequireSuffix || zName[p->nPrefix]) ){
+     && zName[p->nPrefix]!=0 ){
       const sqlite3_module *pMod = p->pModule ? p->pModule : p->xModule();
       rc = atRegisterModule(db, p->zPrefix, zName + p->nPrefix, pMod);
       if( rc!=SQLITE_OK ){
@@ -1037,6 +1036,18 @@ int doltliteHistoricalModuleStale(sqlite3 *db, Module *pMod){
   if( sqlite3_strnicmp(zName, "dolt_workspace_", 15)==0 ){
     if( zName[15]==0 ) return 0;
     bLive = 1;
+  }else if( sqlite3_strnicmp(zName, "dolt_conflicts_", 15)==0 ){
+    if( zName[15]==0
+     || doltliteShieldInner(pMod)!=doltliteConflictTableModule() ){
+      return 0;
+    }
+    bLive = 1;
+  }else if( sqlite3_strnicmp(zName, "dolt_constraint_violations_", 27)==0 ){
+    if( zName[27]==0
+     || doltliteShieldInner(pMod)!=doltliteConstraintViolationTableModule() ){
+      return 0;
+    }
+    bLive = 1;
   }else if( sqlite3_strnicmp(zName, "dolt_history_", 13)==0 ){
     if( zName[13]==0 || sqlite3_stricmp(&zName[13], "dolt_schemas")==0 ){
       return 0;
@@ -1058,7 +1069,9 @@ int doltliteHistoricalModuleStale(sqlite3 *db, Module *pMod){
       return 0;
     }
     return doltliteBlameModuleStale(db, pMod);
-  }else if( sqlite3_strnicmp(zName, "dolt_at_", 8)!=0 ){
+  }else if( sqlite3_strnicmp(zName, "dolt_at_", 8)==0 ){
+    if( zName[8]==0 ) return 0;
+  }else{
     return 0;
   }
 
@@ -1103,10 +1116,13 @@ int doltliteHistoricalModuleStale(sqlite3 *db, Module *pMod){
     u8 haveAffinity = v->cols.aAffinity
         ? v->cols.aAffinity[i] : SQLITE_AFF_BLOB;
     u8 needAffinity = want.aAffinity ? want.aAffinity[i] : SQLITE_AFF_BLOB;
+    u8 haveGen = v->cols.aGenerated ? v->cols.aGenerated[i] : DOLTLITE_GEN_NONE;
+    u8 needGen = want.aGenerated ? want.aGenerated[i] : DOLTLITE_GEN_NONE;
     int haveRec = v->cols.aColToRec ? v->cols.aColToRec[i] : -1;
     int needRec = want.aColToRec ? want.aColToRec[i] : -1;
     if( !zHave || !zNeed || sqlite3_stricmp(zHave, zNeed)!=0 ) differ = 1;
     if( haveAffinity!=needAffinity
+     || haveGen!=needGen
      || haveRec!=needRec
      || sqlite3_stricmp(zHaveDecl ? zHaveDecl : "",
                         zNeedDecl ? zNeedDecl : "")!=0 ) differ = 1;
@@ -1123,14 +1139,18 @@ void doltliteHistoricalModulesReset(sqlite3 *db){
     Module *pModule = (Module*)sqliteHashData(pElem);
     const char *zName = pModule->zName;
     int i;
-    for(i=0; i<ArraySize(aHistoricalPrefixes); i++){
+    int bMatch = sqlite3_strnicmp(zName, "dolt_conflicts_", 15)==0
+              && zName[15]!=0;
+    for(i=0; !bMatch && i<ArraySize(aHistoricalPrefixes); i++){
       if( sqlite3_strnicmp(zName, aHistoricalPrefixes[i].zPrefix,
                            aHistoricalPrefixes[i].nPrefix)==0 ){
-        Module *pAlt = doltliteShieldAltModule(pModule);
-        sqlite3VtabEponymousTableClear(db, pModule);
-        if( pAlt ) sqlite3VtabEponymousTableClear(db, pAlt);
-        break;
+        bMatch = 1;
       }
+    }
+    if( bMatch ){
+      Module *pAlt = doltliteShieldAltModule(pModule);
+      sqlite3VtabEponymousTableClear(db, pModule);
+      if( pAlt ) sqlite3VtabEponymousTableClear(db, pAlt);
     }
   }
   sqlite3_mutex_leave(db->mutex);

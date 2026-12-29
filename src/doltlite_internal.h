@@ -526,6 +526,8 @@ const sqlite3_module *doltliteShieldInner(Module*);
 Module *doltliteShieldGetOrCreateAltModule(sqlite3*, Module*,
                                            const sqlite3_module*, void*);
 const sqlite3_module *doltliteWorkspaceTableModule(void);
+const sqlite3_module *doltliteConflictTableModule(void);
+int doltliteRegisterConflictTable(sqlite3 *db, const char *zTableName);
 int doltliteRefreshConstraintViolationTables(sqlite3 *db);
 const sqlite3_module *doltliteConstraintViolationTableModule(void);
 

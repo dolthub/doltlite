@@ -1086,7 +1086,7 @@ static int sdColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   return SQLITE_OK;
 }
 
-static sqlite3_module schemaDiffModule = {
+static const sqlite3_module schemaDiffModule = {
   0, 0, doltliteVtabConnectSpec, sdBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, sdClose, sdFilter, doltliteRowCursorNext,
   doltliteRowCursorEof, sdColumn, doltliteRowCursorRowid0,

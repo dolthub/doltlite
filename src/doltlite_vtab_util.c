@@ -1191,7 +1191,7 @@ int doltliteVtabConnectTable(
   memset(v, 0, nByte);
   v->db = db;
 
-  if( zMod && strncmp(zMod, zPrefix, nPrefix)==0 ){
+  if( zMod && sqlite3_strnicmp(zMod, zPrefix, (int)nPrefix)==0 ){
     v->zTableName = sqlite3_mprintf("%s", zMod + nPrefix);
   }else if( argc > 3 ){
     v->zTableName = sqlite3_mprintf("%s", argv[3]);

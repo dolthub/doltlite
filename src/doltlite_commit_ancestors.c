@@ -223,7 +223,7 @@ static int caBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   return doltliteBestIndexEq(pInfo, 0);
 }
 
-static sqlite3_module commitAncestorsModule = {
+static const sqlite3_module commitAncestorsModule = {
   0, 0,
   doltliteVtabConnectSpec, caBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, caClose, caFilter, caNext,

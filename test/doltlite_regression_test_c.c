@@ -29552,6 +29552,174 @@ static void run_dolt_diff_shadow_stmt_lifecycle(void){
   }
 }
 
+static int dynVtabAuthDenyReadSecret(
+  void *pArg, int code,
+  const char *z1, const char *z2, const char *z3, const char *z4
+){
+  (void)pArg; (void)z2; (void)z3; (void)z4;
+  if( code==SQLITE_READ && z1 && strcmp(z1, "secret_tbl")==0 ){
+    return SQLITE_DENY;
+  }
+  if( code==SQLITE_READ && z1 && strcmp(z1, "x")==0 ){
+    return SQLITE_DENY;
+  }
+  return SQLITE_OK;
+}
+
+static void run_dynamic_vtab_lifecycle_and_collisions(void){
+  char zPath[256];
+  sqlite3 *db = 0;
+  sqlite3_stmt *aStmts[11];
+  sqlite3_stmt *sNewCf = 0;
+  sqlite3_stmt *sNewCv = 0;
+  sqlite3_stmt *sNewWs = 0;
+  sqlite3_stmt *sNewDiff = 0;
+  int i, cv2;
+
+  printf("=== Dynamic Vtab Lifecycle & Collision Audit Test ===\n\n");
+
+  for(cv2=0; cv2<2; cv2++){
+    static const char *const azQueries[11] = {
+      "SELECT rows_added FROM dolt_diff_stat('HEAD~1','HEAD')",
+      "SELECT diff_type FROM dolt_diff_summary('HEAD~1','HEAD')",
+      "SELECT diff_type, to_v FROM dolt_diff_t",
+      "SELECT v FROM dolt_history_t",
+      "SELECT v FROM dolt_at_t('HEAD')",
+      "SELECT diff_type FROM dolt_workspace_t",
+      "SELECT message FROM dolt_blame_t",
+      "SELECT our_v FROM dolt_conflicts_t",
+      "SELECT v FROM dolt_constraint_violations_t",
+      "SELECT name FROM dolt_engine_stats",
+      "SELECT test_name, status FROM dolt_test_run('*')"
+    };
+    memset(aStmts, 0, sizeof(aStmts));
+    sNewCf = sNewCv = sNewWs = sNewDiff = 0;
+
+    snprintf(zPath, sizeof(zPath),
+        DOLTLITE_TEST_TMPDIR "/dyn_vtab_lifecycle_%d.db", cv2);
+    removeDbFiles(zPath);
+    check("dvl_open", open_db(zPath, &db)==SQLITE_OK);
+    check("dvl_seed", execSql(db,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        "INSERT INTO t VALUES(1,'v1'),(2,'v2');"
+        "INSERT INTO dolt_tests VALUES('ok','g','SELECT count(*) FROM t',"
+        "'expected_single_value','==','2');"
+        "SELECT dolt_commit('-Am','c1');"
+        "SELECT dolt_checkout('-b','side');"
+        "UPDATE t SET v='side_v1' WHERE id=1;"
+        "ALTER TABLE t ADD COLUMN extra TEXT;"
+        "SELECT dolt_commit('-Am','side_c2');"
+        "SELECT dolt_checkout('main');"
+        "UPDATE t SET v='main_v1' WHERE id=1;"
+        "SELECT dolt_commit('-Am','main_c2');"
+        "UPDATE t SET v='wip' WHERE id=2;")==SQLITE_OK);
+
+    /* Prepare and partially step statements across ALL dynamic vtabs +
+    ** dolt_engine_stats + dolt_test_run, keeping them unfinalized. */
+    for(i=0; i<11; i++){
+      int rc = sqlite3_prepare_v2(db, azQueries[i], -1, &aStmts[i], 0);
+      check("dvl_prep", rc==SQLITE_OK);
+      rc = sqlite3_step(aStmts[i]);
+      check("dvl_step", rc==SQLITE_ROW || rc==SQLITE_DONE);
+      check("dvl_reset", sqlite3_reset(aStmts[i])==SQLITE_OK);
+    }
+
+    /* ALTER TABLE ADD COLUMN while all 11 statements stay alive; fresh
+    ** statements on dolt_conflicts_t, dolt_constraint_violations_t,
+    ** dolt_workspace_t, and dolt_diff_t must see the new column immediately. */
+    check("dvl_alter", execSql(db, "ALTER TABLE t ADD COLUMN b TEXT;")==SQLITE_OK);
+    check("dvl_prep_new_cf",
+        sqlite3_prepare_v2(db, "SELECT our_b FROM dolt_conflicts_t",
+                           -1, &sNewCf, 0)==SQLITE_OK);
+    check("dvl_prep_new_cv",
+        sqlite3_prepare_v2(db, "SELECT b FROM dolt_constraint_violations_t",
+                           -1, &sNewCv, 0)==SQLITE_OK);
+    check("dvl_prep_new_ws",
+        sqlite3_prepare_v2(db, "SELECT to_b FROM dolt_workspace_t",
+                           -1, &sNewWs, 0)==SQLITE_OK);
+    check("dvl_prep_new_diff",
+        sqlite3_prepare_v2(db, "SELECT to_b FROM dolt_diff_t",
+                           -1, &sNewDiff, 0)==SQLITE_OK);
+    check("dvl_step_new_cf", sqlite3_step(sNewCf)==SQLITE_DONE);
+    check("dvl_step_new_cv", sqlite3_step(sNewCv)==SQLITE_DONE);
+    check("dvl_step_new_ws",
+        sqlite3_step(sNewWs)==SQLITE_ROW || sqlite3_step(sNewWs)==SQLITE_DONE);
+    check("dvl_step_new_diff",
+        sqlite3_step(sNewDiff)==SQLITE_ROW || sqlite3_step(sNewDiff)==SQLITE_DONE);
+    sqlite3_reset(sNewCf);
+    sqlite3_reset(sNewCv);
+    sqlite3_reset(sNewWs);
+    sqlite3_reset(sNewDiff);
+
+    /* Hard reset, checkout branch with different schema, merge with conflict,
+    ** rollback, and RENAME/DROP while old and new statements are still alive. */
+    check("dvl_reset_hard",
+        execSql(db, "SELECT dolt_reset('--hard');")==SQLITE_OK);
+    check("dvl_checkout_side",
+        execSql(db, "SELECT dolt_checkout('side');")==SQLITE_OK);
+    check("dvl_side_cf_col",
+        strcmp(queryScalarText(db, "SELECT count(our_extra) FROM dolt_conflicts_t"),
+               "0")==0);
+    check("dvl_checkout_main",
+        execSql(db, "SELECT dolt_checkout('main');")==SQLITE_OK);
+    check("dvl_begin_merge", execSql(db, "BEGIN;")==SQLITE_OK);
+    check("dvl_merge_conflict",
+        sqlite3_exec(db, "SELECT dolt_merge('side');", 0, 0, 0)!=SQLITE_OK);
+    check("dvl_merge_cf_row",
+        strcmp(queryScalarText(db, "SELECT count(*) FROM dolt_conflicts_t"),
+               "1")==0);
+    check("dvl_rollback_merge", execSql(db, "ROLLBACK;")==SQLITE_OK);
+
+    check("dvl_rename",
+        execSql(db, "ALTER TABLE t RENAME TO t_ren;")==SQLITE_OK);
+    check("dvl_cf_t_ren",
+        strcmp(queryScalarText(db, "SELECT count(*) FROM dolt_conflicts_t_ren"),
+               "0")==0);
+    check("dvl_drop", execSql(db, "DROP TABLE t_ren;")==SQLITE_OK);
+
+    /* Re-step a still-open dolt_engine_stats and dolt_diff_stat statement. */
+    check("dvl_restep_engine_stats", sqlite3_step(aStmts[9])==SQLITE_ROW);
+    check("dvl_restep_diff_stat", sqlite3_step(aStmts[0])==SQLITE_ROW);
+
+    if( cv2 ){
+      check("dvl_close_v2", sqlite3_close_v2(db)==SQLITE_OK);
+    }
+    sqlite3_finalize(sNewCf);
+    sqlite3_finalize(sNewCv);
+    sqlite3_finalize(sNewWs);
+    sqlite3_finalize(sNewDiff);
+    for(i=0; i<11; i++) sqlite3_finalize(aStmts[i]);
+    if( !cv2 ){
+      check("dvl_close", sqlite3_close(db)==SQLITE_OK);
+    }
+    removeDbFiles(zPath);
+  }
+
+  /* Verify dolt_engine_stats works and dolt_test_run preserves connection
+  ** authorizer enforcement (so user test queries cannot bypass xAuth). */
+  snprintf(zPath, sizeof(zPath),
+      DOLTLITE_TEST_TMPDIR "/dyn_vtab_auth_audit.db");
+  removeDbFiles(zPath);
+  check("dvl_auth_open", open_db(zPath, &db)==SQLITE_OK);
+  check("dvl_auth_seed", execSql(db,
+      "CREATE TABLE secret_tbl(id INTEGER PRIMARY KEY);"
+      "INSERT INTO secret_tbl VALUES(1);"
+      "INSERT INTO dolt_tests VALUES('sec','g','SELECT count(*) FROM secret_tbl',"
+      "'expected_single_value','==','1');")==SQLITE_OK);
+  sqlite3_set_authorizer(db, dynVtabAuthDenyReadSecret, 0);
+  check("dvl_auth_engine_stats_ok",
+      atoi(queryScalarText(db, "SELECT count(*) FROM dolt_engine_stats"))>0);
+  check("dvl_auth_test_run_honors_xauth",
+      strcmp(queryScalarText(db,
+          "SELECT status FROM dolt_test_run('sec')"), "FAIL")==0);
+  sqlite3_set_authorizer(db, 0, 0);
+  check("dvl_auth_test_run_passes_unrestricted",
+      strcmp(queryScalarText(db,
+          "SELECT status FROM dolt_test_run('sec')"), "PASS")==0);
+  check("dvl_auth_close", sqlite3_close(db)==SQLITE_OK);
+  removeDbFiles(zPath);
+}
+
 static const RegressionCase aCases[] = {
   { "refs_vtab_snapshot_stability", "Refs Vtab Snapshot Stability Test", run_refs_vtab_snapshot_stability },
   { "storage_format_v12", "Storage Format Version 12 Test", run_storage_format_v12 },
@@ -29896,7 +30064,8 @@ static const RegressionCase aCases[] = {
   { "wal_open_presence_tail_cache", "Fast WAL Open, Refcounted Presence & Live-Peer Tail Cache Test", run_wal_open_presence_tail_cache },
   { "json_diff_and_merge", "JSON Diff & Key-Level 3-Way JSON Merge Test", run_json_diff_and_merge },
   { "fast_lock_wait_fairness", "Fast Exclusive Lock FIFO Waiter Fairness & Same-Second Moved DB Test", run_fast_lock_wait_fairness },
-  { "dolt_diff_shadow_stmt_lifecycle", "Dolt Diff Shadow Statement Lifecycle Test (#6631)", run_dolt_diff_shadow_stmt_lifecycle }
+  { "dolt_diff_shadow_stmt_lifecycle", "Dolt Diff Shadow Statement Lifecycle Test (#6631)", run_dolt_diff_shadow_stmt_lifecycle },
+  { "dynamic_vtab_lifecycle_and_collisions", "Dynamic Vtab Lifecycle & Collision Audit Test", run_dynamic_vtab_lifecycle_and_collisions }
 };
 
 static int run_case_by_name(const char *zName){

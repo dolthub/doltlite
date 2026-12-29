@@ -238,7 +238,7 @@ static int docsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
   return doltliteLazyTableUpdate(pBase, p->db, &docsLazySpec, argc, argv, pRowid);
 }
 
-static sqlite3_module doltliteDocsModule = {
+static const sqlite3_module doltliteDocsModule = {
   0, 0, doltliteVtabConnectSpec, docsBestIndex, doltliteVtabDisconnect, 0,
   doltliteVtabOpenSpec, docsClose, docsFilter, docsNext, docsEof,
   docsColumn, doltliteVtabZeroRowid,

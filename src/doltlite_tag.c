@@ -363,7 +363,7 @@ static int tagBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   return doltliteBestIndexEq(pInfo, 0);
 }
 
-static sqlite3_module tagModule = {
+static const sqlite3_module tagModule = {
   0,0,doltliteVtabConnectSpec,tagBestIndex,doltliteVtabDisconnect,0,
   doltliteVtabOpenSpec,tagClose,tagFilter,doltliteRowCursorNext,
   doltliteRowCursorEof,tagColumn,tagRowid,

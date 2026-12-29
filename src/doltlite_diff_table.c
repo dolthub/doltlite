@@ -999,7 +999,7 @@ static int dtRowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *r){
   return SQLITE_OK;
 }
 
-static sqlite3_module diffTableModule = {
+static const sqlite3_module diffTableModule = {
   0, dtConnect, dtConnect, dtBestIndex,
   doltliteVtabCommonDisconnect, doltliteVtabCommonDisconnect,
   dtOpen, dtClose, dtFilter, dtNext, dtEof, dtColumn, dtRowid,
