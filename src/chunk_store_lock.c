@@ -476,7 +476,7 @@ int chunkStoreReplaceLockedFile(
     if( rc!=SQLITE_OK ) return rc;
 #endif
     rc = sqlite3OsReplaceFile(cs->file.pVfs, zTmp, cs->file.zFilename,
-                              &retainTmp, &replaced);
+                              cs->fullFsync, &retainTmp, &replaced);
     if( pRetainTmp ) *pRetainTmp = retainTmp;
     if( pReplaced ) *pReplaced = replaced;
 #if SQLITE_OS_UNIX

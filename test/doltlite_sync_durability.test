@@ -42,10 +42,10 @@ proc gc_fullsyncs {fullfsync} {
   set ::sqlite_fullsync_count
 }
 
-# The compacted file replaces the database by rename; with fullfsync on, its
-# contents must reach stable storage with a full sync before that rename.
+# The compacted file replaces the database by rename; with fullfsync on, both
+# its contents and the post-rename parent directory sync must use fullfsync.
 do_test 2.0 {
-  expr {[gc_fullsyncs 1] > 0}
+  expr {[gc_fullsyncs 1] >= 2}
 } {1}
 do_test 2.1 {
   gc_fullsyncs 0
@@ -89,5 +89,36 @@ foreach fullfsync {0 1} {
   }
 }
 file delete vacuum-sync-dir
+
+proc backup_fullsyncs {fullfsync} {
+  forcedelete bak-src.db bak-dst.db
+  sqlite3 bsrc bak-src.db
+  bsrc eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+    INSERT INTO t VALUES(1, randomblob(2000));
+    SELECT dolt_commit('-Am','c1');
+  }
+  sqlite3 bdst bak-dst.db
+  bdst eval "PRAGMA fullfsync=$fullfsync"
+  set ::sqlite_fullsync_count 0
+  sqlite3_backup B bdst main bsrc main
+  B step -1
+  B finish
+  set n $::sqlite_fullsync_count
+  bdst close
+  bsrc close
+  forcedelete bak-src.db bak-dst.db
+  set n
+}
+
+# sqlite3_backup stages into -backup-tmp and replaces the destination by rename;
+# with fullfsync on, both the staged file and the post-rename directory sync
+# must use fullfsync.
+do_test 4.0 {
+  expr {[backup_fullsyncs 1] >= 2}
+} {1}
+do_test 4.1 {
+  backup_fullsyncs 0
+} {0}
 
 finish_test

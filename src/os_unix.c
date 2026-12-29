@@ -9548,6 +9548,7 @@ int sqlite3OsReplaceFileNative(
   sqlite3_vfs *pVfs,
   const char *zTmp,
   const char *zDest,
+  int fullFsync,
   int *pRetainTmp,
   int *pReplaced
 ){
@@ -9588,7 +9589,7 @@ int sqlite3OsReplaceFileNative(
       }
       dfd = open(zOpenDir, O_RDONLY);
       if( dfd>=0 ){
-        if( fsync(dfd)!=0 ){
+        if( full_fsync(dfd, fullFsync, 0)!=0 ){
           rc = SQLITE_IOERR_DIR_FSYNC;
         }
         if( close(dfd)!=0 && rc==SQLITE_OK ){

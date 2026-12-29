@@ -247,6 +247,8 @@ static void adoptReplacementStore(ChunkStore *destCs, ChunkStore *pTmp){
   void *pDefaultBusyArg = destCs->pDefaultBusyArg;
   ProllyStats *pStats = destCs->pStats;
   u32 reloadGen = destCs->reloadGen;
+  u8 fullFsync = destCs->fullFsync;
+  u8 noSync = destCs->noSync;
 
   /* Detach sibling branch sessions and close the old file handle before
   ** closing destCs so chunkStoreClose neither frees attached session state
@@ -268,6 +270,8 @@ static void adoptReplacementStore(ChunkStore *destCs, ChunkStore *pTmp){
   pTmp->pDefaultBusyArg = pDefaultBusyArg;
   pTmp->pStats = pStats;
   pTmp->reloadGen = reloadGen + 1;
+  pTmp->fullFsync = fullFsync;
+  pTmp->noSync = noSync;
   *destCs = *pTmp;
   memset(pTmp, 0, sizeof(*pTmp));
 }

@@ -5305,6 +5305,7 @@ int sqlite3OsReplaceFileNative(
   sqlite3_vfs *pVfs,
   const char *zTmp,
   const char *zDest,
+  int fullFsync,
   int *pRetainTmp,
   int *pReplaced
 ){
@@ -5316,6 +5317,7 @@ int sqlite3OsReplaceFileNative(
   int nTmp, nDest;
   int rc;
 
+  UNUSED_PARAMETER(fullFsync);
   *pRetainTmp = 0;
   *pReplaced = 0;
   zTmpFull = sqlite3_malloc64((sqlite3_uint64)nPath);
