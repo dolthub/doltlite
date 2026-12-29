@@ -82,6 +82,8 @@ int csFileLockOutput(sqlite3_file *pFile);
 void csFileUnlock(CsFileLock pFile, char **pzName);
 int csLockSidecarDelete(sqlite3_vfs *pVfs, const char *zPath);
 int csLockSidecarExists(sqlite3_vfs *pVfs, const char *zPath, int *pExists);
+const char *csLastPathSep(const char *zPath);
+int csParentDirLen(const char *zPath, const char *zSep);
 int csReloadFromDiskPreservingLocalRefs(ChunkStore *cs);
 int csRestoreOrMergeLocalRefs(ChunkStore *cs, SavedRefsState *pSaved,
                               const ProllyHash *pSavedRefsHash,

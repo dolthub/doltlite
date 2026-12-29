@@ -928,7 +928,7 @@ static int csOpenCheckNewFileParent(
   int emptyFile
 ){
   const char *zPath = cs->file.zFilename;
-  const char *zSlash = strrchr(zPath, '/');
+  const char *zSlash = csLastPathSep(zPath);
   int parentOk = 1;
   int rc;
 
@@ -939,14 +939,8 @@ static int csOpenCheckNewFileParent(
   /* Report a missing parent at open. Probe both access modes: Windows can
   ** miss an empty directory and WASM VFSes can reject READWRITE on one.
   ** An I/O error is inconclusive. */
-#ifdef _WIN32
-  {
-    const char *zB = strrchr(zPath, '\\');
-    if( zB && (!zSlash || zB>zSlash) ) zSlash = zB;
-  }
-#endif
   if( zSlash && zSlash!=zPath ){
-    int nDir = (int)(zSlash - zPath);
+    int nDir = csParentDirLen(zPath, zSlash);
     int canWrite = 0;
     int exists = 0;
     char *zDir = (char*)sqlite3_malloc(nDir + 1);

@@ -1098,6 +1098,10 @@ static int gcRewriteFile(
       sqlite3_file *pOldFile = chunkFileGetHandle(&cs->file);
       sqlite3_file *pNewFile = 0;
       int replaced = 0;
+#if SQLITE_OS_WIN
+      int hadOldFile = (pOldFile != 0);
+      i64 origFileSize = cs->file.iFileSize;
+#endif
 
 #if SQLITE_OS_WIN
       /* Windows will not reliably replace an open file. Close both before
@@ -1129,9 +1133,16 @@ static int gcRewriteFile(
         walStateSetDataSize(&cs->wal, 0);
       }else{
 #if SQLITE_OS_WIN
-        if( chunkFileGetHandle(&cs->file)==0 ){
+        if( hadOldFile && chunkFileGetHandle(&cs->file)==0 ){
           int restoreRc = gcReopenChunkFile(cs, 0);
-          if( restoreRc!=SQLITE_OK ) rc = restoreRc;
+          if( restoreRc==SQLITE_OK ){
+            chunkFileSetSize(&cs->file, origFileSize);
+          }else{
+            if( rc==SQLITE_OK ) rc = restoreRc;
+            if( chunkFileGetHandle(&cs->file)==0 ){
+              cs->openPending = 1;
+            }
+          }
         }
 #endif
         if( !retainTmp ){

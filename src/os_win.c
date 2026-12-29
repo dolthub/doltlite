@@ -5278,21 +5278,25 @@ static int winGetLastError(sqlite3_vfs *pVfs, int nBuf, char *zBuf){
 #ifdef DOLTLITE_PROLLY
 int sqlite3OsPublishFileNative(sqlite3_vfs *pVfs, const char *zTmp,
                                 const char *zDest, int *pExists){
-  WCHAR *a = 0, *b = 0;
-  int nA, nB, rc = SQLITE_IOERR;
+  LPWSTR a = 0, b = 0;
+  int cnt = 0;
+  DWORD lastErrno = 0;
+  int rc = SQLITE_IOERR;
   if( pVfs->xOpen!=winOpen ) return SQLITE_NOTFOUND;
-  nA = MultiByteToWideChar(CP_UTF8,0,zTmp,-1,0,0);
-  nB = MultiByteToWideChar(CP_UTF8,0,zDest,-1,0,0);
-  if( !nA || !nB ) return rc;
-  a = sqlite3_malloc64((sqlite3_uint64)nA*sizeof(WCHAR));
-  b = sqlite3_malloc64((sqlite3_uint64)nB*sizeof(WCHAR));
-  if( !a || !b ) rc = SQLITE_NOMEM;
-  else if( MultiByteToWideChar(CP_UTF8,0,zTmp,-1,a,nA)
-        && MultiByteToWideChar(CP_UTF8,0,zDest,-1,b,nB) ){
-    if( MoveFileExW(a,b,MOVEFILE_WRITE_THROUGH) ) rc = SQLITE_OK;
-    else{
-      DWORD e = GetLastError();
-      *pExists = e==ERROR_ALREADY_EXISTS || e==ERROR_FILE_EXISTS;
+  a = winConvertFromUtf8Filename(zTmp);
+  b = winConvertFromUtf8Filename(zDest);
+  if( !a || !b ){
+    rc = SQLITE_NOMEM;
+  }else{
+    do {
+      if( MoveFileExW(a, b, MOVEFILE_WRITE_THROUGH) ){
+        rc = SQLITE_OK;
+        break;
+      }
+    } while( winRetryIoerr(&cnt, &lastErrno) );
+    winLogIoerr(cnt, __LINE__);
+    if( rc!=SQLITE_OK ){
+      *pExists = lastErrno==ERROR_ALREADY_EXISTS || lastErrno==ERROR_FILE_EXISTS;
       rc = *pExists ? SQLITE_CANTOPEN : SQLITE_IOERR;
     }
   }
@@ -5311,9 +5315,10 @@ int sqlite3OsReplaceFileNative(
   int nPath = pVfs->mxPathname + 1;
   char *zTmpFull = 0;
   char *zDestFull = 0;
-  WCHAR *zTmpW = 0;
-  WCHAR *zDestW = 0;
-  int nTmp, nDest;
+  LPWSTR zTmpW = 0;
+  LPWSTR zDestW = 0;
+  int cnt = 0;
+  DWORD lastErrno = 0;
   int rc;
 
   *pRetainTmp = 0;
@@ -5326,8 +5331,9 @@ int sqlite3OsReplaceFileNative(
     return SQLITE_NOMEM;
   }
   rc = sqlite3OsFullPathname(pVfs, zTmp, nPath, zTmpFull);
-  if( rc==SQLITE_OK ){
+  if( rc==SQLITE_OK || rc==SQLITE_OK_SYMLINK ){
     rc = sqlite3OsFullPathname(pVfs, zDest, nPath, zDestFull);
+    if( rc==SQLITE_OK_SYMLINK ) rc = SQLITE_OK;
   }
   if( rc!=SQLITE_OK ){
     sqlite3_free(zTmpFull);
@@ -5335,34 +5341,21 @@ int sqlite3OsReplaceFileNative(
     return rc;
   }
 
-  nTmp = MultiByteToWideChar(CP_UTF8, 0, zTmpFull, -1, 0, 0);
-  nDest = MultiByteToWideChar(CP_UTF8, 0, zDestFull, -1, 0, 0);
-  if( nTmp==0 || nDest==0 ){
-    sqlite3_free(zTmpFull);
-    sqlite3_free(zDestFull);
-    return SQLITE_IOERR;
-  }
-
-  zTmpW = sqlite3_malloc64((sqlite3_uint64)nTmp * sizeof(WCHAR));
-  zDestW = sqlite3_malloc64((sqlite3_uint64)nDest * sizeof(WCHAR));
+  zTmpW = winConvertFromUtf8Filename(zTmpFull);
+  zDestW = winConvertFromUtf8Filename(zDestFull);
   if( zTmpW==0 || zDestW==0 ){
-    sqlite3_free(zTmpFull);
-    sqlite3_free(zDestFull);
-    sqlite3_free(zTmpW);
-    sqlite3_free(zDestW);
-    return SQLITE_NOMEM;
-  }
-
-  if( MultiByteToWideChar(CP_UTF8, 0, zTmpFull, -1, zTmpW, nTmp)==0
-   || MultiByteToWideChar(CP_UTF8, 0, zDestFull, -1, zDestW, nDest)==0
-  ){
-    rc = SQLITE_IOERR;
-  }else if( !MoveFileExW(zTmpW, zDestW,
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ){
-    rc = SQLITE_IOERR;
+    rc = SQLITE_NOMEM;
   }else{
-    rc = SQLITE_OK;
-    *pReplaced = 1;
+    rc = SQLITE_IOERR;
+    do {
+      if( MoveFileExW(zTmpW, zDestW,
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ){
+        rc = SQLITE_OK;
+        *pReplaced = 1;
+        break;
+      }
+    } while( winRetryIoerr(&cnt, &lastErrno) );
+    winLogIoerr(cnt, __LINE__);
   }
   sqlite3_free(zTmpFull);
   sqlite3_free(zDestFull);

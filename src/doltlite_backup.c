@@ -648,9 +648,38 @@ static int backupStepOnDisk(
   tmpStoreOpen = 0;
 
 #if SQLITE_OS_WIN
-  csCloseFile(chunkFileGetHandle(&destCs->file));
-  chunkFileSetHandle(&destCs->file, 0);
-#endif
+  {
+    int hadDestFile = (chunkFileGetHandle(&destCs->file) != 0);
+    csCloseFile(chunkFileGetHandle(&destCs->file));
+    chunkFileSetHandle(&destCs->file, 0);
+    rc = chunkStoreReplaceLockedFile(destCs, zTmpFile, &retainTmp, pReplaced);
+    if( *pReplaced ){
+      /* The temporary store is gone under its own name; its graph-lock
+      ** sidecar would otherwise outlive it. A delete that fails here (an
+      ** injected OOM among them) fails the backup, exactly like the
+      ** pre-replace delete of the same name above. */
+      int rcDel = csLockSidecarDelete(pDestVfs, zTmpFile);
+      int rcProof;
+      if( rc==SQLITE_OK ) rc = rcDel;
+      doltliteBtreeInstallBackupBranch(pDestBt, *pzPreparedBranch);
+      *pzPreparedBranch = 0;
+      rcProof = chunkStorePublishPathReplacementProof(
+          destCs, &destCs->refs.committedRefsHash, pProofTip);
+      if( rc==SQLITE_OK ) rc = rcProof;
+    }
+    if( *pReplaced || hadDestFile ){
+      sqlite3_file *pReopened = 0;
+      int rcReopen = sqlite3OsOpenMalloc(
+          pDestVfs, chunkFileGetFilename(&destCs->file), &pReopened,
+          SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB, 0);
+      if( rcReopen==SQLITE_OK ){
+        chunkFileSetHandle(&destCs->file, pReopened);
+      }else if( rc==SQLITE_OK ){
+        rc = rcReopen;
+      }
+    }
+  }
+#else
   rc = chunkStoreReplaceLockedFile(destCs, zTmpFile, &retainTmp, pReplaced);
   if( *pReplaced ){
     /* The temporary store is gone under its own name; its graph-lock
@@ -665,18 +694,6 @@ static int backupStepOnDisk(
     rcProof = chunkStorePublishPathReplacementProof(
         destCs, &destCs->refs.committedRefsHash, pProofTip);
     if( rc==SQLITE_OK ) rc = rcProof;
-  }
-#if SQLITE_OS_WIN
-  {
-    sqlite3_file *pReopened = 0;
-    int rcReopen = sqlite3OsOpenMalloc(
-        pDestVfs, zDestFile, &pReopened,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB, 0);
-    if( rcReopen==SQLITE_OK ){
-      chunkFileSetHandle(&destCs->file, pReopened);
-    }else if( rc==SQLITE_OK ){
-      rc = rcReopen;
-    }
   }
 #endif
 

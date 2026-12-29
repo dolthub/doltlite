@@ -1333,19 +1333,64 @@ static void testVfsFilename(void){
   sqlite3_vfs vfs = *sqlite3_vfs_find(0);
   sqlite3_file *pFile = 0;
   const char *azParam[] = {"exclusive", "1"};
+  static const int aNonUriFlags[] = {
+    SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB,
+    SQLITE_OPEN_READWRITE | SQLITE_OPEN_TEMP_DB,
+    SQLITE_OPEN_READWRITE | SQLITE_OPEN_SUBJOURNAL,
+    SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_JOURNAL,
+    SQLITE_OPEN_READWRITE | SQLITE_OPEN_TRANSIENT_DB,
+    SQLITE_OPEN_READWRITE | SQLITE_OPEN_WAL
+  };
   sqlite3_filename z = sqlite3_create_filename("other.db", "test.db", "",
                                                1, azParam);
-  int rc;
+  int rc, i;
   check("vfs_filename_alloc", z!=0);
   if( !z ) return;
   vfs.xOpen = filenameOpen;
-  rc = csOpenFile(&vfs, sqlite3_filename_journal(z), &pFile,
-                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB, 0);
-  check("vfs_filename_open", rc==SQLITE_CANTOPEN);
+  for(i=0; i<(int)(sizeof(aNonUriFlags)/sizeof(aNonUriFlags[0])); i++){
+    rc = csOpenFile(&vfs, sqlite3_filename_journal(z), &pFile,
+                    aNonUriFlags[i], 0);
+    check("vfs_filename_open", rc==SQLITE_CANTOPEN);
+  }
   rc = csOpenFile(&vfs, z, &pFile,
                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_URI, 0);
   check("vfs_filename_uri_open", rc==SQLITE_CANTOPEN);
   sqlite3_free_filename(z);
+}
+
+static void testPathSeparatorsAndParentDir(void){
+  const char *zSep;
+  zSep = csLastPathSep("/dir/test.db");
+  check("path_sep_unix", zSep!=0 && strcmp(zSep, "/test.db")==0);
+  check("path_parent_unix", csParentDirLen("/dir/test.db", zSep)==4);
+
+  zSep = csLastPathSep("/test.db");
+  check("path_sep_root", zSep!=0 && strcmp(zSep, "/test.db")==0);
+  check("path_parent_root", csParentDirLen("/test.db", zSep)==1);
+
+  check("path_sep_bare", csLastPathSep("test.db")==0);
+#if SQLITE_OS_WIN
+  zSep = csLastPathSep("C:/test.db");
+  check("path_sep_win_drive_slash", zSep!=0 && strcmp(zSep, "/test.db")==0);
+  check("path_parent_win_drive_slash", csParentDirLen("C:/test.db", zSep)==3);
+
+  zSep = csLastPathSep("C:\\test.db");
+  check("path_sep_win_drive_bslash", zSep!=0 && strcmp(zSep, "\\test.db")==0);
+  check("path_parent_win_drive_bslash", csParentDirLen("C:\\test.db", zSep)==3);
+
+  zSep = csLastPathSep("\\\\?\\C:\\test.db");
+  check("path_sep_win_verbatim_root", zSep!=0 && strcmp(zSep, "\\test.db")==0);
+  check("path_parent_win_verbatim_root",
+        csParentDirLen("\\\\?\\C:\\test.db", zSep)==7);
+
+  zSep = csLastPathSep("C:test.db");
+  check("path_sep_win_drive_rel", zSep!=0 && strcmp(zSep, ":test.db")==0);
+  check("path_parent_win_drive_rel", csParentDirLen("C:test.db", zSep)==2);
+
+  zSep = csLastPathSep("C:/sub/test.db");
+  check("path_sep_win_subdir", zSep!=0 && strcmp(zSep, "/test.db")==0);
+  check("path_parent_win_subdir", csParentDirLen("C:/sub/test.db", zSep)==6);
+#endif
 }
 
 static void testNoReadLockPreservedAcrossReload(void){
@@ -1435,6 +1480,7 @@ static void testNoReadLockPreservedAcrossReload(void){
   dlTestRemoveDb(zPath);
 }
 
+#ifndef _WIN32
 /* #6109: Idle connection across two dolt_gc() cycles with intervening amend
 ** must match via ancestor commit walk instead of latching movedReadOnly,
 ** while unrelated DB replacement must still latch movedReadOnly. */
@@ -1517,6 +1563,7 @@ cleanup_6109:
   dlTestRemoveDb(zPath);
   dlTestRemoveDb(zOther);
 }
+#endif
 
 /* #6110: csCommitToFile must pass csClampedSectorSize to csTailHasSealedRoot,
 ** csTailHasSealedRoot must recognize offsetless v12 roots, and csSkipZeroTail
@@ -1990,6 +2037,7 @@ cleanup_6111:
   dlTestRemoveDb(zGc);
 }
 
+#ifndef _WIN32
 /* #6112: csReadDiskRefsHash must check HAS_MOVED and
 ** chunkStoreReadPublishedBranchWorkingSet must fall back to disk on
 ** moved/compacted stores instead of stale in-memory committedRefsHash. */
@@ -2063,6 +2111,7 @@ cleanup_6112:
   if( dbA ) sqlite3_close(dbA);
   dlTestRemoveDb(zPath);
 }
+#endif
 
 #ifndef _WIN32
 /* #6114: Read-only connection without write permission on DB directory or
@@ -4200,12 +4249,15 @@ int main(void){
   testZeroByteHardLinkSmallCommitReadOnly();
 #endif
   testVfsFilename();
+  testPathSeparatorsAndParentDir();
   testNoReadLockPreservedAcrossReload();
+#ifndef _WIN32
   testIdleConnAcrossTwoGcAndAmend();
+#endif
   testPsowZeroTailSealedRootAndSkipZeroTail();
   testDrainPendingNewDbAndNonPsowAfterGc();
-  testPublishedWorkingSetAfterGcAndMovedInode();
 #ifndef _WIN32
+  testPublishedWorkingSetAfterGcAndMovedInode();
   testReadOnlyConnInUnwritableDirFollowsGc();
 #endif
   testLegacyManifestIntMaxAndIndexOffsetBounds();

@@ -30,6 +30,36 @@ void csCloseFile(sqlite3_file *pFile){
   }
 }
 
+/* Windows verbatim paths (\\?\) keep their backslashes, and drive-relative
+** paths ("C:foo.db") have ':' as their final directory/drive boundary. */
+const char *csLastPathSep(const char *zPath){
+  const char *z = strrchr(zPath, '/');
+#if SQLITE_OS_WIN
+  const char *zB = strrchr(zPath, '\\');
+  if( zB && (!z || zB>z) ) z = zB;
+  if( !z && zPath[0] && zPath[1]==':' ) z = zPath + 1;
+#endif
+  return z;
+}
+
+/* Length of the parent directory prefix ending at zSep (non-NULL). Keeps
+** the trailing separator for drive roots ("C:/", "C:\\", "\\\\?\\C:\\")
+** and drive-relative prefixes ("C:") on Windows, and "/" on Unix. */
+int csParentDirLen(const char *zPath, const char *zSep){
+  int nDir = (int)(zSep - zPath);
+  if( zSep==zPath ) return 1;
+#if SQLITE_OS_WIN
+  if( *zSep==':' ) return nDir + 1;
+  if( nDir==2 && zPath[1]==':' ) return nDir + 1;
+  if( nDir==6 && zPath[0]=='\\' && zPath[1]=='\\'
+   && (zPath[2]=='?' || zPath[2]=='.') && zPath[3]=='\\'
+   && zPath[5]==':' ){
+    return nDir + 1;
+  }
+#endif
+  return nDir;
+}
+
 /* True when a DoltLite writer currently holds the graph lock on the
 ** .<name>-lock sidecar for canonical path zPath. Checks xAccess before
 ** opening read-only (no CREATE) so a Stock SQLite creator never gets a
@@ -37,18 +67,12 @@ void csCloseFile(sqlite3_file *pFile){
 static int csLockSidecarHeld(
   sqlite3_vfs *pVfs, const char *zPath, int *pHeld
 ){
-  const char *zBase = strrchr(zPath, '/');
+  const char *zBase = csLastPathSep(zPath);
   int nDir, exists = 0, rc;
   char *zRaw, *zLock = 0;
   sqlite3_file *pFile = 0;
 
   *pHeld = 0;
-#ifdef _WIN32
-  {
-    const char *zB = strrchr(zPath, '\\');
-    if( zB && (!zBase || zB>zBase) ) zBase = zB;
-  }
-#endif
   nDir = zBase ? (int)(zBase - zPath) + 1 : 0;
   zBase = zBase ? zBase + 1 : zPath;
   zRaw = sqlite3_mprintf("%.*s.%s-lock", nDir, zPath, zBase);
