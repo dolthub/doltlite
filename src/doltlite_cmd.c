@@ -840,6 +840,7 @@ struct ShieldedModule {
   const sqlite3_module *pInner;
   void *pAux;
   sqlite3 *db;
+  Module *pAltMod;
 };
 
 #define SM_VTAB(pVtab) ((ShieldedModule*)(pVtab)->pModule)
@@ -946,23 +947,31 @@ const sqlite3_module *doltliteShieldInner(Module *pMod){
   return p->pInner;
 }
 
-void doltliteShieldSetInner(Module *pMod, const sqlite3_module *pInner){
+Module *doltliteShieldAltModule(Module *pMod){
   ShieldedModule *p;
-  if( !pInner || !pMod || !pMod->pModule || !pMod->pAux ) return;
-  if( pMod->pModule->xConnect!=smConnect ) return;
+  if( !pMod || !pMod->pModule || !pMod->pAux ) return 0;
+  if( pMod->pModule->xConnect!=smConnect ) return 0;
   p = (ShieldedModule*)pMod->pAux;
-  p->pInner = pInner;
+  return p->pAltMod;
 }
 
-int doltliteCreateShieldedModule(
+static void smFree(void *pArg){
+  ShieldedModule *p = (ShieldedModule*)pArg;
+  if( p->pAltMod ){
+    sqlite3VtabEponymousTableClear(p->db, p->pAltMod);
+    sqlite3VtabModuleUnref(p->db, p->pAltMod);
+    p->pAltMod = 0;
+  }
+  sqlite3_free(p);
+}
+
+static void smInit(
+  ShieldedModule *p,
   sqlite3 *db,
-  const char *zName,
   const sqlite3_module *pInner,
   void *pAux
 ){
-  ShieldedModule *p = sqlite3_malloc(sizeof(*p));
   sqlite3_module *m;
-  if( !p ) return SQLITE_NOMEM;
   memset(p, 0, sizeof(*p));
   p->pInner = pInner;
   p->pAux = pAux;
@@ -1000,8 +1009,64 @@ int doltliteCreateShieldedModule(
   }
   if( pInner->iVersion>=3 ) m->xShadowName = pInner->xShadowName;
   if( pInner->iVersion>=4 && pInner->xIntegrity ) m->xIntegrity = smIntegrity;
+}
+
+Module *doltliteShieldGetOrCreateAltModule(
+  sqlite3 *db,
+  Module *pMod,
+  const sqlite3_module *pInner,
+  void *pAux
+){
+  ShieldedModule *p;
+  ShieldedModule *pAltShield;
+  Module *pAlt;
+  int nName;
+  char *zCopy;
+
+  if( !db || !pInner || !pMod || !pMod->pModule || !pMod->pAux
+   || !pMod->zName || pMod->pModule->xConnect!=smConnect ){
+    return 0;
+  }
+  p = (ShieldedModule*)pMod->pAux;
+  if( p->pAltMod ) return p->pAltMod;
+
+  pAltShield = sqlite3_malloc(sizeof(*pAltShield));
+  if( !pAltShield ){
+    sqlite3OomFault(db);
+    return 0;
+  }
+  smInit(pAltShield, db, pInner, pAux);
+
+  nName = sqlite3Strlen30(pMod->zName);
+  pAlt = (Module*)sqlite3Malloc(sizeof(Module) + nName + 1);
+  if( !pAlt ){
+    sqlite3_free(pAltShield);
+    sqlite3OomFault(db);
+    return 0;
+  }
+  zCopy = (char*)(&pAlt[1]);
+  memcpy(zCopy, pMod->zName, nName + 1);
+  pAlt->zName = zCopy;
+  pAlt->pModule = &pAltShield->mod;
+  pAlt->pAux = pAltShield;
+  pAlt->xDestroy = smFree;
+  pAlt->pEpoTab = 0;
+  pAlt->nRefModule = 1;
+  p->pAltMod = pAlt;
+  return pAlt;
+}
+
+int doltliteCreateShieldedModule(
+  sqlite3 *db,
+  const char *zName,
+  const sqlite3_module *pInner,
+  void *pAux
+){
+  ShieldedModule *p = sqlite3_malloc(sizeof(*p));
+  if( !p ) return SQLITE_NOMEM;
+  smInit(p, db, pInner, pAux);
   sqlite3_mutex_enter(db->mutex);
-  if( sqlite3VtabCreateModule(db, zName, m, p, sqlite3_free)==0 ){
+  if( sqlite3VtabCreateModule(db, zName, &p->mod, p, smFree)==0 ){
     sqlite3_free(p);
     sqlite3_mutex_leave(db->mutex);
     return SQLITE_NOMEM;

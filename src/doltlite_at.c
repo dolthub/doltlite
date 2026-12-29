@@ -1126,7 +1126,9 @@ void doltliteHistoricalModulesReset(sqlite3 *db){
     for(i=0; i<ArraySize(aHistoricalPrefixes); i++){
       if( sqlite3_strnicmp(zName, aHistoricalPrefixes[i].zPrefix,
                            aHistoricalPrefixes[i].nPrefix)==0 ){
+        Module *pAlt = doltliteShieldAltModule(pModule);
         sqlite3VtabEponymousTableClear(db, pModule);
+        if( pAlt ) sqlite3VtabEponymousTableClear(db, pAlt);
         break;
       }
     }
