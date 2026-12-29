@@ -68,6 +68,7 @@ COVERAGE_TESTS=(
   chunk_store_put_bounds_test
   chunk_store_read_batch_test
   crash_recovery_test
+  power_loss_test
   concurrent_refs_merge_test
   doltlite_stmt_cache_test
 )
