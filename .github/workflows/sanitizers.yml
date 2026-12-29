@@ -225,3 +225,89 @@ jobs:
         bash ../test/remotesrv_http_concurrency_test.sh \
           ./doltlite ./doltlite-remotesrv
       timeout-minutes: 10
+
+  asan-windows:
+    name: asan-windows
+    runs-on: windows-latest
+    timeout-minutes: 35
+
+    env:
+      ASAN_CFLAGS: -O1 -g -Wno-comment -fsanitize=address -fno-omit-frame-pointer
+      ASAN_LDFLAGS: -fsanitize=address
+      ASAN_OPTIONS: halt_on_error=1:print_stacktrace=1:abort_on_error=0
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Windows Clang ASan toolchain
+      uses: msys2/setup-msys2@v2
+      with:
+        msystem: CLANG64
+        install: mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-compiler-rt mingw-w64-clang-x86_64-zlib make perl tcl
+
+    - name: Configure Windows ASan build
+      shell: msys2 {0}
+      run: |
+        mkdir -p build
+        cd build
+        CC=clang ../configure
+
+    - name: Build Windows ASan core binaries and C storage/VFS tests
+      shell: msys2 {0}
+      run: |
+        set -eo pipefail
+        cd build
+        TMP_NATIVE="$(cygpath -m "$(mktemp -d)")"
+        echo "WINDOWS_ASAN_TMPDIR=$TMP_NATIVE" >> "$GITHUB_ENV"
+        make -j"$(nproc)" CC=clang \
+          CFLAGS="$ASAN_CFLAGS" LDFLAGS="$ASAN_LDFLAGS" \
+          'T.link=$(T.compile) $(T.cc.sqlite.extras) $(CFLAGS.intree_includes) -DDOLTLITE_TEST_TMPDIR='\''"'"$TMP_NATIVE"'"'\''' \
+          libdoltlite.a doltlite.exe
+        for t in \
+          chunk_store_put_bounds_test \
+          corruption_test \
+          chunk_store_read_batch_test \
+          sqlite_embed_api_test \
+          sql_transaction_test \
+          ancestor_test \
+          cross_branch_test \
+          invariant_test \
+          doltlite_regression_test_c; do
+          echo "=== Building $t.exe (ASan) ==="
+          clang $ASAN_CFLAGS -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
+            -DDOLTLITE_TEST_TMPDIR="\"$TMP_NATIVE\"" \
+            -I. -I../src \
+            -o "${t}.exe" "../test/${t}.c" libdoltlite.a \
+            $ASAN_LDFLAGS -lz -lpthread -lm -lws2_32 -lbcrypt -lcrypt32
+        done
+      timeout-minutes: 15
+
+    - name: Map /tmp for native Windows binaries
+      shell: msys2 {0}
+      run: |
+        rm -rf /d/tmp
+        powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path 'D:\\tmp' -Target '$(cygpath -w /tmp)' | Out-Null"
+
+    - name: Run Windows ASan smoke and C storage/VFS tests
+      shell: msys2 {0}
+      run: |
+        set -eo pipefail
+        cd build
+        SMOKE_DB="$WINDOWS_ASAN_TMPDIR/asan_smoke.db"
+        rm -f "$SMOKE_DB"
+        ./doltlite.exe "$SMOKE_DB" "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'a'); SELECT dolt_commit('-Am','c1'); SELECT dolt_gc(); SELECT count(*) FROM t;"
+        for t in \
+          chunk_store_put_bounds_test \
+          corruption_test \
+          chunk_store_read_batch_test \
+          sqlite_embed_api_test \
+          sql_transaction_test \
+          ancestor_test \
+          cross_branch_test \
+          invariant_test; do
+          echo "=== Running ${t}.exe (Windows ASan) ==="
+          "./${t}.exe"
+        done
+        echo "=== Running doltlite_regression_test_c.exe all_except=backup_safety (Windows ASan) ==="
+        ./doltlite_regression_test_c.exe all_except=backup_safety
+      timeout-minutes: 20

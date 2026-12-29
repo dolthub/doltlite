@@ -9,6 +9,10 @@
 #include "prolly_btree_int.h"
 #include "lib/c_test_sql.h"
 
+#ifndef O_BINARY
+# define O_BINARY 0
+#endif
+
 #define MANIFEST_SIZE 168
 
 static i64 indexCacheBytes(const ChunkStore *cs){
@@ -18,7 +22,7 @@ static i64 indexCacheBytes(const ChunkStore *cs){
 
 static int corrupt_bytes(const char *path, off_t offset,
                          const void *data, size_t len){
-  int fd = open(path, O_WRONLY);
+  int fd = open(path, O_WRONLY | O_BINARY);
   ssize_t w;
   if( fd < 0 ) return -1;
   if( lseek(fd, offset, SEEK_SET) != offset ){
@@ -41,7 +45,7 @@ static off_t file_size(const char *path){
 }
 
 static int read_bytes(const char *path, off_t offset, void *data, size_t len){
-  int fd = open(path, O_RDONLY);
+  int fd = open(path, O_RDONLY | O_BINARY);
   ssize_t r;
   if( fd < 0 ) return -1;
   if( lseek(fd, offset, SEEK_SET) != offset ){
@@ -183,9 +187,9 @@ static int copy_file(const char *src, const char *dst){
   char buf[8192];
   ssize_t n;
 
-  fdin = open(src, O_RDONLY);
+  fdin = open(src, O_RDONLY | O_BINARY);
   if( fdin < 0 ) return -1;
-  fdout = open(dst, O_WRONLY|O_CREAT|O_TRUNC, 0644);
+  fdout = open(dst, O_WRONLY|O_CREAT|O_TRUNC|O_BINARY, 0644);
   if( fdout < 0 ){ close(fdin); return -1; }
   while( (n = read(fdin, buf, sizeof(buf))) > 0 ){
     if( write(fdout, buf, n) != n ){
@@ -488,7 +492,7 @@ static void test_append_garbage(void){
   check("create_good_7", create_good_db(dbpath)==0);
 
   {
-    int fd = open(dbpath, O_WRONLY|O_APPEND);
+    int fd = open(dbpath, O_WRONLY|O_APPEND|O_BINARY);
     check("open_for_append_7", fd >= 0);
     if( fd >= 0 ){
       unsigned char garbage[1024];
@@ -526,7 +530,7 @@ static void test_empty_file(void){
   dlTestRemoveDb(dbpath);
 
   {
-    int fd = open(dbpath, O_WRONLY|O_CREAT|O_TRUNC, 0644);
+    int fd = open(dbpath, O_WRONLY|O_CREAT|O_TRUNC|O_BINARY, 0644);
     check("create_empty_8", fd >= 0);
     if( fd >= 0 ) close(fd);
   }
@@ -952,7 +956,7 @@ static void test_crash_garbage_truncated_on_write(void){
   /* A crash tail much larger than anything the next transaction appends,
   ** so overwrite-in-place cannot mask a missing truncation. */
   {
-    int fd = open(dbpath, O_WRONLY|O_APPEND);
+    int fd = open(dbpath, O_WRONLY|O_APPEND|O_BINARY);
     check("open_for_append_23", fd >= 0);
     if( fd >= 0 ){
       unsigned char garbage[4096];
@@ -2242,7 +2246,7 @@ static void test_wal_checkpoint_verified_root_replay(void){
   /* Case 1: Clean fast replay with post-checkpoint chunks + 128KB zero tail. */
   check("cp_fast_copy_zt", copy_file(base, work)==0);
   {
-    int fd = open(work, O_WRONLY | O_APPEND);
+    int fd = open(work, O_WRONLY | O_APPEND | O_BINARY);
     unsigned char zeros[4096];
     int k;
     memset(zeros, 0, sizeof(zeros));
@@ -2325,7 +2329,7 @@ static void test_wal_checkpoint_verified_root_replay(void){
   ** trailing zeros (loop exits with !bTrustedRootSeen -> strict fallback). */
   check("cp_fast_copy_skiproot", copy_file(base, work)==0);
   {
-    int fd = open(work, O_WRONLY | O_APPEND);
+    int fd = open(work, O_WRONLY | O_APPEND | O_BINARY);
     unsigned char zeros[4096];
     unsigned char badLen[4];
     off_t targetOff = logicalEnd + 512;
@@ -2385,7 +2389,7 @@ static void test_wal_checkpoint_verified_root_replay(void){
   dlTestRemoveDb(work);
   unlink(walpath);
   {
-    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
     unsigned char junk[64];
     char uri[512];
     memset(junk, 0xAB, sizeof(junk));
@@ -2441,7 +2445,7 @@ static void test_wal_checkpoint_verified_root_replay(void){
   ** exercises csOpenLoadExistingStore mainSize==0 empty-file handoff. */
   dlTestRemoveDb(work);
   {
-    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
     sqlite3_vfs *pBase = sqlite3_vfs_find(0);
     sqlite3_vfs wrapVfs;
     check("cp_fast_zero_vfs_create", fd >= 0);
@@ -2464,7 +2468,7 @@ static void test_wal_checkpoint_verified_root_replay(void){
   ** non-DLTC file exercises doltliteProbeSqliteFile(..., bCheckTorn=0). */
   dlTestRemoveDb(work);
   {
-    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(work, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
     unsigned char junk[64];
     memset(junk, 0xCD, sizeof(junk));
     check("cp_fast_pending_ro_create", fd >= 0);
@@ -2472,7 +2476,7 @@ static void test_wal_checkpoint_verified_root_replay(void){
     rc = sqlite3_open_v2(work, &db, SQLITE_OPEN_READONLY, 0);
     check("cp_fast_pending_ro_open", rc==SQLITE_OK);
     if( db ){
-      fd = open(work, O_WRONLY | O_TRUNC);
+      fd = open(work, O_WRONLY | O_TRUNC | O_BINARY);
       check("cp_fast_pending_ro_overwrite",
             fd >= 0 && write(fd, junk, sizeof(junk))==64);
       if( fd >= 0 ) close(fd);

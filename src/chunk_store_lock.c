@@ -229,18 +229,8 @@ static int csFileRelockEx(
   return rc;
 }
 
-/* Windows verbatim paths (\\?\) keep their backslashes. */
-static const char *csLastSeparator(const char *zPath){
-  const char *z = strrchr(zPath, '/');
-#ifdef _WIN32
-  const char *zB = strrchr(zPath, '\\');
-  if( zB && (!z || zB>z) ) z = zB;
-#endif
-  return z;
-}
-
 static char *csLockPath(const char *path){
-  const char *zBase = csLastSeparator(path);
+  const char *zBase = csLastPathSep(path);
   int nDir = 0;
 
   if( zBase ){
@@ -256,7 +246,7 @@ static char *csLockPath(const char *path){
 ** delete operation at the same allocation. */
 int csLockSidecarDelete(sqlite3_vfs *pVfs, const char *zPath){
   int nPath = (int)strlen(zPath);
-  const char *zBase = csLastSeparator(zPath);
+  const char *zBase = csLastPathSep(zPath);
   int nDir = zBase ? (int)(zBase - zPath) + 1 : 0;
 #ifdef _MSC_VER
   char *zLock = (char*)_alloca(nPath + sizeof(".-lock"));
@@ -304,13 +294,13 @@ static int csDirectoryAccess(
   *pExists = 0;
   *pWritable = 0;
   if( !pVfs || !zPath ) return SQLITE_OK;
-  zSlash = csLastSeparator(zPath);
+  zSlash = csLastPathSep(zPath);
   if( !zSlash ){
     zDirPath = ".";
   }else if( zSlash==zPath ){
     zDirPath = "/";
   }else{
-    int nDir = (int)(zSlash - zPath);
+    int nDir = csParentDirLen(zPath, zSlash);
     zDir = (char*)sqlite3_malloc(nDir + 1);
     if( !zDir ) return SQLITE_NOMEM;
     memcpy(zDir, zPath, (size_t)nDir);

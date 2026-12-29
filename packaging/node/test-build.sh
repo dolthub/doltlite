@@ -29,10 +29,14 @@ npm run build -- --jobs 2
 mkdir -p "$consumer/node_modules/@dolthub"
 node -e 'require("node:fs").symlinkSync(process.cwd(), process.argv[1], "junction")' \
   "$consumer/node_modules/@dolthub/doltlite"
-cp "$root/packaging/node/bun-open-close.cjs" scripts/consumer.test.cjs test/native.test.cjs "$consumer/"
+cp "$root/packaging/node/bun-open-close.cjs" "$root/packaging/node/integration.cjs" \
+  scripts/consumer.test.cjs test/native.test.cjs "$consumer/"
 cd "$consumer"
 DOLTLITE_TEST_PACKAGE=@dolthub/doltlite DOLTLITE_EXPECT_VERSION="v$version" \
   node --expose-gc --test consumer.test.cjs native.test.cjs
+node --expose-gc integration.cjs
+DOLTLITE_OPEN_CLOSE_ITERS=200 node --expose-gc bun-open-close.cjs
 if [[ "${3:-}" == --bun ]]; then
   bun bun-open-close.cjs
+  bun integration.cjs
 fi

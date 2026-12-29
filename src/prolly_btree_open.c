@@ -415,11 +415,15 @@ static int btreeSameFile(
   zFullA = sqlite3_malloc(n*2);
   if( !zFullA ) return SQLITE_NOMEM;
   zFullB = zFullA + n;
-  rc = pVfs->xFullPathname(pVfs, zA, n, zFullA);
+  rc = sqlite3OsFullPathname(pVfs, zA, n, zFullA);
   if( (rc&0xff)==SQLITE_OK ){
-    rc = pVfs->xFullPathname(pVfs, zB, n, zFullB);
+    rc = sqlite3OsFullPathname(pVfs, zB, n, zFullB);
     if( (rc&0xff)==SQLITE_OK ){
+#if SQLITE_OS_WIN
+      *pSame = sqlite3_stricmp(zFullA, zFullB)==0;
+#else
       *pSame = strcmp(zFullA, zFullB)==0;
+#endif
       rc = SQLITE_OK;
     }
   }
