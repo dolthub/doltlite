@@ -1234,7 +1234,7 @@ int doltliteSeedStoreIfNeeded(
   if( cs->readOnly ) return SQLITE_OK;
   rc = storeNeedsSeed(cs, zBranch, &nBranches, &needsSeed);
   if( rc!=SQLITE_OK || !needsSeed ) return rc;
-  rc = chunkStoreLockAndRefresh(cs);
+  rc = db ? doltliteLockAndRefreshBusy(db, cs) : chunkStoreLockAndRefresh(cs);
   if( rc!=SQLITE_OK ) return rc;
 
   rc = storeNeedsSeed(cs, zBranch, &nBranches, &needsSeed);

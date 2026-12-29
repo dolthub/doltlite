@@ -1063,7 +1063,9 @@ SQLITE_API int SQLITE_APICALL doltlite_init_lazy(
     cs = doltliteBtreeChunkStore(pBtree);
     zOldErr = chunkStoreSourceTakeError(cs, 0);
     sqlite3_free(zOldErr);
-    rc = chunkStoreLockAndRefresh(cs);
+    do {
+      rc = chunkStoreLockAndRefresh(cs);
+    }while( rc==SQLITE_BUSY && sqlite3InvokeBusyHandler(&db->busyHandler) );
     if( rc==SQLITE_OK ){
       locked = 1;
       rc = chunkStoreForceRefresh(cs);

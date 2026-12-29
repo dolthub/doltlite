@@ -140,7 +140,7 @@ int csWasmReplaceLockedFile(
   PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs);
   if( pRetainTmp ) *pRetainTmp = 0;
   if( pReplaced ) *pReplaced = 0;
-  rc = csOsLockExclusive(cs->file.pFile, 0);
+  rc = csAcquirePublishLock(cs, cs->xDefaultBusy, cs->pDefaultBusyArg);
   if( rc!=SQLITE_OK ) return rc;
   rc = csOpenFile(cs->file.pVfs, zTmp, &pIn,
                    SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB, 0);
@@ -242,10 +242,12 @@ int csWasmRecoverReplacement(ChunkStore *cs){
   i64 size = 0;
   int rc, locked = 0;
 
-  rc = csFileLock(cs->file.pVfs, cs->file.zFilename, SQLITE_OPEN_READONLY,
-                  &lock, &zLock);
+  rc = csFileLockWithBusy(cs->file.pVfs, cs->file.zFilename,
+                          SQLITE_OPEN_READONLY,
+                          cs->xDefaultBusy, cs->pDefaultBusyArg,
+                          &lock, &zLock);
   if( rc!=SQLITE_OK ) return rc;
-  rc = csOsLockExclusive(cs->file.pFile, 0);
+  rc = csAcquirePublishLock(cs, cs->xDefaultBusy, cs->pDefaultBusyArg);
   locked = rc==SQLITE_OK;
   if( rc==SQLITE_OK ){
     rc = csWasmOpenSidecar(cs, "-gc-replace", SQLITE_OPEN_READWRITE,

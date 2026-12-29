@@ -342,6 +342,11 @@ static int gcVacuumIntoStageAndMark(
   return SQLITE_OK;
 }
 
+static int gcVacuumIntoBusyHandler(void *pArg){
+  sqlite3 *db = (sqlite3*)pArg;
+  return sqlite3InvokeBusyHandler(&db->busyHandler);
+}
+
 /* Build the compacted image from a source snapshot, including its working
 ** state. The destination must be empty or absent and uses ATTACH filename rules. */
 int doltliteGcVacuumInto(
@@ -407,8 +412,9 @@ int doltliteGcVacuumInto(
   if( !target.bMem ){
     rc = csLockSidecarExists(target.pVfs, target.zPath, &bDestSidecar);
     if( rc==SQLITE_OK ){
-      rc = csFileLock(target.pVfs, target.zPath, SQLITE_OPEN_READONLY,
-                      &pDestLock, &zDestLockName);
+      rc = csFileLockWithBusy(target.pVfs, target.zPath, SQLITE_OPEN_READONLY,
+                              gcVacuumIntoBusyHandler, db,
+                              &pDestLock, &zDestLockName);
     }
     if( rc!=SQLITE_OK ){
       if( (rc & 0xff)==SQLITE_BUSY ){
