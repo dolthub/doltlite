@@ -27,8 +27,12 @@ node scripts/build-amalgamation.js
 npm run build -- --jobs 2
 
 mkdir -p "$consumer/node_modules/@dolthub"
-ln -s "$binding" "$consumer/node_modules/@dolthub/doltlite"
-cp scripts/consumer.test.cjs test/native.test.cjs "$consumer/"
+node -e 'require("node:fs").symlinkSync(process.cwd(), process.argv[1], "junction")' \
+  "$consumer/node_modules/@dolthub/doltlite"
+cp "$root/packaging/node/bun-open-close.cjs" scripts/consumer.test.cjs test/native.test.cjs "$consumer/"
 cd "$consumer"
 DOLTLITE_TEST_PACKAGE=@dolthub/doltlite DOLTLITE_EXPECT_VERSION="v$version" \
   node --expose-gc --test consumer.test.cjs native.test.cjs
+if [[ "${3:-}" == --bun ]]; then
+  bun bun-open-close.cjs
+fi
