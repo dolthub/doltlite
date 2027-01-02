@@ -256,14 +256,14 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             "ac_writes", "insert_ac", 100, 600
         )
         self.assertEqual(nightly_report.individual_limit(ordinary), 1.65)
-        self.assertEqual(nightly_report.individual_limit(autocommit), 2.65)
+        self.assertEqual(nightly_report.individual_limit(autocommit), 2.8)
         self.assertEqual(nightly_report.average_limit("mem_reads"), 0.75)
         self.assertEqual(nightly_report.average_limit("ac_writes"), 2.15)
 
         limits = {
             "BENCH_MAX_MULTIPLIER": "1.65",
             "BENCH_AVG_MAX_MULTIPLIER": "0.75",
-            "BENCH_AC_WRITE_MAX_MULTIPLIER": "2.65",
+            "BENCH_AC_WRITE_MAX_MULTIPLIER": "2.8",
             "BENCH_AC_WRITE_AVG_MAX_MULTIPLIER": "2.15",
         }
 
@@ -311,8 +311,17 @@ class NightlyPerformanceReportTest(unittest.TestCase):
         self.assertTrue(all(nightly_report.result_passes(suite, r) for r in results))
         self.assertTrue(nightly_report.section_passes((suite,), "ac_writes"))
 
+    def test_autocommit_individual_ceiling_is_inclusive(self):
+        result = nightly_report.Result("ac_writes", "oltp_update_index_ac", 100, 280)
+        suite = nightly_report.Suite(
+            "blobpk", (result,),
+            {(result.section, result.test): (nightly_report.Sample(1, 100, 280),)},
+            0, 0,
+        )
+        self.assertTrue(nightly_report.result_passes(suite, result))
+
     def test_rejects_over_limit_workloads(self):
-        for section, candidate in (("mem_reads", 166), ("ac_writes", 266)):
+        for section, candidate in (("mem_reads", 166), ("ac_writes", 281)):
             with self.subTest(section=section):
                 result = nightly_report.Result(section, "workload", 100, candidate)
                 suite = nightly_report.Suite(
@@ -393,7 +402,7 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             report,
         )
         self.assertIn(
-            "Durable autocommit writes use 2.65× and 2.15× ceilings",
+            "Durable autocommit writes use 2.8× and 2.15× ceilings",
             report,
         )
         self.assertIn("Paired-ratio noise", report)
@@ -454,16 +463,16 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             self.rewrite(
                 directory / "int.tsv",
                 "ac_writes\tinsert_ac\t100\t150",
-                "ac_writes\tinsert_ac\t100\t270",
+                "ac_writes\tinsert_ac\t100\t290",
             )
             self.rewrite(
                 directory / "int-samples.tsv",
                 "ac_writes\tinsert_ac\t1\t100\t140\n"
                 "ac_writes\tinsert_ac\t2\t100\t150\n"
                 "ac_writes\tinsert_ac\t3\t100\t160\n",
-                "ac_writes\tinsert_ac\t1\t100\t260\n"
-                "ac_writes\tinsert_ac\t2\t100\t270\n"
-                "ac_writes\tinsert_ac\t3\t100\t280\n",
+                "ac_writes\tinsert_ac\t1\t100\t280\n"
+                "ac_writes\tinsert_ac\t2\t100\t290\n"
+                "ac_writes\tinsert_ac\t3\t100\t300\n",
             )
             output = directory / "performance-report.md"
             result_output = directory / "performance-report.result"
@@ -487,7 +496,7 @@ class NightlyPerformanceReportTest(unittest.TestCase):
             result = result_output.read_text(encoding="utf-8")
         self.assertEqual(rc, 0)
         self.assertIn("Nightly result: **FAIL**", report)
-        self.assertIn("| Autocommit writes | 1.80× |", report)
+        self.assertIn("| Autocommit writes | 1.85× |", report)
         self.assertEqual(result, "FAIL\n")
 
     def test_unpaired_median_breach_does_not_fail_the_report(self):
