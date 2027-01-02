@@ -28,6 +28,7 @@
 **     X?      zero or one occurrences of X
 **     X{p,q}  between p and q occurrences of X
 **     X{p,}   p or more occurrences of X
+**     X*?     same as X*.  Likewise X+?, X??, X{p,q}?, and X{p,}?
 **     (X)     match X
 **     X|Y     X or Y
 **     ^X      X occurring at the beginning of the string
@@ -137,7 +138,16 @@ struct ReCompiled {
   unsigned nState;            /* Number of entries in aOp[] and aArg[] */
   unsigned nAlloc;            /* Slots allocated for aOp[] and aArg[] */
   unsigned mxAlloc;           /* Complexity limit */
+  unsigned nDepth;            /* Current nesting depth of "(...)" */
+  int noCase;                 /* True for caseless comparisons */
 };
+
+/* Maximum nesting depth of "(...)" in a pattern.  This bounds the
+** recursion in re_subcompile_re() and re_subcompile_string().
+*/
+#ifndef RE_MAX_DEPTH
+# define RE_MAX_DEPTH 1000
+#endif
 
 /* Add a state to the given state set if it is not already there */
 static void re_add_state(ReStateSet *pSet, int newState){
@@ -176,10 +186,16 @@ static unsigned re_next_char(ReInput *p){
   }
   return c;
 }
-static unsigned re_next_char_nocase(ReInput *p){
-  unsigned c = re_next_char(p);
+
+/* Convert an ASCII upper-case letter to lower case.  Return any other
+** character unchanged.
+*/
+static unsigned re_fold(unsigned c){
   if( c>='A' && c<='Z' ) c += 'a' - 'A';
   return c;
+}
+static unsigned re_next_char_nocase(ReInput *p){
+  return re_fold(re_next_char(p));
 }
 
 /* Return true if c is a perl "word" character:  [A-Za-z0-9_] */
@@ -391,6 +407,29 @@ static int re_append(ReCompiled *p, int op, int arg){
   return re_insert(p, p->nState, op, arg);
 }
 
+/* Append the character class range c1-c2 to the RE under construction.
+** The end points must not have been case-folded.
+**
+** The input text is folded to lower case for a caseless match.  So if the
+** range includes upper-case letters, the corresponding lower-case letters
+** must also match.
+*/
+static void re_append_range(ReCompiled *p, unsigned c1, unsigned c2){
+  if( p->noCase ){
+    if( c1>c2 || (c1>='A' && c2<='Z') ){
+      /* Folding c1 and c2 is sufficient if both are upper case.  Also do
+      ** this if the range is backwards, so that [a-Z] matches any letter. */
+      c1 = re_fold(c1);
+      c2 = re_fold(c2);
+    }else if( c1<='Z' && c2>='A' ){
+      re_append(p, RE_OP_CC_RANGE, re_fold(c1<'A' ? 'A' : c1));
+      re_append(p, RE_OP_CC_RANGE, re_fold(c2>'Z' ? 'Z' : c2));
+    }
+  }
+  re_append(p, RE_OP_CC_RANGE, c1);
+  re_append(p, RE_OP_CC_RANGE, c2);
+}
+
 /* Make a copy of N opcodes starting at iStart onto the end of the RE
 ** under construction.
 */
@@ -492,6 +531,18 @@ static const char *re_subcompile_re(ReCompiled *p){
   return 0;
 }
 
+/* A quantifier has just been applied to the term that begins at opcode
+** iPrev.  Skip over a "?" that makes the quantifier non-greedy, as in
+** "X*?".  A non-greedy quantifier changes which text is matched but not
+** whether or not there is a match, so "X*?" is the same as "X*" here.
+** Return iPrev, so that a further quantifier, as in "X+*", applies to
+** the whole of "X+" and not only to its last opcode.
+*/
+static int re_end_quantifier(ReCompiled *p, int iPrev){
+  if( rePeek(p)=='?' ) p->sIn.i++;
+  return iPrev;
+}
+
 /* Compile an element of regular expression text (anything that can be
 ** an operand to the "|" operator).  Return NULL on success or a pointer
 ** to the error message if there is a problem.
@@ -510,7 +561,10 @@ static const char *re_subcompile_string(ReCompiled *p){
         return 0;
       }
       case '(': {
+        if( p->nDepth>=RE_MAX_DEPTH ) return "REGEXP pattern nested too deep";
+        p->nDepth++;
         zErr = re_subcompile_re(p);
+        p->nDepth--;
         if( zErr ) return zErr;
         if( rePeek(p)!=')' ) return "unmatched '('";
         p->sIn.i++;
@@ -529,16 +583,19 @@ static const char *re_subcompile_string(ReCompiled *p){
         if( iPrev<0 ) return "'*' without operand";
         re_insert(p, iPrev, RE_OP_GOTO, p->nState - iPrev + 1);
         re_append(p, RE_OP_FORK, iPrev - p->nState + 1);
+        iStart = re_end_quantifier(p, iPrev);
         break;
       }
       case '+': {
         if( iPrev<0 ) return "'+' without operand";
         re_append(p, RE_OP_FORK, iPrev - p->nState);
+        iStart = re_end_quantifier(p, iPrev);
         break;
       }
       case '?': {
         if( iPrev<0 ) return "'?' without operand";
         re_insert(p, iPrev, RE_OP_FORK, p->nState - iPrev+1);
+        iStart = re_end_quantifier(p, iPrev);
         break;
       }
       case '$': {
@@ -573,6 +630,7 @@ static const char *re_subcompile_string(ReCompiled *p){
         if( c!='}' ) return "unmatched '{'";
         if( !bOpen && n<m ) return "n less than m in '{m,n}'";
         p->sIn.i++;
+        iStart = re_end_quantifier(p, iPrev);
         sz = p->nState - iPrev;
         if( m==0 && bOpen ){
           /* X{0,} is the same as X* */
@@ -605,19 +663,22 @@ static const char *re_subcompile_string(ReCompiled *p){
         }else{
           re_append(p, RE_OP_CC_INC, 0);
         }
-        while( (c = p->xNextChar(&p->sIn))!=0 ){
+        while( (c = re_next_char(&p->sIn))!=0 ){
           if( c=='[' && rePeek(p)==':' ){
             return "POSIX character classes not supported";
           }
           if( c=='\\' ) c = re_esc_char(p);
-          if( rePeek(p)=='-' ){
-            re_append(p, RE_OP_CC_RANGE, c);
+          if( rePeek(p)=='-'
+           && p->sIn.i+1<p->sIn.mx
+           && p->sIn.z[p->sIn.i+1]!=']'
+          ){
+            unsigned c1 = c;        /* Start of the range */
             p->sIn.i++;
-            c = p->xNextChar(&p->sIn);
+            c = re_next_char(&p->sIn);
             if( c=='\\' ) c = re_esc_char(p);
-            re_append(p, RE_OP_CC_RANGE, c);
+            re_append_range(p, c1, c);
           }else{
-            re_append(p, RE_OP_CC_VALUE, c);
+            re_append(p, RE_OP_CC_VALUE, p->noCase ? re_fold(c) : c);
           }
           if( rePeek(p)==']' ){ p->sIn.i++; break; }
         }
@@ -641,7 +702,7 @@ static const char *re_subcompile_string(ReCompiled *p){
           re_append(p, specialOp, 0);
         }else{
           c = re_esc_char(p);
-          re_append(p, RE_OP_MATCH, c);
+          re_append(p, RE_OP_MATCH, p->noCase ? re_fold(c) : c);
         }
         break;
       }
@@ -698,6 +759,7 @@ static const char *re_compile(
     return "out of memory";
   }
   memset(pRe, 0, sizeof(*pRe));
+  pRe->noCase = noCase;
   pRe->xNextChar = noCase ? re_next_char_nocase : re_next_char;
   pRe->mxAlloc = mxRe;
   if( re_resize(pRe, 30) ){

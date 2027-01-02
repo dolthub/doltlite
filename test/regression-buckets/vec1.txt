@@ -42,3 +42,4 @@ vec1bqcos
 vec1bucket
 vec1overflow
 vec1rebuild
+vec1rowid

@@ -91,12 +91,12 @@ if {$::tcl_platform(platform)=="unix" && ![catch {exec mkfifo fifo1}]} {
     db eval { SELECT CAST(readfile('fifo1') AS TEXT) }
   } {hello}
   do_test 2.2 {
-    exec sh -c {head -c 100000 /dev/zero >fifo1} &
+    exec sh -c {dd bs=100000 count=1 if=/dev/zero >fifo1} &
     db eval { SELECT length(readfile('fifo1')) }
   } {100000}
   do_test 2.3 {
     set mx [sqlite3_limit db SQLITE_LIMIT_LENGTH 1000]
-    exec sh -c {head -c 100000 /dev/zero >fifo1 2>/dev/null} &
+    exec sh -c {dd bs=100000 count=1 if=/dev/zero >fifo1 2>/dev/null} &
     set res [catchsql { SELECT length(readfile('fifo1')) }]
     sqlite3_limit db SQLITE_LIMIT_LENGTH $mx
     set res
@@ -108,5 +108,70 @@ if {[file readable /proc/self/status]} {
     SELECT length(readfile('/proc/self/status'))>0
   } {1}
 }
+
+# A writefile() whose data cannot be flushed when the file is closed
+# must report failure.  On Linux, writes to /dev/full fail with ENOSPC.
+#
+if {[file writable /dev/full]} {
+  do_execsql_test 3.0 {
+    SELECT quote(writefile('/dev/full', 'abc'));
+  } {NULL}
+}
+
+# Bug 2026-12-26T21:00:33Z: The second argument to fsdir() must be ignored
+# if the first argument is an absolute path.
+#
+forcedelete ext01dir
+file mkdir ext01dir/sub
+close [open ext01dir/sub/f1.txt w]
+set absdir [file normalize ext01dir/sub]
+do_execsql_test 4.1 {
+  SELECT name, level FROM fsdir('sub', 'ext01dir') ORDER BY name;
+} {sub 1 sub/f1.txt 2}
+do_execsql_test 4.2 {
+  SELECT name, level FROM fsdir($absdir, 'ext01dir') ORDER BY name;
+} [list $absdir 1 $absdir/f1.txt 2]
+do_execsql_test 4.3 {
+  SELECT name, level FROM fsdir($absdir, NULL) ORDER BY name;
+} [list $absdir 1 $absdir/f1.txt 2]
+if {$tcl_platform(platform)=="windows"} {
+  set absdir [file nativename $absdir]
+  do_execsql_test 4.4 {
+    SELECT count(*) FROM fsdir($absdir, 'ext01dir');
+  } {2}
+}
+forcedelete ext01dir
+
+# https://sqlite.org/bugs/info/82ef8aee0f
+# A "/" at the end of the first argument to fsdir() must not appear in the
+# names that it returns.
+#
+forcedelete ext01dir
+file mkdir ext01dir/sub
+close [open ext01dir/sub/f1.txt w]
+foreach {tn path} {1 ext01dir/  2 ext01dir//} {
+  do_execsql_test 5.$tn {
+    SELECT name FROM fsdir($path) ORDER BY name;
+  } {ext01dir ext01dir/sub ext01dir/sub/f1.txt}
+}
+do_execsql_test 5.3 {
+  SELECT name FROM fsdir('sub/', 'ext01dir') ORDER BY name;
+} {sub sub/f1.txt}
+do_execsql_test 5.4 {
+  SELECT name FROM fsdir('/') WHERE level=1;
+} {/}
+
+# The "/" causes a symbolic link to a directory to be followed.
+#
+if {$tcl_platform(platform)=="unix"} {
+  file link -symbolic ext01dir/lnk sub
+  do_execsql_test 5.5 {
+    SELECT name FROM fsdir('lnk', 'ext01dir') ORDER BY name;
+  } {lnk}
+  do_execsql_test 5.6 {
+    SELECT name FROM fsdir('lnk/', 'ext01dir') ORDER BY name;
+  } {lnk lnk/f1.txt}
+}
+forcedelete ext01dir
 
 finish_test

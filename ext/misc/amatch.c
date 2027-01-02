@@ -777,6 +777,7 @@ static char *amatchDequote(const char *zIn){
         if( zIn[iIn]==q ) iIn++;
         zOut[iOut++] = zIn[iIn];
       }
+      zOut[iOut] = 0;
     }
     assert( (int)strlen(zOut)<=nIn );
   }
@@ -1264,7 +1265,10 @@ static int amatchNext(sqlite3_vtab_cursor *cur){
                       zBuf, zNext);
       }
       if( p->rIns<0 && p->rSub<0 ) break;
-      zNext[i-1]++;  /* FIX ME */
+      /* A 0xff byte has no successor. Incrementing it would wrap to
+      ** 0x00, empty zNext, and restart the scan of this prefix. */
+      if( (unsigned char)zNext[i-1]==0xff ) break;
+      zNext[i-1]++;
     }
     sqlite3_reset(p->pVCheck);
 
@@ -1338,7 +1342,7 @@ static int amatchColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int i){
   amatch_cursor *pCur = (amatch_cursor*)cur;
   switch( i ){
     case AMATCH_COL_WORD: {
-      sqlite3_result_text(ctx, pCur->pCurrent->zWord+2, -1, SQLITE_STATIC);
+      sqlite3_result_text(ctx, pCur->pCurrent->zWord+2, -1, SQLITE_TRANSIENT);
       break;
     }
     case AMATCH_COL_DISTANCE: {

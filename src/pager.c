@@ -1628,6 +1628,10 @@ static int writeJournalHdr(Pager *pPager){
 ** is set to the value read from the journal header. SQLITE_OK is returned
 ** in this case.
 **
+** If the header is the first in the journal file, *pPageSize is set to the
+** page-size used by the journal. Otherwise, *pPageSize is not modified. This
+** function does not change the page-size of the pager itself.
+**
 ** If the journal header file appears to be corrupted, SQLITE_DONE is
 ** returned and *pNRec and *PDbSize are undefined.  If JOURNAL_HDR_SZ bytes
 ** cannot be read from the journal file an error code is returned.
@@ -1637,7 +1641,8 @@ static int readJournalHdr(
   int isHot,
   i64 journalSize,             /* Size of the open journal file in bytes */
   u32 *pNRec,                  /* OUT: Value read from the nRec field */
-  u32 *pDbSize                 /* OUT: Value of original database size field */
+  u32 *pDbSize,                /* OUT: Value of original database size field */
+  u32 *pPageSize               /* OUT: Page-size (set for first header only) */
 ){
   int rc;                      /* Return code */
   unsigned char aMagic[8];     /* A buffer to hold the magic header */
@@ -1680,6 +1685,9 @@ static int readJournalHdr(
   ){
     return rc;
   }
+  if( *pDbSize>SQLITE_MAX_PGNO ){
+    return SQLITE_DONE;
+  }
 
   if( pPager->journalOff==0 ){
     u32 iPageSize;               /* Page-size field of journal header */
@@ -1716,13 +1724,7 @@ static int readJournalHdr(
       */
       return SQLITE_DONE;
     }
-
-    /* Update the page-size to match the value read from the journal.
-    ** Use a testcase() macro to make sure that malloc failure within
-    ** PagerSetPagesize() is tested.
-    */
-    rc = sqlite3PagerSetPagesize(pPager, &iPageSize, -1);
-    testcase( rc!=SQLITE_OK );
+    *pPageSize = iPageSize;
 
     /* Update the assumed sector-size to match the value used by
     ** the process that created this journal. If this journal was
@@ -1757,7 +1759,8 @@ static int readJournalHdr(
 ** accepts a checksum computed either way.
 **
 ** If zSuper is a NULL pointer (occurs for a single database transaction),
-** this call is a no-op.
+** this call is a no-op.  It is also a no-op for a TEMP database, whose
+** journal has no name and so is never listed in the super-journal.
 */
 static int writeSuperJournal(Pager *pPager, const char *zSuper){
   int rc;                          /* Return code */
@@ -1770,7 +1773,8 @@ static int writeSuperJournal(Pager *pPager, const char *zSuper){
   assert( !pagerUseWal(pPager) );
   assert( zSuper==0 || pagerIsSuperJrnlName(zSuper) );
 
-  if( !zSuper
+  if( pPager->zJournal==0
+   || zSuper==0
    || pPager->journalMode==PAGER_JOURNALMODE_MEMORY
    || !isOpen(pPager->jfd)
   ){
@@ -2608,6 +2612,8 @@ static int pager_delsuper(Pager *pPager, const char *zSuper){
   char *zFree = 0;          /* Free this buffer */
   int bSeen = 0;            /* If super-journal contains pPager->zJournal */
 
+  assert( pPager->zJournal!=0 );
+
   /* Check if this looks like a real super-journal name. If it does not,
   ** return SQLITE_OK without attempting to delete it. This is to limit
   ** the degree to which a crafted journal file can be used to cause
@@ -2897,7 +2903,9 @@ static int pager_playback(Pager *pPager, int isHot){
   char *zSuper = 0;        /* Name of super-journal file if any */
   int needPagerReset;      /* True to reset page prior to first page rollback */
   int nPlayback = 0;       /* Total number of pages restored from journal */
-  u32 savedPageSize = pPager->pageSize;
+  u32 savedPageSize = pPager->pageSize;        /* Page-size to restore */
+  char *pSavedTmpSpace = pPager->pTmpSpace;    /* pTmpSpace to restore */
+  u32 szJrnlPage = savedPageSize;              /* Page-size of journal */
 
   /* Figure out how many records are in the journal.  Abort early if
   ** the journal is empty.
@@ -2937,7 +2945,7 @@ static int pager_playback(Pager *pPager, int isHot){
     ** it is corrupted, then a process must have failed while writing it.
     ** This indicates nothing more needs to be rolled back.
     */
-    rc = readJournalHdr(pPager, isHot, szJ, &nRec, &mxPg);
+    rc = readJournalHdr(pPager, isHot, szJ, &nRec, &mxPg, &szJrnlPage);
     if( rc!=SQLITE_OK ){
       if( rc==SQLITE_DONE ){
         rc = SQLITE_OK;
@@ -2945,14 +2953,38 @@ static int pager_playback(Pager *pPager, int isHot){
       goto end_playback;
     }
 
+    /* If this is a hot journal with a page-size different from that of the
+    ** pager, switch to the page-size of the journal. This is undone before
+    ** this function returns. So that the old page-size can be restored 
+    ** without allocating memory (and so cannot fail), do not use
+    ** sqlite3PagerSetPagesize().  */
+    assert( isHot==0 || sqlite3PcacheRefCount(pPager->pPCache)==0 );
+    if( isHot && szJrnlPage!=(u32)pPager->pageSize ){
+      char *pNew = (char*)sqlite3PageMalloc(szJrnlPage+8);
+      if( pNew==0 ){
+        rc = SQLITE_NOMEM_BKPT;
+        goto end_playback;
+      }
+      assert( pPager->pTmpSpace==pSavedTmpSpace );
+      memset(pNew+szJrnlPage, 0, 8);
+      pager_reset(pPager);
+      pPager->pTmpSpace = pNew;
+      pPager->pageSize = szJrnlPage;
+      pPager->lckPgno = (Pgno)(PENDING_BYTE/szJrnlPage) + 1;
+    }
+
     /* If nRec is 0xffffffff, then this journal was created by a process
     ** working in no-sync mode. This means that the rest of the journal
     ** file consists of pages, there are no more journal headers. Compute
     ** the value of nRec based on this assumption.
+    **
+    ** Such a header is normally the first in the journal, but a corrupt
+    ** hot journal might hold one later, so count only the pages that
+    ** follow this header.
     */
     if( nRec==0xffffffff ){
-      assert( pPager->journalOff==JOURNAL_HDR_SZ(pPager) );
-      nRec = (int)((szJ - JOURNAL_HDR_SZ(pPager))/JOURNAL_PG_SZ(pPager));
+      testcase( pPager->journalOff!=JOURNAL_HDR_SZ(pPager) );
+      nRec = (int)((szJ - pPager->journalOff)/JOURNAL_PG_SZ(pPager));
     }
 
     /* If nRec is 0 and this rollback is of a transaction created by this
@@ -3026,9 +3058,19 @@ static int pager_playback(Pager *pPager, int isHot){
   assert( 0 );
 
 end_playback:
-  if( rc==SQLITE_OK ){
-    rc = sqlite3PagerSetPagesize(pPager, &savedPageSize, -1);
+  /* If the page-size was changed by this function, restore it now. This 
+  ** must be done even if an error has occurred, as otherwise the pager and
+  ** b-tree layers would disagree about the page-size if this connection 
+  ** were used again. */
+  if( pPager->pTmpSpace!=pSavedTmpSpace ){
+    assert( isHot && pPager->eState==PAGER_OPEN );
+    sqlite3PageFree(pPager->pTmpSpace);
+    pPager->pTmpSpace = pSavedTmpSpace;
+    pPager->pageSize = savedPageSize;
+    pPager->lckPgno = (Pgno)(PENDING_BYTE/savedPageSize) + 1;
+    pPager->dbSize = 0;
   }
+  assert( (u32)pPager->pageSize==savedPageSize );
   /* Following a rollback, the database file should be back in its original
   ** state prior to the start of the transaction, so invoke the
   ** SQLITE_FCNTL_DB_UNCHANGED file-control method to disable the
@@ -3540,7 +3582,7 @@ static int pagerPlaybackSavepoint(Pager *pPager, PagerSavepoint *pSavepoint){
     u32 ii;            /* Loop counter */
     u32 nJRec = 0;     /* Number of Journal Records */
     u32 dummy;
-    rc = readJournalHdr(pPager, 0, szJ, &nJRec, &dummy);
+    rc = readJournalHdr(pPager, 0, szJ, &nJRec, &dummy, &dummy);
     assert( rc!=SQLITE_DONE );
 
     /*
@@ -3617,6 +3659,8 @@ static void pagerFixMaplimit(Pager *pPager){
     }
     sqlite3OsFileControlHint(pPager->fd, SQLITE_FCNTL_MMAP_SIZE, &sz);
   }
+#else
+  UNUSED_PARAMETER(pPager);
 #endif
 }
 
@@ -5736,8 +5780,13 @@ static int getPageMMap(
   /* It is acceptable to use a read-only (mmap) page for any page except
   ** page 1 if there is no write-transaction open or the ACQUIRE_READONLY
   ** flag was specified by the caller. And so long as the db is not a
-  ** temporary or in-memory database.  */
-  const int bMmapOk = (pgno>1
+  ** temporary or in-memory database.
+  **
+  ** The last page of the database is never memory mapped either.  Another
+  ** connection might have truncated the file since it was mapped, so the
+  ** bytes past the last page might no longer be readable, and code that
+  ** reads a few bytes past the end of a page would then crash.  */
+  const int bMmapOk = (pgno>1 && pgno<pPager->dbSize
    && (pPager->eState==PAGER_READER || (flags & PAGER_GET_READONLY))
   );
 
@@ -7619,18 +7668,6 @@ int sqlite3PagerCheckpoint(
   int *pnCkpt                     /* OUT: Final number of checkpointed frames */
 ){
   int rc = SQLITE_OK;
-  if( pPager->pWal==0 && pPager->journalMode==PAGER_JOURNALMODE_WAL ){
-    /* This only happens when a database file is zero bytes in size opened and
-    ** then "PRAGMA journal_mode=WAL" is run and then sqlite3_wal_checkpoint()
-    ** is invoked without any intervening transactions.  We need to start
-    ** a transaction to initialize pWal.  The PRAGMA table_list statement is
-    ** used for this since it starts transactions on every database file,
-    ** including all ATTACHed databases.  This seems expensive for a single
-    ** sqlite3_wal_checkpoint() call, but it happens very rarely.
-    ** https://sqlite.org/forum/forumpost/fd0f19d229156939
-    */
-    sqlite3_exec(db, "PRAGMA table_list",0,0,0);
-  }
   if( pPager->pWal ){
     rc = sqlite3WalCheckpoint(pPager->pWal, db, eMode,
         (eMode<=SQLITE_CHECKPOINT_PASSIVE ? 0 : pPager->xBusyHandler),
@@ -7640,6 +7677,15 @@ int sqlite3PagerCheckpoint(
     );
   }
   return rc;
+}
+
+/*
+** Return true if the pager is in WAL mode but has not yet opened the WAL.
+** This happens when "PRAGMA journal_mode=WAL" has run but no transaction
+** has started since.
+*/
+int sqlite3PagerWalNotOpen(Pager *pPager){
+  return pPager->pWal==0 && pPager->journalMode==PAGER_JOURNALMODE_WAL;
 }
 
 int sqlite3PagerWalCallback(Pager *pPager){
@@ -7771,7 +7817,7 @@ int sqlite3PagerOpenWal(
 ** error (SQLITE_BUSY) is returned and the log connection is not closed.
 ** If successful, the EXCLUSIVE lock is not released before returning.
 */
-int sqlite3PagerCloseWal(Pager *pPager, sqlite3 *db){
+int SQLITE_NOINLINE sqlite3PagerCloseWal(Pager *pPager, sqlite3 *db){
   int rc = SQLITE_OK;
 
   assert( pPager->journalMode==PAGER_JOURNALMODE_WAL );
@@ -7803,6 +7849,18 @@ int sqlite3PagerCloseWal(Pager *pPager, sqlite3 *db){
                            pPager->pageSize, (u8*)pPager->pTmpSpace);
       pPager->pWal = 0;
       pagerFixMaplimit(pPager);
+
+      /* Delete a WAL file kept by SQLITE_FCNTL_PERSIST_WAL.  Otherwise the
+      ** next shared lock finds it and goes back into WAL mode. */
+      if( rc==SQLITE_OK ){
+        sqlite3BeginBenignMalloc();
+        sqlite3OsDelete(pPager->pVfs, pPager->zWal, 0);
+        sqlite3EndBenignMalloc();
+      }
+
+      /* The cache might be older than the last WAL commit, which need not
+      ** change the change counter.  Reset it at the next shared lock. */
+      memset(pPager->dbFileVers, 0xff, sizeof(pPager->dbFileVers));
       if( rc && !pPager->exclusiveMode ) pagerUnlockDb(pPager, SHARED_LOCK);
     }
   }

@@ -130,8 +130,18 @@ static int dbpageBestIndex(sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo){
   */
   for(i=0; i<pIdxInfo->nConstraint; i++){
     struct sqlite3_index_constraint *p = &pIdxInfo->aConstraint[i];
+    const char *zColl;
     if( p->iColumn!=DBPAGE_COLUMN_SCHEMA ) continue;
     if( p->op!=SQLITE_INDEX_CONSTRAINT_EQ ) continue;
+    /* Schema names are matched without regard to case.  So the
+    ** constraint can only be used if its collation is BINARY or
+    ** NOCASE.  Otherwise, leave it for SQLite to evaluate. */
+    zColl = sqlite3_vtab_collation(pIdxInfo, i);
+    if( sqlite3_stricmp(zColl, sqlite3StrBINARY)!=0
+     && sqlite3_stricmp(zColl, "NOCASE")!=0
+    ){
+      continue;
+    }
     if( !p->usable ){
       /* No solution. */
       return SQLITE_CONSTRAINT;
@@ -260,12 +270,26 @@ static int dbpageFilter(
   pCsr->mxPgno = sqlite3BtreeLastPage(pBt);
   if( idxNum & 1 ){
     i64 iPg;
-    if( sqlite3_value_numeric_type(argv[idxNum>>1])==SQLITE_INTEGER ){
-      iPg = sqlite3_value_int64(argv[idxNum>>1]);
-    }else{
-      iPg = 0;
-    }
+    sqlite3_value *pPgno = argv[idxNum>>1];
     assert( argc>(idxNum>>1) );
+    switch( sqlite3_value_numeric_type(pPgno) ){
+      case SQLITE_INTEGER: {
+        iPg = sqlite3_value_int64(pPgno);
+        break;
+      }
+      case SQLITE_FLOAT: {
+        /* A real value such as 2.0 matches page 2, but 1.5 matches
+        ** no page. */
+        double r = sqlite3_value_double(pPgno);
+        iPg = sqlite3RealToI64(r);
+        if( !sqlite3RealSameAsInt(r, iPg) ) iPg = 0;
+        break;
+      }
+      default: {
+        iPg = 0;
+        break;
+      }
+    }
     if( iPg<1 || iPg>pCsr->mxPgno ){
       pCsr->pgno = 1;
       pCsr->mxPgno = 0;
@@ -391,7 +415,7 @@ static int dbpageUpdate(
     }
   }
   pBt = pTab->db->aDb[iDb].pBt;
-  if( pgno64<1 || pgno64>4294967294U || NEVER(pBt==0) ){
+  if( pgno64<1 || pgno64>SQLITE_MAX_PGNO || NEVER(pBt==0) ){
     zErr = "bad page number";
     goto update_fail;
   }

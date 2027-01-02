@@ -391,8 +391,8 @@ static CollSeq *whereVectorTermCollSeq(Parse *pParse, Expr *pX){
   Expr *pL, *pR;
   assert( pX->pLeft && pX->pLeft->op==TK_VECTOR );
   if( pX->op==TK_IN ) return sqlite3ExprCompareCollSeq(pParse, pX);
-  pL = sqlite3VectorFieldSubexpr(pX->pLeft, 0);
-  pR = sqlite3VectorFieldSubexpr(pX->pRight, 0);
+  pL = sqlite3VectorFieldCollExpr(pX->pLeft, 0);
+  pR = sqlite3VectorFieldCollExpr(pX->pRight, 0);
   assert( pX->op>=TK_GT && pX->op<=TK_GE );
   if( ExprHasProperty(pX, EP_Commuted) ) SWAP(Expr*, pL, pR);
   return sqlite3BinaryCompareCollSeq(pParse, pL, pR);
@@ -3440,6 +3440,8 @@ static int whereRangeVectorLen(
     idxaff = sqlite3TableColumnAffinity(pIdx->pTable, pLhs->iColumn);
     if( aff!=idxaff ) break;
 
+    /* A column of a sub-select has no collating sequence. */
+    pRhs = sqlite3VectorFieldCollExpr(pTerm->pExpr->pRight, i);
     if( ExprHasProperty(pTerm->pExpr, EP_Commuted) ) SWAP(Expr*, pRhs, pLhs);
     pColl = sqlite3BinaryCompareCollSeq(pParse, pLhs, pRhs);
     if( pColl==0 ) break;
@@ -4723,6 +4725,8 @@ static int whereLoopAddBtree(
         m = pSrc->colUsed & pProbe->colNotIdxed;
         if( pProbe->pPartIdxWhere 
          && (pWInfo->wctrlFlags & WHERE_OR_SUBCLAUSE)==0
+         && (pWInfo->wctrlFlags&(WHERE_ONEPASS_DESIRED|WHERE_ONEPASS_MULTIROW))
+                 !=WHERE_ONEPASS_DESIRED
         ){
           wherePartIdxExpr(
               pWInfo->pParse, pProbe, pProbe->pPartIdxWhere, &m, 0, 0
@@ -4745,10 +4749,9 @@ static int whereLoopAddBtree(
                pProbe->zName, m==0 ? "is" : "is not"));
             pNew->wsFlags = WHERE_IDX_ONLY | WHERE_INDEXED;
           }
-        }else if( m==TOPBIT
-               || (pProbe->bHasExpr && !pProbe->bHasVCol)
-               || pPartWC
-        ){
+        }else if( !pProbe->bHasVCol
+               && (m==TOPBIT || pProbe->bHasExpr || pPartWC)
+        ){ 
           u32 isCov = whereIsCoveringIndex(pWInfo, pProbe, pSrc->iCursor,
                                            pPartWC);
           if( isCov==0 ){
@@ -5452,6 +5455,8 @@ static int whereLoopAddOr(
      && (pTerm->u.pOrInfo->indexable & pNew->maskSelf)!=0
      && (!ExprHasProperty(pTerm->pExpr, EP_OuterON)
           || pTerm->pExpr->w.iJoin==iCur)
+     && ((pItem->fg.jointype & JT_LTORJ)==0
+          || constraintCompatibleWithOuterJoin(pTerm, pItem))
     ){
       WhereClause * const pOrWC = &pTerm->u.pOrInfo->wc;
       WhereTerm * const pOrWCEnd = &pOrWC->a[pOrWC->nTerm];
@@ -5871,6 +5876,16 @@ static i8 wherePathSatisfiesOrderBy(
                (WHERE_ORDERBY_LIMIT|WHERE_ORDERBY_MIN|WHERE_ORDERBY_MAX) );
         for(j=0; j<pLoop->nLTerm && pTerm!=pLoop->aLTerm[j]; j++){}
         if( j>=pLoop->nLTerm ) continue;
+        if( pOBExpr->iColumn>=0 ){
+          /* Rows that are equal under the collating sequence of the IN
+          ** might differ under that of the ORDER BY term. */
+          CollSeq *pColl1 = sqlite3ExprNNCollSeq(pWInfo->pParse,
+                                                 pOrderBy->a[i].pExpr);
+          const char *zColl2 = indexInAffinityOk(pWInfo->pParse, pTerm,
+                                                 sqlite3ExprAffinity(pOBExpr));
+          assert( pColl1->zName!=0 );
+          if( sqlite3_stricmp(pColl1->zName, zColl2)!=0 ) continue;
+        }
       }
       if( (pTerm->eOperator&(WO_EQ|WO_IS))!=0 && pOBExpr->iColumn>=0 ){
         Parse *pParse = pWInfo->pParse;
@@ -6054,12 +6069,16 @@ static i8 wherePathSatisfiesOrderBy(
         if( isMatch && (pOrderBy->a[i].fg.sortFlags & KEYINFO_ORDER_BIGNULL) ){
           if( j==pLoop->u.btree.nEq 
            && (j<nKeyCol||HasRowid(pIndex->pTable)||!IsPrimaryKeyIndex(pIndex))
+           && (pLoop->wsFlags & WHERE_IN_SEEKSCAN)==0
           ){
             /* If this is the PK of a WITHOUT ROWID table, do not use any
             ** field past nKeyCol for a NULLS LAST sort. If ALTER TABLE has
             ** been used to add columns to the table, this field may not
             ** be present in all records, which causes problems for the seeks
-            ** used by NULLS LAST sorts.  */
+            ** used by NULLS LAST sorts.
+            **
+            ** The NULLS LAST sort is not used together with the IN seek-scan
+            ** optimization.  See bug 2026-12-24T14:05:43Z. */
             pLoop->wsFlags |= WHERE_BIGNULL_SORT;
           }else{
             isMatch = 0;
@@ -7386,8 +7405,9 @@ static SQLITE_NOINLINE void whereAddIndexedExpr(
 
 /*
 ** Set the reverse-scan order mask to one for all tables in the query
-** with the exception of MATERIALIZED common table expressions that have
-** their own internal ORDER BY clauses.
+** except subqueries marked SF_OrderByReqd, such as the subquery that
+** sqlite3WindowRewrite() creates to sort rows for window functions.
+** The order of rows from those subqueries must be preserved.
 **
 ** This implements the PRAGMA reverse_unordered_selects=ON setting.
 ** (Also SQLITE_DBCONFIG_REVERSE_SCANORDER).
@@ -7396,10 +7416,8 @@ static SQLITE_NOINLINE void whereReverseScanOrder(WhereInfo *pWInfo){
   int ii;
   for(ii=0; ii<pWInfo->pTabList->nSrc; ii++){
     SrcItem *pItem = &pWInfo->pTabList->a[ii];
-    if( !pItem->fg.isCte
-     || pItem->u2.pCteUse->eM10d!=M10d_Yes
-     || NEVER(pItem->fg.isSubquery==0)
-     || pItem->u4.pSubq->pSelect->pOrderBy==0
+    if( !pItem->fg.isSubquery
+     || (pItem->u4.pSubq->pSelect->selFlags & SF_OrderByReqd)==0
     ){
       pWInfo->revMask |= MASKBIT(ii);
     }
@@ -8018,7 +8036,11 @@ WhereInfo *sqlite3WhereBegin(
         if( pIx->bHasExpr && OptimizationEnabled(db, SQLITE_IndexedExpr) ){
           whereAddIndexedExpr(pParse, pIx, iIndexCur, pTabItem);
         }
-        if( pIx->pPartIdxWhere && (pTabItem->fg.jointype & JT_RIGHT)==0 ){
+        if( pIx->pPartIdxWhere
+         && (pTabItem->fg.jointype & JT_RIGHT)==0
+         && (wctrlFlags & (WHERE_ONEPASS_DESIRED|WHERE_ONEPASS_MULTIROW))
+                 !=WHERE_ONEPASS_DESIRED
+        ){
           wherePartIdxExpr(
               pParse, pIx, pIx->pPartIdxWhere, 0, iIndexCur, pTabItem
           );
@@ -8554,7 +8576,12 @@ void sqlite3WhereEnd(WhereInfo *pWInfo){
 #endif
           if( !HasRowid(pTab) ){
             Index *pPk = sqlite3PrimaryKeyIndex(pTab);
-            x = pPk->aiColumn[x];
+            assert( pPk!=0 );
+            if( NEVER(((u32)x)>=pPk->nColumn) ){
+              x = 0;
+            }else{
+              x = pPk->aiColumn[x];
+            }
             assert( x>=0 );
           }else{
             testcase( x!=sqlite3StorageColumnToTable(pTab,x) );

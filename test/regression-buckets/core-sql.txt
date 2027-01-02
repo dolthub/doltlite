@@ -458,3 +458,5 @@ nulls2
 like4
 reprepare
 subtype2
+bestindexH
+mxhash

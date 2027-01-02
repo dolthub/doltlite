@@ -205,10 +205,16 @@ int sqlite3OsUnfetch(sqlite3_file *id, i64 iOff, void *p){
 #else
 /* No-op stubs to use when memory-mapped I/O is disabled */
 int sqlite3OsFetch(sqlite3_file *id, i64 iOff, int iAmt, void **pp){
+  UNUSED_PARAMETER(id);
+  UNUSED_PARAMETER(iOff);
+  UNUSED_PARAMETER(iAmt);
   *pp = 0;
   return SQLITE_OK;
 }
 int sqlite3OsUnfetch(sqlite3_file *id, i64 iOff, void *p){
+  UNUSED_PARAMETER(id);
+  UNUSED_PARAMETER(iOff);
+  UNUSED_PARAMETER(p);
   return SQLITE_OK;
 }
 #endif
@@ -236,9 +242,12 @@ int sqlite3OsOpen(
   return rc;
 }
 int sqlite3OsDelete(sqlite3_vfs *pVfs, const char *zPath, int dirSync){
+  int rc;
   DO_OS_MALLOC_TEST(0);
   assert( dirSync==0 || dirSync==1 );
-  return pVfs->xDelete!=0 ? pVfs->xDelete(pVfs, zPath, dirSync) : SQLITE_OK;
+  rc = pVfs->xDelete!=0 ? pVfs->xDelete(pVfs, zPath, dirSync) : SQLITE_OK;
+  assert( rc==SQLITE_OK || (rc & 0xFF)==SQLITE_IOERR );
+  return rc;
 }
 
 #ifdef DOLTLITE_PROLLY

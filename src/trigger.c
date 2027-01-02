@@ -79,6 +79,8 @@ Trigger *sqlite3TriggerList(Parse *pParse, Table *pTab){
   Schema *pTmpSchema;       /* Schema of the pTab table */
   Trigger *pList;           /* List of triggers to return */
   HashElem *p;              /* Loop variable for TEMP triggers */
+  Parse *pTop;              /* Top-level parse context */
+  Trigger *pRetTrig = 0;    /* RETURNING trigger for this statement */
 #ifdef DOLTLITE_PROLLY
   Table *pOn;
   Schema *pOnSchema;
@@ -86,6 +88,10 @@ Trigger *sqlite3TriggerList(Parse *pParse, Table *pTab){
 #endif
 
   assert( pParse->disableTriggers==0 );
+  pTop = sqlite3ParseToplevel(pParse);
+  if( pTop->bReturning && ALWAYS(pTop->u1.d.pReturning) ){
+    pRetTrig = &pTop->u1.d.pReturning->retTrig;
+  }
   pTmpSchema = pParse->db->aDb[1].pSchema;
   p = sqliteHashFirst(&pTmpSchema->trigHash);
   pList = pTab->pTrigger;
@@ -101,32 +107,43 @@ Trigger *sqlite3TriggerList(Parse *pParse, Table *pTab){
 #endif
   while( p ){
     Trigger *pTrig = (Trigger *)sqliteHashData(p);
+    if( pTrig->bReturning ){
+      /* RETURNING triggers are added below */
 #ifdef DOLTLITE_PROLLY
-    if( zOnName && pTrig->pTabSchema==pOnSchema
+    }else if( zOnName && pTrig->pTabSchema==pOnSchema
      && pTrig->table
-     && 0==sqlite3StrICmp(pTrig->table, zOnName)
+     && 0==sqlite3_stricmp(pTrig->table, zOnName)
 #else
-    if( pTrig->pTabSchema==pTab->pSchema
-     && pTrig->table
-     && 0==sqlite3StrICmp(pTrig->table, pTab->zName)
+    }else if( pTrig->pTabSchema==pTab->pSchema
+     && 0==sqlite3_stricmp(pTrig->table, pTab->zName)
 #endif
-     && (pTrig->pTabSchema!=pTmpSchema || pTrig->bReturning)
+     && pTrig->pTabSchema!=pTmpSchema
     ){
       pTrig->pNext = pList;
       pList = pTrig;
-    }else if( pTrig->op==TK_RETURNING ){
-#ifndef SQLITE_OMIT_VIRTUALTABLE
-      assert( pParse->db->pVtabCtx==0 );
-#endif
-      assert( pParse->bReturning );
+    }
+    p = sqliteHashNext(p);
+  }
+
+  /* Put the RETURNING trigger for this statement, if any, at the head of
+  ** the list.  TEMP triggers are shared by all statements on the connection,
+  ** so a TEMP trigger must never point to a RETURNING trigger, which is
+  ** private to one statement.  Otherwise a nested prepare on the same
+  ** table, such as from a virtual table xBestIndex method, could relink
+  ** the TEMP triggers and corrupt the list of this statement. */
+  if( pRetTrig ){
+    if( pRetTrig->op==TK_RETURNING ){
+      assert( pParse==pTop );
       assert( !pParse->isCreate );
-      assert( &(pParse->u1.d.pReturning->retTrig) == pTrig );
-      pTrig->table = pTab->zName;
-      pTrig->pTabSchema = pTab->pSchema;
-      pTrig->pNext = pList;
-      pList = pTrig;
-    }        
-    p = sqliteHashNext(p);    
+      pRetTrig->table = pTab->zName;
+      pRetTrig->pTabSchema = pTab->pSchema;
+    }
+    if( pRetTrig->pTabSchema==pTab->pSchema
+     && 0==sqlite3StrICmp(pRetTrig->table, pTab->zName)
+    ){
+      pRetTrig->pNext = pList;
+      pList = pRetTrig;
+    }
   }
 #if 0
   if( pList ){
@@ -901,7 +918,9 @@ void sqlite3UnlinkAndDeleteTrigger(sqlite3 *db, int iDb, const char *zName){
   assert( sqlite3SchemaMutexHeld(db, iDb, 0) );
   pHash = &(db->aDb[iDb].pSchema->trigHash);
   pTrigger = sqlite3HashInsert(pHash, zName, 0);
-  if( ALWAYS(pTrigger) ){
+  /* The trigger might already be gone if SQL run by a virtual table
+  ** method dropped it while this statement was running. */
+  if( pTrigger ){
     if( pTrigger->pSchema==pTrigger->pTabSchema ){
       Table *pTab = tableOfTrigger(pTrigger);
       if( pTab ){
@@ -1006,16 +1025,12 @@ static SQLITE_NOINLINE Trigger *triggersReallyExist(
         ** us what time of trigger it should be. */
         assert( sqlite3IsToplevel(pParse) );
         p->op = op;
-        if( IsVirtual(pTab) ){
-          if( op!=TK_INSERT ){
-            sqlite3ErrorMsg(pParse,
-              "%s RETURNING is not available on virtual tables",
-              op==TK_DELETE ? "DELETE" : "UPDATE");
-          }
-          p->tr_tm = TRIGGER_BEFORE;
-        }else{
-          p->tr_tm = TRIGGER_AFTER;
+        if( IsVirtual(pTab) && op!=TK_INSERT ){
+          sqlite3ErrorMsg(pParse,
+            "%s RETURNING is not available on virtual tables",
+            op==TK_DELETE ? "DELETE" : "UPDATE");
         }
+        p->tr_tm = TRIGGER_AFTER;
         mask |= p->tr_tm;
       }else if( p->bReturning && p->op==TK_INSERT && op==TK_UPDATE
                 && sqlite3IsToplevel(pParse) ){
@@ -1216,6 +1231,110 @@ static void sqlite3ProcessReturningSubqueries(
   }
 }
 
+#ifndef SQLITE_OMIT_AUTHORIZATION
+/*
+** The code in this !SQLITE_OMIT_AUTHORIZATION block is to ensure that
+** SQLITE_IGNORE codes from the authorizer work correctly with RETURNING 
+** lists. For the list of expressions following a RETURNING clause, name
+** resolution is done twice, on two different copies of the list:
+**
+**   * Once via sqlite3SelectPrep(), pretending the RETURNING list is
+**     the result-set of a SELECT. This is convenient, because it gets
+**     the column names, types and origin values correct. But, it resolves
+**     references to TK_COLUMN, and handles aggregates in sub-queries
+**     differently to the way they should be handled.
+**
+**   * A second time via sqlite3ResolveExprListNames(). This correctly
+**     resolves the expressions to TK_REGISTER nodes, as required at runtime.
+**
+** The problem is that the authorizer is called only during the first pass.
+** If it returns SQLITE_IGNORE, then the name resolution code changes the
+** expression node to a NULL. The functions below work together to figure
+** out which columns were NULLed out in the first pass and apply similar
+** changes to the expressions in the ExprList processed by the second.
+*/
+
+/*
+** Walker expression callback used on the RETURNING list after it has been
+** resolved as if it were the result set of a SELECT on the table being
+** modified. It populates the Walker.u.aiCol[] array as follows:
+**
+**    aiCol[0]      Cursor number for the table being modified (input)
+**    aiCol[1]      Set to 1 if the rowid is ignored
+**    aiCol[i+2]    Set to 1 if column i is ignored
+**
+** Walker.eCode is set if there is at least one ignored value.
+*/
+static int returningFindIgnored(Walker *pWalker, Expr *pExpr){
+  if( pExpr->op==TK_NULL
+   && ALWAYS(!ExprHasProperty(pExpr, EP_TokenOnly|EP_Reduced))
+   && pExpr->iTable==pWalker->u.aiCol[0]
+   && ExprUseYTab(pExpr)
+   && pExpr->y.pTab!=0
+  ){
+    assert( pExpr->iColumn>=-1 && pExpr->iColumn<pExpr->y.pTab->nCol );
+    pWalker->u.aiCol[pExpr->iColumn+2] = 1;
+    pWalker->eCode = 1;
+  }
+  return WRC_Continue;
+}
+
+/*
+** Walker expression callback used on the RETURNING list after column
+** references have been resolved to registers.  Change each reference to a
+** column marked by returningFindIgnored() to a NULL.
+*/
+static int returningNullIgnored(Walker *pWalker, Expr *pExpr){
+  if( pExpr->op==TK_REGISTER && ALWAYS(pExpr->op2==TK_COLUMN) ){
+    assert( ExprUseYTab(pExpr) );
+    assert( pExpr->y.pTab!=0 );
+    assert( pExpr->iColumn>=-1 && pExpr->iColumn<pExpr->y.pTab->nCol );
+    if( pWalker->u.aiCol[pExpr->iColumn+2] ) pExpr->op = TK_NULL;
+  }
+  return WRC_Continue;
+}
+
+/*
+** Both pResolved and pNew are copies of the RETURNING list of a statement
+** that modifies table pTab. In pResolved, names have been resolved as if the
+** list were the result set of a SELECT on pTab, using cursor iCur, invoking
+** the authorizer for each column. In pNew, references to columns of pTab have
+** been resolved to registers, without invoking the authorizer.
+**
+** For each column of pTab for which the authorizer returned SQLITE_IGNORE,
+** change all references to that column within pNew to NULL.
+*/
+static void returningApplyIgnore(
+  Parse *pParse,       /* Parse context */
+  Table *pTab,         /* Table being modified */
+  ExprList *pResolved, /* RETURNING list resolved against cursor iCur */
+  int iCur,            /* Cursor used for pTab in pResolved */
+  ExprList *pNew       /* RETURNING list to modify */
+){
+  sqlite3 *db = pParse->db;
+  Walker w;
+  int *aiCol;
+
+  if( db->xAuth==0 ) return;
+  aiCol = sqlite3DbMallocZero(db, sizeof(int)*((i64)pTab->nCol+2));
+  if( aiCol==0 ) return;
+  aiCol[0] = iCur;
+  memset(&w, 0, sizeof(w));
+  w.pParse = pParse;
+  w.xExprCallback = returningFindIgnored;
+  w.xSelectCallback = sqlite3SelectWalkNoop;
+  w.u.aiCol = aiCol;
+  sqlite3WalkExprList(&w, pResolved);
+  if( w.eCode ){
+    w.xExprCallback = returningNullIgnored;
+    sqlite3WalkExprList(&w, pNew);
+  }
+  sqlite3DbFree(db, aiCol);
+}
+#else
+# define returningApplyIgnore(A,B,C,D,E)
+#endif /* SQLITE_OMIT_AUTHORIZATION */
+
 /*
 ** Generate code for the RETURNING trigger.  Unlike other triggers
 ** that invoke a subprogram in the bytecode, the code for RETURNING
@@ -1239,7 +1358,7 @@ static void codeReturningTrigger(
   } uSrc;
 
   assert( v!=0 );
-  if( !pParse->bReturning ){
+  if( NEVER(!pParse->bReturning) ){
     /* This RETURNING trigger must be for a different statement as
     ** this statement lacks a RETURNING clause. */
     return;
@@ -1247,7 +1366,7 @@ static void codeReturningTrigger(
   assert( db->pParse==pParse );
   assert( !pParse->isCreate );
   pReturning = pParse->u1.d.pReturning;
-  if( pTrigger != &(pReturning->retTrig) ){
+  if( NEVER(pTrigger != &(pReturning->retTrig)) ){
     /* This RETURNING trigger is for a different statement */
     return;
   }
@@ -1265,7 +1384,6 @@ static void codeReturningTrigger(
     assert( db->mallocFailed==0 );
     sqlite3GenerateColumnNames(pParse, &sSelect);
   }
-  sqlite3ExprListDelete(db, sSelect.pEList);
   pNew = sqlite3ExpandReturning(pParse, pReturning->pReturnEL, pTab);
   if( pParse->nErr==0 ){
     NameContext sNC;
@@ -1285,6 +1403,9 @@ static void codeReturningTrigger(
       int i;
       int nCol = pNew->nExpr;
       int reg = pParse->nMem+1;
+      returningApplyIgnore(
+          pParse, pTab, sSelect.pEList, pFrom->a[0].iCursor, pNew
+      );
       sqlite3ProcessReturningSubqueries(pNew, pTab);
       pParse->nMem += nCol+2;
       pReturning->iRetReg = reg;
@@ -1301,6 +1422,7 @@ static void codeReturningTrigger(
       sqlite3VdbeAddOp3(v, OP_Insert, pReturning->iRetCur, reg+i, reg+i+1);
     }
   }
+  sqlite3ExprListDelete(db, sSelect.pEList);
   sqlite3ExprListDelete(db, pNew);
   pParse->eTriggerOp = 0;
   pParse->pTriggerTab = 0;
@@ -1496,10 +1618,10 @@ static TriggerPrg *codeRowTrigger(
   sSubParse.nSelect = pTrigger->nSelect;
   sSubParse.zAuthContext = pTrigger->zName;
   sSubParse.eTriggerOp = pTrigger->op;
-  sSubParse.nQueryLoop = pParse->nQueryLoop;
   sSubParse.prepFlags = pParse->prepFlags;
   sSubParse.oldmask = 0;
   sSubParse.newmask = 0;
+  sSubParse.hasCompound = 1;
 
   v = sqlite3GetVdbe(&sSubParse);
   if( v ){

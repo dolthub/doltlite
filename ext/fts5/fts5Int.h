@@ -95,6 +95,14 @@ typedef sqlite3_uint64 u64;
 #define FTS5_MAX_TOKEN_SIZE 32768
 
 /*
+** Each time a blob is read from the %_data table, it is padded with this
+** many zero bytes. This makes it easier to decode the various record formats
+** without overreading if the records are corrupt.
+*/
+#define FTS5_DATA_ZERO_PADDING 8
+#define FTS5_DATA_PADDING 20
+
+/*
 ** Maximum number of prefix indexes on single FTS5 table. This must be
 ** less than 32. If it is set to anything large than that, an #error
 ** directive in fts5_index.c will cause the build to fail.
@@ -249,6 +257,8 @@ struct Fts5Config {
   int bLock;                      /* True when table is preparing statement */
   int bInsttokenQuery;            /* Current query uses fts5_insttoken() */
 
+  int bInFlush;                   /* True while writing pending data to disk */
+
   /* Values loaded from the %_config table */
   int iVersion;                   /* fts5 file format 'version' */
   int iCookie;                    /* Incremented when %_config is modified */
@@ -335,7 +345,7 @@ struct Fts5Buffer {
   int nSpace;
 };
 
-int sqlite3Fts5BufferSize(int*, Fts5Buffer*, u32);
+int sqlite3Fts5BufferSize(int*, Fts5Buffer*, u64);
 void sqlite3Fts5BufferAppendVarint(int*, Fts5Buffer*, i64);
 void sqlite3Fts5BufferAppendBlob(int*, Fts5Buffer*, u32, const u8*);
 void sqlite3Fts5BufferAppendString(int *, Fts5Buffer*, const char*);
@@ -656,7 +666,11 @@ struct Fts5Table {
 
 int sqlite3Fts5LoadTokenizer(Fts5Config *pConfig);
 
-Fts5Table *sqlite3Fts5TableFromCsrid(Fts5Global*, i64);
+/*
+** Pointer type used with sqlite3_result_pointer() and sqlite3_value_pointer()
+** to pass an (Fts5Table*) to the fts5vocab module.
+*/
+#define FTS5_TABLE_PTR "fts5table"
 
 int sqlite3Fts5FlushToDisk(Fts5Table*);
 

@@ -6,13 +6,7 @@
 #include <assert.h>
 #include <string.h>
 #include "tclsqlite.h"
-
 #include <stdlib.h>
-
-#ifndef SQLITE_AMALGAMATION
-  typedef unsigned char u8;
-#endif
-
 #include "sqliteInt.h"
 
 extern const char *sqlite3ErrName(int);
@@ -1178,6 +1172,10 @@ static int SQLITE_TCLAPI test_sqlite3changeset_concat(
         testStreamOutput, (void*)&sOut
     );
   }else{
+    /* Seed the output variables with garbage. The documentation says that
+    ** sqlite3changeset_concat() sets both to zero if an error occurs. */
+    sOut.p = (void*)&sOut;
+    sOut.n = -1;
     rc = sqlite3changeset_concat(
         sLeft.nData, sLeft.aData, sRight.nData, sRight.aData, &sOut.n, &sOut.p
     );
@@ -1187,6 +1185,12 @@ static int SQLITE_TCLAPI test_sqlite3changeset_concat(
   free(sRight.aData);
 
   if( rc!=SQLITE_OK ){
+    if( sLeft.nStream<=0 && (sOut.p!=0 || sOut.n!=0) ){
+      Tcl_SetObjResult(interp, Tcl_NewStringObj(
+          "sqlite3changeset_concat() did not zero output on error", -1
+      ));
+      return TCL_ERROR;
+    }
     rc = test_session_error(interp, rc, 0);
   }else{
     assert_changeset_is_ok(sOut.n, sOut.p);
@@ -1954,6 +1958,8 @@ static int SQLITE_TCLAPI test_iter_cmd(
     "next",        /* 0 */
     "data",        /* 1 */
     "finalize",    /* 2 */
+    "new_double",  /* 3 */
+    "old_double",  /* 4 */
     0
   };
   int iSub = 0;
@@ -1983,6 +1989,35 @@ static int SQLITE_TCLAPI test_iter_cmd(
       Tcl_DeleteCommand(interp, Tcl_GetString(objv[0]));
       Tcl_SetObjResult(interp, Tcl_NewStringObj(sqlite3ErrName(rc), -1));
       break;
+    case 3:
+    case 4: {
+      /* CMD new_double ICOL
+      ** CMD old_double ICOL
+      **
+      ** Return the result of calling sqlite3_value_double() on the new.* or
+      ** old.* value for column ICOL. Or an empty string if there is no such 
+      ** value.  */
+      sqlite3_value *pVal = 0;
+      int iCol = 0;
+      if( objc!=3 ){
+        Tcl_WrongNumArgs(interp, 2, objv, "ICOL");
+        return TCL_ERROR;
+      }
+      if( Tcl_GetIntFromObj(interp, objv[2], &iCol) ) return TCL_ERROR;
+      if( iSub==3 ){
+        rc = sqlite3changeset_new(p->pIter, iCol, &pVal);
+      }else{
+        rc = sqlite3changeset_old(p->pIter, iCol, &pVal);
+      }
+      if( rc!=SQLITE_OK ){
+        Tcl_SetObjResult(interp, Tcl_NewStringObj(sqlite3ErrName(rc), -1));
+        return TCL_ERROR;
+      }
+      if( pVal ){
+        Tcl_SetObjResult(interp, Tcl_NewDoubleObj(sqlite3_value_double(pVal)));
+      }
+      break;
+    }
     default:
       assert( 0 );
       break;

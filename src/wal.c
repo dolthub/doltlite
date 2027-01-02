@@ -1039,6 +1039,7 @@ static int walDecodeFrame(
   int nativeCksum;                /* True for native byte-order checksums */
   u32 *aCksum = pWal->hdr.aFrameCksum;
   u32 pgno;                       /* Page number of the frame */
+  u32 nTruncate;                  /* Value of db size field */
   assert( WAL_FRAME_HDRSIZE==24 );
 
   /* A frame is only valid if the salt values in the frame-header
@@ -1048,10 +1049,12 @@ static int walDecodeFrame(
     return 0;
   }
 
-  /* A frame is only valid if the page number is greater than zero.
-  */
+  /* A frame is only valid if the page number is between 1 and
+  ** SQLITE_MAX_PGNO, inclusive. The "truncate" field must be
+  ** between 0 and SQLITE_MAX_PGNO.  */
   pgno = sqlite3Get4byte(&aFrame[0]);
-  if( pgno==0 ){
+  nTruncate = sqlite3Get4byte(&aFrame[4]);
+  if( pgno==0 || pgno>SQLITE_MAX_PGNO || nTruncate>SQLITE_MAX_PGNO ){
     return 0;
   }
 
@@ -1080,7 +1083,7 @@ static int walDecodeFrame(
   ** and the new database size.
   */
   *piPage = pgno;
-  *pnTruncate = sqlite3Get4byte(&aFrame[4]);
+  *pnTruncate = nTruncate;
   return 1;
 }
 
@@ -2026,17 +2029,17 @@ static int walIteratorInit(Wal *pWal, u32 nBackfill, WalIterator **pp){
   iLastPage = walFramePage(iLast);
   iZero = iFirstPage ? (HASHTABLE_NPAGE_ONE+(iFirstPage-1)*HASHTABLE_NPAGE) : 0;
 
-  if( (iLast-iZero)*sizeof(ht_slot)>pWal->hdr.nPage*sizeof(u32) ){
+  if( (i64)(iLast-iZero)*sizeof(ht_slot)>(i64)pWal->hdr.nPage*sizeof(u32) ){
     /* Algorithm WALITER-2 */
     nSegment = 1;
     eAlg = 2;
-    nByte = SZ_WALITERATOR(nSegment) + pWal->hdr.nPage * sizeof(u32);
+    nByte = SZ_WALITERATOR(nSegment) + (i64)pWal->hdr.nPage*sizeof(u32);
     nExtra = 0;
   }else{
     /* Algorithm WALITER-1 */
     nSegment = iLastPage - iFirstPage + 1;
     eAlg = 1;
-    nByte = SZ_WALITERATOR(nSegment) + (iLast-iZero)*sizeof(ht_slot);
+    nByte = SZ_WALITERATOR(nSegment) + (i64)(iLast-iZero)*sizeof(ht_slot);
     nExtra = sizeof(ht_slot) * (iLast>HASHTABLE_NPAGE?HASHTABLE_NPAGE:iLast);
   }
 
@@ -2948,8 +2951,8 @@ static int walBeginShmUnreliable(Wal *pWal, int *pChanged){
   if( rc!=SQLITE_OK ){
     goto begin_unreliable_shm_out;
   }
-  if( szWal<WAL_HDRSIZE ){
-    /* If the wal file is too small to contain a wal-header and the
+  if( szWal<=WAL_HDRSIZE ){
+    /* If the wal file is too small to contain any frames and the
     ** wal-index header has mxFrame==0, then it must be safe to proceed
     ** reading the database file only. However, the page cache cannot
     ** be trusted, as a read/write connection may have connected, written
@@ -4031,6 +4034,7 @@ typedef struct WalWriter {
   sqlite3_int64 iSyncPoint;    /* Fsync at this offset */
   int syncFlags;               /* Flags for the fsync */
   int szPage;                  /* Size of one page */
+  sqlite3_int64 szFile;        /* Size of the WAL file before any frames */
 } WalWriter;
 
 /*
@@ -4077,10 +4081,32 @@ static int walWriteOneFrame(
   u8 aFrame[WAL_FRAME_HDRSIZE];   /* Buffer to assemble frame-header in */
   pData = pPage->pData;
   walEncodeFrame(p->pWal, pPage->pgno, nTruncate, pData, aFrame);
-  rc = walWriteToLog(p, aFrame, sizeof(aFrame), iOffset);
-  if( rc ) return rc;
-  /* Write the page data */
-  rc = walWriteToLog(p, pData, p->szPage, iOffset+sizeof(aFrame));
+  if( iOffset+WAL_FRAME_HDRSIZE+p->szPage>p->szFile ){
+    /* This frame does not fit within the original file, so there is no
+    ** stale page beneath it.  Write it in order, as writing past the end
+    ** of the file can be very slow on some filesystems.  If the process
+    ** dies between the two writes, the frame is cut short and so is not
+    ** counted by recovery. */
+    rc = walWriteToLog(p, aFrame, sizeof(aFrame), iOffset);
+    if( rc ) return rc;
+    rc = walWriteToLog(p, pData, p->szPage, iOffset+sizeof(aFrame));
+  }else if( iOffset<p->iSyncPoint
+   && iOffset+WAL_FRAME_HDRSIZE+p->szPage>=p->iSyncPoint
+  ){
+    /* This padding frame reaches the sync point.  Write it in order, so
+    ** that nothing ahead of the sync point is written after the sync. */
+    rc = walWriteToLog(p, aFrame, sizeof(aFrame), iOffset);
+    if( rc ) return rc;
+    rc = walWriteToLog(p, pData, p->szPage, iOffset+sizeof(aFrame));
+  }else{
+    /* Write the page data before the frame header, so that we do not rely
+    ** on the checksum to detect stale pages on a process exit.  (The cksum
+    ** still comes into play on a power-loss/system-crash but the probability
+    ** of cksum failure is vanishingly small so that is an acceptable risk.) */
+    rc = walWriteToLog(p, pData, p->szPage, iOffset+sizeof(aFrame));
+    if( rc ) return rc;
+    rc = walWriteToLog(p, aFrame, sizeof(aFrame), iOffset);
+  }
   return rc;
 }
 
@@ -4239,6 +4265,8 @@ static int walFrames(
   w.iSyncPoint = 0;
   w.syncFlags = sync_flags;
   w.szPage = szPage;
+  rc = sqlite3OsFileSize(pWal->pWalFd, &w.szFile);
+  if( rc ) return rc;
   iOffset = walFrameOffset(iFrame+1, szPage);
   szFrame = szPage + WAL_FRAME_HDRSIZE;
 

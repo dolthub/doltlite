@@ -425,6 +425,16 @@ static int tableSkipIntegrityCheck(const Table *pTab, const Table *pObjTab){
 }
 
 /*
+** Return true if the root page of pTab goes into the list of b-tree
+** root pages for OP_IntegrityCk.  Views and virtual tables have a root
+** page of 0.  Leave them out of a full check, because a 0 in the first
+** slot of the list means a partial check.
+*/
+static int integrityCkHasRoot(const Table *pTab, const Table *pObjTab){
+  return HasRowid(pTab) && (pObjTab!=0 || IsOrdinaryTable(pTab));
+}
+
+/*
 ** Process a pragma statement. 
 **
 ** Pragmas are of this form:
@@ -522,7 +532,7 @@ void sqlite3Pragma(
       sqlite3ErrorMsg(pParse, "%s", aFcntl[0]);
       sqlite3_free(aFcntl[0]);
     }
-    pParse->nErr++;
+    sqlite3ParseErrorIncr(pParse);
     pParse->rc = rc;
     goto pragma_out;
   }
@@ -691,7 +701,7 @@ void sqlite3Pragma(
     }else{
       if( zRight && sqlite3DecOrHexToI64(zRight,&x)==0 ){
         if( x<0 ) x = 0;
-        else if( x>0xfffffffe ) x = 0xfffffffe;
+        else if( x>SQLITE_MAX_PGNO ) x = SQLITE_MAX_PGNO;
       }else{
         x = 0;
       }
@@ -1001,7 +1011,7 @@ void sqlite3Pragma(
     if( rc==SQLITE_OK ){
       returnSingleInt(v, sz);
     }else if( rc!=SQLITE_NOTFOUND ){
-      pParse->nErr++;
+      sqlite3ParseErrorIncr(pParse);
       pParse->rc = rc;
     }
     break;
@@ -1168,7 +1178,7 @@ void sqlite3Pragma(
       }else if( iDb!=1 ){
         int iLevel;
         if( sqlite3Isdigit(zRight[0]) ){
-          iLevel = sqlite3Atoi(zRight);
+          iLevel = sqlite3Atoi(zRight) & 0x7;
         }else{
           iLevel = getSafetyLevel(zRight,0,1);
         }
@@ -1939,7 +1949,7 @@ void sqlite3Pragma(
         Table *pTab = sqliteHashData(x);  /* Current table */
         Index *pIdx;                      /* An index on pTab */
         if( tableSkipIntegrityCheck(pTab,pObjTab) ) continue;
-        if( HasRowid(pTab) ) cnt++;
+        if( integrityCkHasRoot(pTab,pObjTab) ) cnt++;
         for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){ cnt++; }
       }
       if( cnt==0 ) continue;
@@ -1952,7 +1962,7 @@ void sqlite3Pragma(
         Table *pTab = sqliteHashData(x);
         Index *pIdx;
         if( tableSkipIntegrityCheck(pTab,pObjTab) ) continue;
-        if( HasRowid(pTab) ) aRoot[++cnt] = pTab->tnum;
+        if( integrityCkHasRoot(pTab,pObjTab) ) aRoot[++cnt] = pTab->tnum;
         for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
           aRoot[++cnt] = pIdx->tnum;
         }
@@ -1983,9 +1993,9 @@ void sqlite3Pragma(
         Table *pTab = sqliteHashData(x);
         Index *pIdx;
         if( tableSkipIntegrityCheck(pTab,pObjTab) ) continue;
-        if( HasRowid(pTab) ){
+        if( integrityCkHasRoot(pTab,pObjTab) ){
           iTab = cnt++;
-        }else{
+        }else if( !HasRowid(pTab) ){
           iTab = cnt;
           for(pIdx=pTab->pIndex; ALWAYS(pIdx); pIdx=pIdx->pNext){
             if( IsPrimaryKeyIndex(pIdx) ) break;
@@ -2025,7 +2035,7 @@ void sqlite3Pragma(
 
         if( tableSkipIntegrityCheck(pTab,pObjTab) ) continue;
         /* Count the indexes the same way as for aRoot[] above */
-        if( HasRowid(pTab) ) cnt++;
+        if( integrityCkHasRoot(pTab,pObjTab) ) cnt++;
         regIdxCnt = 8+cnt;
         for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
           cnt++;
@@ -2399,6 +2409,7 @@ void sqlite3Pragma(
       */
       for(x=sqliteHashFirst(pTbls); x; x=sqliteHashNext(x)){
         Table *pTab = sqliteHashData(x);
+        VTable *pVTable;
         sqlite3_vtab *pVTab;
         int a1;
         if( tableSkipIntegrityCheck(pTab,pObjTab) ) continue;
@@ -2416,8 +2427,9 @@ void sqlite3Pragma(
 #endif
         }
         sqlite3ViewGetColumnNames(pParse, pTab);
-        if( pTab->u.vtab.p==0 ) continue;
-        pVTab = pTab->u.vtab.p->pVtab;
+        pVTable = sqlite3GetVTable(db, pTab);
+        if( pVTable==0 ) continue;
+        pVTab = pVTable->pVtab;
         if( NEVER(pVTab==0) ) continue;
         if( NEVER(pVTab->pModule==0) ) continue;
         if( pVTab->pModule->iVersion<4 ) continue;
@@ -2509,8 +2521,10 @@ void sqlite3Pragma(
       ** initialized. If the main database exists, the new sqlite.enc value
       ** will be overwritten when the schema is next loaded. If it does not
       ** already exists, it will be created to use the new encoding value.
+      ** Do not change the encoding while any statement is running, as
+      ** a running statement might be holding text in the old encoding.
       */
-      if( (db->mDbFlags & DBFLAG_EncodingFixed)==0 ){
+      if( (db->mDbFlags & DBFLAG_EncodingFixed)==0 && db->nVdbeActive==0 ){
         for(pEnc=&encnames[0]; pEnc->zName; pEnc++){
           if( 0==sqlite3StrICmp(zRight, pEnc->zName) ){
             u8 enc = pEnc->enc ? pEnc->enc : SQLITE_UTF16NATIVE;

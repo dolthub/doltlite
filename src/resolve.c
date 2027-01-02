@@ -46,6 +46,21 @@ static void incrAggFunctionDepth(Expr *pExpr, int N){
   }
 }
 
+/* Forward references */
+static void resolveSetOneExprSubtypeArg(Expr*, int);
+static void resolveSetExprSubtypeArg(ExprList*, int);
+
+#if SQLITE_MAX_EXPR_DEPTH>0
+/*
+** Walker callback used by resolveAlias() to count SELECT statements.
+*/
+static int resolveCountSelect(Walker *pWalker, Select *NotUsed){
+  UNUSED_PARAMETER(NotUsed);
+  pWalker->u.n++;
+  return WRC_Continue;
+}
+#endif
+
 /*
 ** Turn the pExpr expression into an alias for the iCol-th column of the
 ** result set in pEList.
@@ -75,6 +90,7 @@ static void resolveAlias(
   Expr *pOrig;           /* The iCol-th column of the result set */
   Expr *pDup;            /* Copy of pOrig */
   sqlite3 *db;           /* The database connection */
+  int bSubtArg;          /* True if pExpr is an EP_SubtArg expression */
 
   assert( iCol>=0 && iCol<pEList->nExpr );
   pOrig = pEList->a[iCol].pExpr;
@@ -82,6 +98,24 @@ static void resolveAlias(
   assert( !ExprHasProperty(pExpr, EP_Reduced|EP_TokenOnly) );
   if( pExpr->pAggInfo ) return;
   db = pParse->db;
+#if SQLITE_MAX_EXPR_DEPTH>0
+  if( ExprHasProperty(pOrig, EP_Subquery) ){
+    /* Each alias expansion copies the subqueries of pOrig, and nested
+    ** aliases can make the number of copies grow exponentially.  Limit
+    ** the total number of copies. */
+    Walker w;
+    memset(&w, 0, sizeof(w));
+    w.xExprCallback = sqlite3ExprWalkNoop;
+    w.xSelectCallback = resolveCountSelect;
+    sqlite3WalkExpr(&w, pOrig);
+    pParse->nAliasSel += w.u.n;
+    if( pParse->nAliasSel>db->aLimit[SQLITE_LIMIT_EXPR_DEPTH] ){
+      sqlite3ErrorMsg(pParse, "too many subqueries copied by aliases");
+      return;
+    }
+  }
+#endif
+  bSubtArg = ExprHasProperty(pExpr, EP_SubtArg);
   pDup = sqlite3ExprDup(db, pOrig, 0);
   if( db->mallocFailed ){
     sqlite3ExprDelete(db, pDup);
@@ -96,6 +130,11 @@ static void resolveAlias(
     memcpy(&temp, pDup, sizeof(Expr));
     memcpy(pDup, pExpr, sizeof(Expr));
     memcpy(pExpr, &temp, sizeof(Expr));
+    if( bSubtArg ){
+      /* The alias was an argument to a function that might use subtypes.
+      ** Mark the already-resolved copy that replaces it the same way. */
+      resolveSetOneExprSubtypeArg(pExpr, 1);
+    }
     if( ExprHasProperty(pExpr, EP_WinFunc) ){
       if( ALWAYS(pExpr->y.pWin!=0) ){
         pExpr->y.pWin->pOwner = pExpr;
@@ -863,8 +902,12 @@ lookupname_end:
         assert( pExpr->x.pList==pFJMatch );
         assert( pFJMatch->nExpr>0 );
         for(i=0; i<pFJMatch->nExpr; i++){
-          assert( pFJMatch->a[i].pExpr->op==TK_COLUMN );
-          sqlite3AuthRead(pParse,pFJMatch->a[i].pExpr,pSchema,pNC->pSrcList);
+          Expr *pE = pFJMatch->a[i].pExpr;
+          assert( pE->op==TK_COLUMN );
+          assert( pE->y.pTab!=0 );
+          /* Use the schema of the table that this term reads, which may
+          ** differ from pSchema, the schema of the last match. */
+          sqlite3AuthRead(pParse, pE, pE->y.pTab->pSchema, pNC->pSrcList);
         }
       }else if( pExpr->op==TK_COLUMN || pExpr->op==TK_TRIGGER ){
         sqlite3AuthRead(pParse, pExpr, pSchema, pNC->pSrcList);
@@ -972,38 +1015,58 @@ static int exprProbability(Expr *p){
 }
 
 /*
-** Set the EP_SubtArg property on every expression inside of
-** pList.  If any subexpression is actually a subquery, then
-** also set the EP_SubtArg property on the first result-set
-** column of that subquery.
+** Set the EP_SubtArg property on pExpr.  If pExpr is a subquery, then
+** also set the EP_SubtArg property on the first result-set column of
+** that subquery.
+**
+** If bDeep is true, then also set EP_SubtArg on the arguments of any
+** function that pExpr computes.  The resolver normally does that when
+** it reaches the function, so bDeep is only needed when pExpr has
+** already been resolved, as happens when it replaces an alias.
 */
-static SQLITE_NOINLINE void resolveSetExprSubtypeArg(ExprList *pList){
+static void resolveSetOneExprSubtypeArg(Expr *pExpr, int bDeep){
+  while( 1 /*exit-by-break*/ ){
+    ExprSetProperty(pExpr, EP_SubtArg);
+    if( pExpr->op==TK_SELECT ){
+      assert( ExprUseXSelect(pExpr) );
+      assert( pExpr->x.pSelect!=0 );
+      resolveSetExprSubtypeArg(pExpr->x.pSelect->pEList, bDeep);
+      break;
+    }
+    if( pExpr->op==TK_UPLUS
+     || pExpr->op==TK_CAST
+     || pExpr->op==TK_COLLATE
+    ){
+      pExpr = pExpr->pLeft;
+      assert( pExpr!=0 );
+    }else if( pExpr->op==TK_CASE ){
+      assert( ExprUseXList(pExpr) );
+      resolveSetExprSubtypeArg(pExpr->x.pList, bDeep);
+      break;
+    }else if( bDeep
+           && (pExpr->op==TK_FUNCTION || pExpr->op==TK_AGG_FUNCTION)
+    ){
+      assert( ExprUseXList(pExpr) );
+      resolveSetExprSubtypeArg(pExpr->x.pList, 1);
+      break;
+    }else{
+      break;
+    }
+  }
+}
+
+/*
+** Set the EP_SubtArg property on every expression inside of
+** pList, as described for resolveSetOneExprSubtypeArg().
+*/
+static SQLITE_NOINLINE void resolveSetExprSubtypeArg(
+  ExprList *pList,
+  int bDeep
+){
   int nn, ii;
   nn = pList ? pList->nExpr : 0;
   for(ii=0; ii<nn; ii++){
-    Expr *pExpr = pList->a[ii].pExpr;
-    while( 1 /*exit-by-break*/ ){
-      ExprSetProperty(pExpr, EP_SubtArg);
-      if( pExpr->op==TK_SELECT ){
-        assert( ExprUseXSelect(pExpr) );
-        assert( pExpr->x.pSelect!=0 );
-        resolveSetExprSubtypeArg(pExpr->x.pSelect->pEList);
-        break;
-      }
-      if( pExpr->op==TK_UPLUS
-       || pExpr->op==TK_CAST
-       || pExpr->op==TK_COLLATE
-      ){
-        pExpr = pExpr->pLeft;
-        assert( pExpr!=0 );
-      }else if( pExpr->op==TK_CASE ){
-        assert( ExprUseXList(pExpr) );
-        resolveSetExprSubtypeArg(pExpr->x.pList);
-        break;
-      }else{
-        break;
-      }
-    }
+    resolveSetOneExprSubtypeArg(pList->a[ii].pExpr, bDeep);
   }
 }
 
@@ -1192,6 +1255,13 @@ static int resolveExprStep(Walker *pWalker, Expr *pExpr){
       pList = pExpr->x.pList;
       n = pList ? pList->nExpr : 0;
       zId = pExpr->u.zToken;
+
+      /* Mark every function call that comes from the schema, whether or
+      ** not the function exists at this point. The function may be
+      ** registered later, or (for internal-only functions) be invisible 
+      ** here but visible when code is generated within a nested parse. */
+      if( pNC->ncFlags & NC_FromDDL ) ExprSetProperty(pExpr, EP_FromDDL);
+
       pDef = sqlite3FindFunction(pParse->db, zId, n, enc, 0);
       if( pDef==0 ){
         pDef = sqlite3FindFunction(pParse->db, zId, -2, enc, 0);
@@ -1251,7 +1321,7 @@ static int resolveExprStep(Walker *pWalker, Expr *pExpr){
         if( (pDef->funcFlags & SQLITE_SUBTYPE) 
          || ExprHasProperty(pExpr, EP_SubtArg) 
         ){
-          resolveSetExprSubtypeArg(pList);
+          resolveSetExprSubtypeArg(pList, 0);
         }
 
         if( pDef->funcFlags & (SQLITE_FUNC_CONSTANT|SQLITE_FUNC_SLOCHNG) ){
@@ -1293,7 +1363,6 @@ static int resolveExprStep(Walker *pWalker, Expr *pExpr){
         if( (pDef->funcFlags & (SQLITE_FUNC_DIRECT|SQLITE_FUNC_UNSAFE))!=0
          && !IN_RENAME_OBJECT
         ){
-          if( pNC->ncFlags & NC_FromDDL ) ExprSetProperty(pExpr, EP_FromDDL);
           sqlite3ExprFunctionUsable(pParse, pExpr, pDef);
         }
       }
@@ -2033,6 +2102,7 @@ static int resolveSelectStep(Walker *pWalker, Select *p){
         if( pOuterNC ){
           assert( pItem->fg.isCorrelated==0 && pOuterNC->nRef>=nRef );
           pItem->fg.isCorrelated = (pOuterNC->nRef>nRef);
+          if( pItem->fg.isCorrelated ) pParse->bCorrelFrom = 1;
         }
       }
     }

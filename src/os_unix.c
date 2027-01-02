@@ -472,7 +472,9 @@ static int posixOpen(const char *zFile, int flags, int mode){
 
 /* Forward reference */
 static int openDirectory(const char*, int*);
+#if !defined(SQLITE_OMIT_WAL) || SQLITE_MAX_MMAP_SIZE>0
 static int unixGetpagesize(void);
+#endif
 
 /*
 ** Many system calls are accessed through pointer-to-functions so that
@@ -1053,21 +1055,21 @@ static int lockTrace(int fd, int op, struct flock *p){
 ** Retry ftruncate() calls that fail due to EINTR
 **
 ** All calls to ftruncate() within this file should be made through
-** this wrapper.  On the Android platform, bypassing the logic below
-** could lead to a corrupt database.
+** this wrapper.  On platforms where off_t is only 32 bits, bypassing
+** the logic below could lead to a corrupt database.
 */
 static int robust_ftruncate(int h, sqlite3_int64 sz){
   int rc;
-#ifdef __ANDROID__
-  /* On Android, ftruncate() always uses 32-bit offsets, even if
-  ** _FILE_OFFSET_BITS=64 is defined. This means it is unsafe to attempt to
-  ** truncate a file to any size larger than 2GiB. Silently ignore any
-  ** such attempts.  */
-  if( sz>(sqlite3_int64)0x7FFFFFFF ){
+  /* If off_t is only 32 bits, as on 32-bit Android builds that use an
+  ** older NDK, then ftruncate() cannot handle sizes of 2GiB or more.
+  ** Silently ignore such attempts rather than truncate to the wrong size.
+  ** The sizeof() test is a constant, so this costs nothing on other
+  ** platforms. */
+  if( sizeof(off_t)<8 && sz>(sqlite3_int64)0x7FFFFFFF ){
     rc = SQLITE_OK;
-  }else
-#endif
-  do{ rc = osFtruncate(h,sz); }while( rc<0 && errno==EINTR );
+  }else{
+    do{ rc = osFtruncate(h,sz); }while( rc<0 && errno==EINTR );
+  }
   return rc;
 }
 
@@ -2780,14 +2782,22 @@ static int unixClose(sqlite3_file *id){
   */
   assert( pFile->pInode->nLock>0 || pFile->pInode->bProcessLock==0 );
   sqlite3_mutex_enter(pInode->pLockMutex);
-  if( pInode->nLock && pFile->h>=0 ){
-    /* If there are outstanding locks, do not actually close the file just
-    ** yet because that would clear those locks.  Instead, add the file
-    ** descriptor to pInode->pUnused list.  It will be automatically closed
-    ** when the last lock is cleared.  Skip this if the file descriptor
-    ** was already closed by SQLITE_FCNTL_NULL_IO.
-    */
-    setPendingFd(pFile);
+  if( pFile->h>=0 ){       /* h<0 if already closed by SQLITE_FCNTL_NULL_IO */
+    if( pInode->nLock ){
+      /* If there are outstanding locks, do not actually close the file just
+      ** yet because that would clear those locks.  Instead, add the file
+      ** descriptor to pInode->pUnused list.  It will be automatically closed
+      ** when the last lock is cleared.
+      */
+      setPendingFd(pFile);
+    }else{
+      /* Close the file while still holding pLockMutex.  Otherwise another
+      ** connection in this process might take a lock on the same file
+      ** before the close(), and the close() would silently release it.
+      */
+      robust_close(pFile, pFile->h, __LINE__);
+      pFile->h = -1;
+    }
   }
   sqlite3_mutex_leave(pInode->pLockMutex);
   releaseInodeInfo(pFile);
@@ -3823,13 +3833,22 @@ static int afpClose(sqlite3_file *id) {
   if( pFile->pInode ){
     unixInodeInfo *pInode = pFile->pInode;
     sqlite3_mutex_enter(pInode->pLockMutex);
-    if( pInode->nLock ){
-      /* If there are outstanding locks, do not actually close the file just
-      ** yet because that would clear those locks.  Instead, add the file
-      ** descriptor to pInode->aPending.  It will be automatically closed when
-      ** the last lock is cleared.
-      */
-      setPendingFd(pFile);
+    if( pFile->h>=0 ){     /* h<0 if already closed by SQLITE_FCNTL_NULL_IO */
+      if( pInode->nLock ){
+        /* If there are outstanding locks, do not actually close the file
+        ** just yet because that would clear those locks.  Instead, add the
+        ** file descriptor to pInode->pUnused.  It will be automatically
+        ** closed when the last lock is cleared.
+        */
+        setPendingFd(pFile);
+      }else{
+        /* Close the file while still holding pLockMutex.  Otherwise another
+        ** connection in this process might take a lock on the same file
+        ** before the close(), and the close() would silently release it.
+        */
+        robust_close(pFile, pFile->h, __LINE__);
+        pFile->h = -1;
+      }
     }
     sqlite3_mutex_leave(pInode->pLockMutex);
   }
@@ -6786,6 +6805,10 @@ static int unixFetch(sqlite3_file *fd, i64 iOff, int nAmt, void **pp){
       pFd->nFetchOut++;
     }
   }
+#else
+  UNUSED_PARAMETER(fd);
+  UNUSED_PARAMETER(iOff);
+  UNUSED_PARAMETER(nAmt);
 #endif
   return SQLITE_OK;
 }

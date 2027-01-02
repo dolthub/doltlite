@@ -1836,8 +1836,8 @@ static int rtreeColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int i){
   }else{
     if( !pCsr->bAuxValid ){
       if( pCsr->pReadAux==0 ){
-        rc = sqlite3_prepare_v3(pRtree->db, pRtree->zReadAuxSql, -1, 0,
-                                &pCsr->pReadAux, 0);
+        rc = sqlite3_prepare_v3(pRtree->db, pRtree->zReadAuxSql, -1,
+                                SQLITE_PREPARE_NO_VTAB, &pCsr->pReadAux, 0);
         if( rc ) return rc;
       }
       sqlite3_bind_int64(pCsr->pReadAux, 1, 
@@ -2652,7 +2652,15 @@ static int SplitNode(
   RtreeCell leftbbox;
   RtreeCell rightbbox;
 
-  /* Allocate an array and populate it with a copy of pCell and 
+  /* Splitting the root makes the tree one level deeper.  Do not let it
+  ** reach RTREE_MAX_DEPTH, the depth at which nodeAcquire() reports the
+  ** r-tree to be corrupt.  Only a corrupt r-tree can get this deep. */
+  if( pNode->iNode==1 && pRtree->iDepth>=RTREE_MAX_DEPTH-1 ){
+    RTREE_IS_CORRUPT(pRtree);
+    return SQLITE_CORRUPT_VTAB;
+  }
+
+  /* Allocate an array and populate it with a copy of pCell and
   ** all cells from node pLeft. Then zero the original node.
   */
   aCell = sqlite3_malloc64((sizeof(RtreeCell)+sizeof(int))*(nCell+1));
@@ -2781,6 +2789,7 @@ static int fixLeafParent(Rtree *pRtree, RtreeNode *pLeaf){
     if( rc==SQLITE_ROW ){
       RtreeNode *pTest;           /* Used to test for reference loops */
       i64 iNode;                  /* Node number of parent node */
+      int n = 0;                  /* Number of nodes in list already */
 
       /* Before setting pChild->pParent, test that we are not creating a
       ** loop of references (as we would if, say, pChild==pParent). We don't
@@ -2788,8 +2797,8 @@ static int fixLeafParent(Rtree *pRtree, RtreeNode *pLeaf){
       ** the referenced counted node structures.
       */
       iNode = sqlite3_column_int64(pRtree->pReadParent, 0);
-      for(pTest=pLeaf; pTest && pTest->iNode!=iNode; pTest=pTest->pParent);
-      if( pTest==0 ){
+      for(pTest=pLeaf; pTest && pTest->iNode!=iNode; pTest=pTest->pParent) n++;
+      if( pTest==0 && n<=pRtree->iDepth ){
         rc2 = nodeAcquire(pRtree, iNode, 0, &pChild->pParent);
       }
     }
@@ -2927,6 +2936,10 @@ static int rtreeInsertCell(
   int rc = SQLITE_OK;
   if( iHeight>0 ){
     RtreeNode *pChild = nodeHashLookup(pRtree, pCell->iRowid);
+    RtreeNode *p;
+    for(p=pNode; p; p=p->pParent){
+      if( p==pChild ) return SQLITE_CORRUPT_VTAB;
+    }
     if( pChild ){
       nodeRelease(pRtree, pChild->pParent);
       nodeReference(pNode);
@@ -3294,7 +3307,7 @@ static int rtreeUpdate(
   ** record to delete from the r-tree table. The following block does
   ** just that.
   */
-  if( sqlite3_value_type(aData[0])!=SQLITE_NULL ){
+  if( rc==SQLITE_OK && sqlite3_value_type(aData[0])!=SQLITE_NULL ){
     rc = rtreeDeleteRowid(pRtree, sqlite3_value_int64(aData[0]));
   }
 
@@ -3326,8 +3339,13 @@ static int rtreeUpdate(
     if( rc==SQLITE_OK && pRtree->nAux ){
       sqlite3_stmt *pUp = pRtree->pWriteAux;
       int jj;
+      int nn = nData - (pRtree->nDim2+3);
+      /* As with the coordinates above, there can be fewer values than
+      ** expected if the rtree is mis-declared.  Any missing auxiliary
+      ** columns are left as NULL. */
+      if( nn>pRtree->nAux ) nn = pRtree->nAux;
       sqlite3_bind_int64(pUp, 1, *pRowid);
-      for(jj=0; jj<pRtree->nAux; jj++){
+      for(jj=0; jj<nn; jj++){
         sqlite3_bind_value(pUp, jj+2, aData[pRtree->nDim2+3+jj]);
       }
       sqlite3_step(pUp);
@@ -3433,7 +3451,9 @@ static int rtreeQueryStat1(sqlite3 *db, Rtree *pRtree){
   if( zSql==0 ){
     rc = SQLITE_NOMEM;
   }else{
-    rc = sqlite3_prepare_v2(db, zSql, -1, &p, 0);
+    /* The schema might make sqlite_stat1 a view or virtual table, so
+    ** prepare the statement as if it came from the schema */
+    rc = sqlite3_prepare_v3(db, zSql, -1, SQLITE_PREPARE_FROM_DDL, &p, 0);
     if( rc==SQLITE_OK ){
       if( sqlite3_step(p)==SQLITE_ROW ) nRow = sqlite3_column_int64(p, 0);
       rc = sqlite3_finalize(p);
@@ -3628,7 +3648,8 @@ static int getIntFromStmt(sqlite3 *db, const char *zSql, int *piVal){
   int rc = SQLITE_NOMEM;
   if( zSql ){
     sqlite3_stmt *pStmt = 0;
-    rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
+    /* The shadow tables must not be virtual tables */
+    rc = sqlite3_prepare_v3(db, zSql, -1, SQLITE_PREPARE_NO_VTAB, &pStmt, 0);
     if( rc==SQLITE_OK ){
       if( SQLITE_ROW==sqlite3_step(pStmt) ){
         *piVal = sqlite3_column_int(pStmt, 0);
@@ -3947,6 +3968,8 @@ struct RtreeCheck {
   sqlite3_stmt *aCheckMapping[2]; /* Statements to query %_parent/%_rowid */
   int nLeaf;                      /* Number of leaf cells in table */
   int nNonLeaf;                   /* Number of non-leaf cells in table */
+  i64 nNode;                      /* Number of entries in the %_node table */
+  i64 nVisit;                     /* Number of nodes visited so far */
   int rc;                         /* Return code */
   char *zReport;                  /* Message to report */
   int nErr;                       /* Number of lines in zReport */
@@ -3970,9 +3993,14 @@ static void rtreeCheckReset(RtreeCheck *pCheck, sqlite3_stmt *pStmt){
 **
 ** If successful, a pointer to the new SQL statement is returned. Otherwise,
 ** NULL is returned and an error code left in RtreeCheck.rc.
+**
+** The statement may read virtual tables only if bVtab is true.  Only the
+** statement that reads the rtree table itself sets bVtab.  The shadow
+** tables are never virtual tables.
 */
 static sqlite3_stmt *rtreeCheckPrepare(
   RtreeCheck *pCheck,             /* RtreeCheck object */
+  int bVtab,                      /* True to allow virtual tables */
   const char *zFmt, ...           /* Format string and trailing args */
 ){
   va_list ap;
@@ -3986,7 +4014,9 @@ static sqlite3_stmt *rtreeCheckPrepare(
     if( z==0 ){
       pCheck->rc = SQLITE_NOMEM;
     }else{
-      pCheck->rc = sqlite3_prepare_v2(pCheck->db, z, -1, &pRet, 0);
+      pCheck->rc = sqlite3_prepare_v3(pCheck->db, z, -1,
+          bVtab ? 0 : SQLITE_PREPARE_NO_VTAB, &pRet, 0
+      );
     }
   }
 
@@ -4038,7 +4068,7 @@ static u8 *rtreeCheckGetNode(RtreeCheck *pCheck, i64 iNode, int *pnNode){
   u8 *pRet = 0;                   /* Return value */
 
   if( pCheck->rc==SQLITE_OK && pCheck->pGetNode==0 ){
-    pCheck->pGetNode = rtreeCheckPrepare(pCheck,
+    pCheck->pGetNode = rtreeCheckPrepare(pCheck, 0,
         "SELECT data FROM %Q.'%q_node' WHERE nodeno=?", 
         pCheck->zDb, pCheck->zTab
     );
@@ -4093,7 +4123,7 @@ static void rtreeCheckMapping(
 
   assert( bLeaf==0 || bLeaf==1 );
   if( pCheck->aCheckMapping[bLeaf]==0 ){
-    pCheck->aCheckMapping[bLeaf] = rtreeCheckPrepare(pCheck,
+    pCheck->aCheckMapping[bLeaf] = rtreeCheckPrepare(pCheck, 0,
         azSql[bLeaf], pCheck->zDb, pCheck->zTab
     );
   }
@@ -4175,6 +4205,12 @@ static void rtreeCheckCellCoord(
 **
 ** If any problems are discovered, an error message is appended to the
 ** report accumulated in the RtreeCheck object.
+**
+** Each node of a well-formed r-tree is visited exactly once.  If there are
+** more visits than there are nodes, then some node has more than one parent
+** or is its own ancestor.  The check does not descend any further in that
+** case, as the number of paths through such a structure can be exponential
+** in its depth.
 */
 static void rtreeCheckNode(
   RtreeCheck *pCheck,
@@ -4190,7 +4226,13 @@ static void rtreeCheckNode(
 
   aNode = rtreeCheckGetNode(pCheck, iNode, &nNode);
   if( aNode ){
-    if( nNode<4 ){
+    pCheck->nVisit++;
+    if( pCheck->nVisit>pCheck->nNode ){
+      /* Report this only once, not for each node that is skipped. */
+      if( pCheck->nVisit==pCheck->nNode+1 ){
+        rtreeCheckAppendMsg(pCheck, "Multiple references to the same node");
+      }
+    }else if( nNode<4 ){
       rtreeCheckAppendMsg(pCheck, 
           "Node %lld is too small (%d bytes)", iNode, nNode
       );
@@ -4233,6 +4275,26 @@ static void rtreeCheckNode(
 }
 
 /*
+** Return the number of entries in the shadow table with suffix zTbl, which
+** must be one of "_node", "_rowid", or "_parent".  Return -1 if an error
+** occurs or has already occurred.
+*/
+static i64 rtreeCheckRowCount(RtreeCheck *pCheck, const char *zTbl){
+  i64 nRow = -1;
+  sqlite3_stmt *pCount;
+  pCount = rtreeCheckPrepare(pCheck, 0, "SELECT count(*) FROM %Q.'%q%s'",
+      pCheck->zDb, pCheck->zTab, zTbl
+  );
+  if( pCount ){
+    if( sqlite3_step(pCount)==SQLITE_ROW ){
+      nRow = sqlite3_column_int64(pCount, 0);
+    }
+    pCheck->rc = sqlite3_finalize(pCount);
+  }
+  return nRow;
+}
+
+/*
 ** The second argument to this function must be either "_rowid" or
 ** "_parent". This function checks that the number of entries in the
 ** %_rowid or %_parent table is exactly nExpect. If not, it adds
@@ -4240,22 +4302,11 @@ static void rtreeCheckNode(
 ** by the first argument.
 */
 static void rtreeCheckCount(RtreeCheck *pCheck, const char *zTbl, i64 nExpect){
-  if( pCheck->rc==SQLITE_OK ){
-    sqlite3_stmt *pCount;
-    pCount = rtreeCheckPrepare(pCheck, "SELECT count(*) FROM %Q.'%q%s'",
-        pCheck->zDb, pCheck->zTab, zTbl
+  i64 nActual = rtreeCheckRowCount(pCheck, zTbl);
+  if( nActual>=0 && nActual!=nExpect ){
+    rtreeCheckAppendMsg(pCheck, "Wrong number of entries in %%%s table"
+        " - expected %lld, actual %lld" , zTbl, nExpect, nActual
     );
-    if( pCount ){
-      if( sqlite3_step(pCount)==SQLITE_ROW ){
-        i64 nActual = sqlite3_column_int64(pCount, 0);
-        if( nActual!=nExpect ){
-          rtreeCheckAppendMsg(pCheck, "Wrong number of entries in %%%s table"
-              " - expected %lld, actual %lld" , zTbl, nExpect, nActual
-          );
-        }
-      }
-      pCheck->rc = sqlite3_finalize(pCount);
-    }
   }
 }
 
@@ -4280,7 +4331,8 @@ static int rtreeCheckTable(
   check.zTab = zTab;
 
   /* Find the number of auxiliary columns */
-  pStmt = rtreeCheckPrepare(&check, "SELECT * FROM %Q.'%q_rowid'", zDb, zTab);
+  pStmt = rtreeCheckPrepare(&check, 0, "SELECT * FROM %Q.'%q_rowid'",
+                            zDb, zTab);
   if( pStmt ){
     nAux = sqlite3_column_count(pStmt) - 2;
     sqlite3_finalize(pStmt);
@@ -4290,7 +4342,7 @@ static int rtreeCheckTable(
   }
 
   /* Find number of dimensions in the rtree table. */
-  pStmt = rtreeCheckPrepare(&check, "SELECT * FROM %Q.%Q", zDb, zTab);
+  pStmt = rtreeCheckPrepare(&check, 1, "SELECT * FROM %Q.%Q", zDb, zTab);
   if( pStmt ){
     int rc;
     check.nDim = (sqlite3_column_count(pStmt) - 1 - nAux) / 2;
@@ -4305,6 +4357,7 @@ static int rtreeCheckTable(
 
   /* Do the actual integrity-check */
   if( check.nDim>=1 ){
+    check.nNode = rtreeCheckRowCount(&check, "_node");
     if( check.rc==SQLITE_OK ){
       rtreeCheckNode(&check, 0, 0, 1);
     }

@@ -215,6 +215,12 @@ static void set_options(Tcl_Interp *interp){
   Tcl_SetVar2(interp, "sqlite_options", "preupdate", "0", TCL_GLOBAL_ONLY);
 #endif
 
+#ifdef SQLITE_ENABLE_SANDBOX_FUNCTION
+  Tcl_SetVar2(interp, "sqlite_options", "sandbox", "1", TCL_GLOBAL_ONLY);
+#else
+  Tcl_SetVar2(interp, "sqlite_options", "sandbox", "0", TCL_GLOBAL_ONLY);
+#endif
+
 #ifdef SQLITE_ENABLE_SNAPSHOT
   Tcl_SetVar2(interp, "sqlite_options", "snapshot", "1", TCL_GLOBAL_ONLY);
 #else
@@ -841,6 +847,9 @@ Tcl_SetVar2(interp, "sqlite_options", "mergesort", "1", TCL_GLOBAL_ONLY);
   LINKVAR( MAX_WORKER_THREADS );
   LINKVAR( MAX_SCHEMA );
   LINKVAR( MAX_TRIGGER_STEPS );
+  LINKVAR( MAX_RECURSION );
+  LINKVAR( MAX_CTES );
+  LINKVAR( DEFAULT_CTES );
 
   {
     static const int cv_TEMP_STORE = SQLITE_TEMP_STORE;

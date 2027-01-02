@@ -75,7 +75,7 @@ jobs:
           fi
           make -j"$(nproc)" "${targets[@]}"
           cd ..
-          make -C ext/wasm fiddle npm
+          make -C ext/wasm npm
           bash test/wasm_incremental_build_test.sh
           mkdir -p ci-wasm-runtime
           cp -a ext/wasm/jswasm/. ci-wasm-runtime/

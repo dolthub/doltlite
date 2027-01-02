@@ -51,3 +51,4 @@ ext/recover/recoverslowidx.test class=unsupported issue=947  # the recovery exte
 ext/jni/src/tests/*.test class=harness  # SQLTester scripts for the JNI binding, which DoltLite does not ship
 mptest/*.test class=harness  # scripts for the mptest multi-process driver, not testfixture
 tool/genfkey.test class=harness  # test for upstream's retired genfkey tool
+test/rsync*.test class=unsupported  # tests for upstream's sqlite3_rsync page-level WAL sync tool, which DoltLite does not ship

@@ -1163,8 +1163,11 @@ static void stmtCacheBindParams(
 
 static int stmtCacheVdbeIsSafe(Vdbe *p, int nExpectedParams){
   int i;
-  if( p==0 || p->explain || p->expired || p->expmask!=0 ) return 0;
+  if( p==0 || p->explain || p->expired ) return 0;
   if( p->nVar!=nExpectedParams ) return 0;
+  for(i=0; i<p->nVar; i++){
+    if( p->aVar[i].uTemp!=0 ) return 0;
+  }
   if( p->nOp<=0 || p->nOp>DL_SC_MAX_OPS ) return 0;
   if( p->pProgram!=0 ) return 0;
   for(i=0; i<p->nOp; i++){

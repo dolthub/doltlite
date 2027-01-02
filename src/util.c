@@ -18,12 +18,21 @@
 #include "sqliteInt.h"
 #include <stdarg.h>
 #ifndef SQLITE_OMIT_FLOATING_POINT
-#include <math.h>
 
 /* Work around a bug in older Microsoft compilers
 ** Forum post 2026-04-10T06:33:11z */
 #if !defined(INFINITY) && defined(_MSC_VER)
 # define INFINITY HUGE_VAL
+#endif
+
+/* Work around missing signbit() in older Microsoft compilers
+** See also tag-20261215-01.  Forum post 2026-12-14T11:19:53Z */
+#if (defined(_MSC_VER) && _MSC_VER<1900) || SQLITE_TEST_BUILTIN_SIGNBIT
+int sqlite3Signbit(double x){
+  sqlite3_uint64 y;
+  memcpy(&y, &x, 8);
+  return y>>63;
+}
 #endif
 
 #endif /* SQLITE_OMIT_FLOATING_POINT */
@@ -213,6 +222,16 @@ void sqlite3ErrorWithMsg(sqlite3 *db, int err_code, const char *zFormat, ...){
 }
 
 /*
+** Increase the error count.  After return, the error count will always be
+** non-zero.  There is no known input that would cause the error count to
+** overflow and hence decrease in size, but the proof of that is difficult.
+** What is guaranteed is that the error count will be non-zero after return.
+*/
+void sqlite3ParseErrorIncr(Parse *pParse){
+  pParse->nErr = (pParse->nErr+2)|1;
+}
+
+/*
 ** Check for interrupts and invoke progress callback.
 */
 void sqlite3ProgressCheck(Parse *p){
@@ -221,7 +240,7 @@ void sqlite3ProgressCheck(Parse *p){
   if( doltliteVcInterruptDeferred(db, 0) ) return;
 #endif
   if( AtomicLoad(&db->u1.isInterrupted) ){
-    p->nErr++;
+    sqlite3ParseErrorIncr(p);
     p->rc = SQLITE_INTERRUPT;
   }
 #ifndef SQLITE_OMIT_PROGRESS_CALLBACK
@@ -233,7 +252,7 @@ void sqlite3ProgressCheck(Parse *p){
 #ifdef DOLTLITE_PROLLY
         if( db->pVcCommand ) AtomicStore(&db->u1.isInterrupted, 1);
 #endif
-        p->nErr++;
+        sqlite3ParseErrorIncr(p);
         p->rc = SQLITE_INTERRUPT;
       }
       p->nProgressSteps = 0;
@@ -266,11 +285,11 @@ void sqlite3ErrorMsg(Parse *pParse, const char *zFormat, ...){
   if( db->suppressErr ){
     sqlite3DbFree(db, zMsg);
     if( db->mallocFailed ){
-      pParse->nErr++;
+      sqlite3ParseErrorIncr(pParse);
       pParse->rc = SQLITE_NOMEM;
     }
   }else{
-    pParse->nErr++;
+    sqlite3ParseErrorIncr(pParse);
     sqlite3DbFree(db, pParse->zErrMsg);
     pParse->zErrMsg = zMsg;
     pParse->rc = SQLITE_ERROR;
@@ -287,7 +306,7 @@ int sqlite3ErrorToParser(sqlite3 *db, int errCode){
   Parse *pParse;
   if( db==0 || (pParse = db->pParse)==0 ) return errCode;
   pParse->rc = errCode;
-  pParse->nErr++;
+  sqlite3ParseErrorIncr(pParse);
   return errCode;
 }
 
@@ -941,7 +960,7 @@ int sqlite3AtoF(const char *zIn, double *pResult){
     mState |= 2;
   }else if( mState==0 ){
     if( sqlite3StrICmp((const char*)z,"Inf")==0 ){
-      *pResult = neg ? -INFINITY : INFINITY;
+      *pResult = neg ? -(double)INFINITY : (double)INFINITY;
       return 0x13;
     }else{
       *pResult = 0.0;
@@ -970,10 +989,10 @@ int sqlite3AtoF(const char *zIn, double *pResult){
       z++;
       mState |= 2;
       while( (v = (unsigned)z[0] - '0')<10 ){
-        exp = exp*10 + v + (exp & (0xffULL<<32));
+        if( exp<5000000000LL ) exp = exp*10 + v;
         z++;
       }
-      d += esign*(exp & ((1ULL<<48)-1));
+      d += esign*exp;
     }else{
       z--;  /* Leave z[0] at 'e' or '+' or '-',
             ** so that the return is 0 or -1 */
@@ -1448,7 +1467,22 @@ void sqlite3FpDecode(FpDecode *p, double r, int iRound, int mxRound){
     v = (v<<11) | U64_BIT(63);
     e -= 1086;
   }
-  sqlite3Fp2Convert10(v, e, (iRound<=0||iRound>=16)?18:iRound+3, &v, &exp);  
+  /* Request a few more digits than will be kept, for accurate rounding.
+  ** sqlite3Fp2Convert10() truncates when asked for fewer than 18 digits
+  ** but rounds when asked for 18.  Ask for 18 only when more than 16
+  ** digits might be kept, which requires the "!" flag.  Otherwise the
+  ** value would be rounded twice. */
+  n = iRound>mxRound ? mxRound : iRound;
+  if( n<=0 ){
+    n = mxRound>16 ? 18 : 17;
+  }else if( n>16 ){
+    n = 18;
+  }else if( n>=14 ){
+    n = 17;
+  }else{
+    n += 3;
+  }
+  sqlite3Fp2Convert10(v, e, n, &v, &exp);
 
   /* Extract significant digits, start at the right-most slot in p->zBuf
   ** and working back to the right.  "i" keeps track of the next slot in

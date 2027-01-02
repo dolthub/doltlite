@@ -70,6 +70,10 @@ do_test sqllimits1-1.14 {
   sqlite3_limit db SQLITE_LIMIT_TRIGGER_STEPS 999999999
   sqlite3_limit db SQLITE_LIMIT_TRIGGER_STEPS -1
 } $SQLITE_MAX_TRIGGER_STEPS
+do_test sqllimits1-1.15 {
+  sqlite3_limit db SQLITE_LIMIT_RECURSION 999999999
+  sqlite3_limit db SQLITE_LIMIT_RECURSION -1
+} $SQLITE_MAX_RECURSION
 
 # Limit parameters out of range.
 #
@@ -1021,5 +1025,214 @@ ifcapable utf16 {
   } {1 SQLITE_TOOBIG}
   sqlite3_finalize $::stmt
 }
+
+#-------------------------------------------------------------------------
+# Test the SQLITE_LIMIT_RECURSION limit and SQLITE_DBSTATUS_RECURSION.
+#
+if {$SQLITE_MAX_RECURSION>0} {
+  reset_db
+  do_execsql_test 20.0 {
+    CREATE TABLE t1(a);
+    INSERT INTO t1 VALUES(1), (2), (3);
+  }
+
+  # Function rec(N) runs SQL that calls itself N levels deep.
+  proc rec {n} {
+    if {$n<=0} {return 0}
+    expr {1+[db one {SELECT rec($n-1)}]}
+  }
+  db func rec rec
+  proc curdepth {} { lindex [sqlite3_db_status db RECURSION 0] 1 }
+  db func curdepth curdepth
+
+  do_execsql_test 20.1 { SELECT curdepth() } 1
+  sqlite3_limit db SQLITE_LIMIT_RECURSION 10
+  sqlite3_db_status db RECURSION 1
+  do_execsql_test 20.2 { SELECT rec(9) } 9
+  do_test 20.3 { sqlite3_db_status db RECURSION 0 } {0 0 10}
+  do_catchsql_test 20.4 {
+    SELECT rec(10)
+  } {1 {recursion limit exceeded}}
+  do_catchsql_test 20.5 {
+    SELECT rec(500)
+  } {1 {recursion limit exceeded}}
+  do_test 20.6 { sqlite3_db_status db RECURSION 1 } {0 0 10}
+  do_test 20.7 { sqlite3_db_status db RECURSION 0 } {0 0 0}
+
+  # Lowering the limit below the highwater mark lowers the highwater
+  # mark too, so that recursion past the new limit is still caught.
+  do_execsql_test 20.8.1 { SELECT rec(9) } 9
+  do_test 20.8.2 {
+    sqlite3_limit db SQLITE_LIMIT_RECURSION 5
+    sqlite3_db_status db RECURSION 0
+  } {0 0 5}
+  do_execsql_test 20.8.3 { SELECT rec(4) } 4
+  do_catchsql_test 20.8.4 {
+    SELECT rec(5)
+  } {1 {recursion limit exceeded}}
+
+  # The limit cannot be set below the current recursion depth.
+  proc setlim {n} {
+    sqlite3_limit db SQLITE_LIMIT_RECURSION $n
+    sqlite3_limit db SQLITE_LIMIT_RECURSION -1
+  }
+  db func setlim setlim
+  proc nested_setlim {n} { db one {SELECT setlim($n)} }
+  db func nested_setlim nested_setlim
+  do_execsql_test 20.9.1 { SELECT setlim(0) } 1
+  do_test 20.9.2 { sqlite3_db_status db RECURSION 0 } {0 0 1}
+  sqlite3_limit db SQLITE_LIMIT_RECURSION 10
+  do_execsql_test 20.9.3 { SELECT nested_setlim(1) } 2
+  do_test 20.9.4 { sqlite3_limit db SQLITE_LIMIT_RECURSION -1 } 2
+  do_test 20.9.5 { sqlite3_db_status db RECURSION 0 } {0 0 2}
+  do_catchsql_test 20.9.6 {
+    SELECT rec(2)
+  } {1 {recursion limit exceeded}}
+
+  # A statement prepared at depth 1 and run at depth 2 is refused
+  # when it starts.  If not already prepared, the prepare is refused.
+  sqlite3_limit db SQLITE_LIMIT_RECURSION 1
+  proc ins {x} { db eval {INSERT INTO t1 VALUES(99)} }
+  db func ins ins
+  do_execsql_test 20.10 {
+    INSERT INTO t1 VALUES(99);
+    DELETE FROM t1 WHERE a=99;
+  }
+  do_catchsql_test 20.11 {
+    SELECT ins(a) FROM t1;
+  } {1 {recursion limit exceeded}}
+  db cache flush
+  do_catchsql_test 20.12 {
+    SELECT ins(a) FROM t1;
+  } {1 {recursion limit exceeded}}
+  do_execsql_test 20.13 {
+    BEGIN;
+    INSERT INTO t1 VALUES(4);
+  }
+  do_catchsql_test 20.14 {
+    SELECT ins(a) FROM t1;
+  } {1 {recursion limit exceeded}}
+  do_test 20.15 { sqlite3_get_autocommit db } 0
+  do_execsql_test 20.16 {
+    COMMIT;
+    SELECT group_concat(a) FROM t1;
+  } {1,2,3,4}
+  sqlite3_limit db SQLITE_LIMIT_RECURSION 2
+  do_execsql_test 20.17 {
+    SELECT count(ins(a)) FROM t1 WHERE a<3;
+    SELECT count(*) FROM t1 WHERE a=99;
+  } {2 2}
+
+  # Loading the schema uses one level of recursion.  A failed load
+  # does not leave the schema marked as corrupt.
+  sqlite3 db2 test.db
+  sqlite3_limit db2 SQLITE_LIMIT_RECURSION 1
+  do_test 20.20 {
+    catchsql { SELECT count(*) FROM t1 } db2
+  } {1 {SQL logic error}}
+  sqlite3_limit db2 SQLITE_LIMIT_RECURSION 2
+  do_test 20.21 {
+    catchsql { SELECT count(*) FROM t1 } db2
+  } {0 6}
+  db2 close
+}
+
+#-------------------------------------------------------------------------
+# 2026-12-29 https://sqlite.org/bugs/forumpost/2026-12-29T11:21:53Z
+# A floating-point literal longer than SQLITE_LIMIT_LENGTH is still a
+# valid REAL value when used as a column default or by STAT4.
+#
+reset_db
+do_execsql_test 21.0 {
+  CREATE TABLE t1(a); INSERT INTO t1 VALUES(1);
+  ALTER TABLE t1 ADD COLUMN b DEFAULT
+    -1.2345678901234567890123456789012345678901e5;
+  CREATE TABLE t2(a, b DEFAULT 1.2345678901234567890123456789012345678901);
+}
+sqlite3_limit db SQLITE_LIMIT_LENGTH 30
+do_execsql_test 21.1 {
+  SELECT b, typeof(b) FROM t1;
+} {-123456.78901234567 real}
+do_execsql_test 21.2 {
+  INSERT INTO t2(a) VALUES(2);
+  SELECT a, b, typeof(b) FROM t2;
+} {2 1.2345678901234567 real}
+do_catchsql_test 21.3 {
+  ALTER TABLE t1 ADD COLUMN c DEFAULT 1.2345678901234567890123456789012345678;
+} {1 {string or blob too big}}
+ifcapable stat4 {
+  sqlite3_limit db SQLITE_LIMIT_LENGTH 1000000
+  do_execsql_test 21.4 {
+    CREATE TABLE t3(x); CREATE INDEX t3x ON t3(x);
+    WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<100)
+    INSERT INTO t3 SELECT i*1.5 FROM c;
+    ANALYZE;
+  }
+  sqlite3_limit db SQLITE_LIMIT_LENGTH 30
+  do_execsql_test 21.5 {
+    SELECT count(*) FROM t3
+     WHERE x>-1.2345678901234567890123456789012345678901;
+  } {100}
+}
+
+#--------------------------------------------------------------------
+# Aliases that refer to subqueries in nested SELECTs could make the
+# number of copies of each subquery grow exponentially.  The total
+# number of copies is limited by SQLITE_LIMIT_EXPR_DEPTH.
+#
+proc aliasnest {n} {
+  set q "1 AS a GROUP BY abs(a) ORDER BY abs(a)"
+  for {set i 2} {$i<=$n} {incr i} {
+    set q "(SELECT $q) AS a GROUP BY abs(a) ORDER BY abs(a)"
+  }
+  return "SELECT $q"
+}
+sqlite3_limit db SQLITE_LIMIT_LENGTH 1000000
+if {$SQLITE_MAX_EXPR_DEPTH>0} {
+  sqlite3_limit db SQLITE_LIMIT_EXPR_DEPTH 1000
+  do_catchsql_test 22.1 [aliasnest 6] {0 1}
+  do_catchsql_test 22.2 [aliasnest 7] {1 {too many subqueries copied by aliases}}
+  do_catchsql_test 22.3 [aliasnest 30] {1 {too many subqueries copied by aliases}}
+  sqlite3_limit db SQLITE_LIMIT_EXPR_DEPTH 100
+  do_catchsql_test 22.4 [aliasnest 4] {0 1}
+  do_catchsql_test 22.5 [aliasnest 5] {1 {too many subqueries copied by aliases}}
+  sqlite3_limit db SQLITE_LIMIT_EXPR_DEPTH $SQLITE_MAX_EXPR_DEPTH
+} else {
+  # With no expression depth limit, there is no limit on copies either.
+  do_catchsql_test 22.1 [aliasnest 7] {0 1}
+}
+
+# An ORDER BY term that refers to a subquery in the result set must
+# work in every build, including those with SQLITE_MAX_EXPR_DEPTH=0.
+do_catchsql_test 22.6 {
+  SELECT (SELECT 1) AS a ORDER BY 1;
+} {0 1}
+
+#--------------------------------------------------------------------
+# Bug 2026-12-31T08:02:50Z.  A blob literal longer than SQLITE_LIMIT_LENGTH
+# must raise SQLITE_TOOBIG, as a string literal does, not become NULL.
+#
+sqlite3_limit db SQLITE_LIMIT_LENGTH 1000000
+do_execsql_test 23.0 {
+  CREATE TABLE t23(x);
+  INSERT INTO t23 VALUES(1);
+}
+do_test 23.1 {
+  set ::bigblob "x'[string repeat AB 2000]'"
+  db eval "CREATE TABLE t23d(k, x DEFAULT $::bigblob)"
+  sqlite3_limit db SQLITE_LIMIT_LENGTH 1000
+} {1000000}
+do_catchsql_test 23.2 "INSERT INTO t23 VALUES($::bigblob)" \
+    {1 {string or blob too big}}
+do_catchsql_test 23.3 "UPDATE t23 SET x=$::bigblob" \
+    {1 {string or blob too big}}
+do_catchsql_test 23.4 "INSERT INTO t23d(k) VALUES(1)" \
+    {1 {string or blob too big}}
+do_execsql_test 23.5 {
+  SELECT typeof(x) FROM t23;
+  SELECT count(*) FROM t23d;
+} {integer 0}
+do_execsql_test 23.6 "SELECT length(x'[string repeat AB 1000]') AS n" {1000}
+sqlite3_limit db SQLITE_LIMIT_LENGTH $SQLITE_MAX_LENGTH
 
 finish_test
