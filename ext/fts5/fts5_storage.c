@@ -472,6 +472,20 @@ static int fts5StorageInsertCallback(
 }
 
 /*
+** Step statement pStmt, an FTS5_STMT_LOOKUP or FTS5_STMT_LOOKUP2 query
+** of the content table.  Raise the lock count while doing so, so that if
+** the statement must be prepared again, the new version may not refer to
+** this FTS5 table.
+*/
+static int fts5StorageStepContent(Fts5Storage *p, sqlite3_stmt *pStmt){
+  int rc;
+  p->pConfig->bLock++;
+  rc = sqlite3_step(pStmt);
+  p->pConfig->bLock--;
+  return rc;
+}
+
+/*
 ** This function is used as part of an UPDATE statement that modifies the
 ** rowid of a row. In that case, this function is called first to set
 ** Fts5Storage.pSavedRow to point to a statement that may be used to 
@@ -489,7 +503,7 @@ int sqlite3Fts5StorageFindDeleteRow(Fts5Storage *p, i64 iDel){
   rc = fts5StorageGetStmt(p, FTS5_STMT_LOOKUP+1, &pSeek, 0);
   if( rc==SQLITE_OK ){
     sqlite3_bind_int64(pSeek, 1, iDel);
-    if( sqlite3_step(pSeek)!=SQLITE_ROW ){
+    if( fts5StorageStepContent(p, pSeek)!=SQLITE_ROW ){
       rc = sqlite3_reset(pSeek);
     }else{
       p->pSavedRow = pSeek;
@@ -534,7 +548,7 @@ static int fts5StorageDeleteFromIndex(
       rc = fts5StorageGetStmt(p, FTS5_STMT_LOOKUP+bSaveRow, &pSeek, 0);
       if( rc!=SQLITE_OK ) return rc;
       sqlite3_bind_int64(pSeek, 1, iDel);
-      if( sqlite3_step(pSeek)!=SQLITE_ROW ){
+      if( fts5StorageStepContent(p, pSeek)!=SQLITE_ROW ){
         return sqlite3_reset(pSeek);
       }
     }
@@ -684,12 +698,20 @@ static int fts5StorageSaveTotals(Fts5Storage *p){
   return rc;
 }
 
+/*
+** Decode the nCol varints in %_docsize record aBlob[] into array aCol[].
+** Return 0 if successful, or non-zero if the record is corrupt.
+*/
 static int fts5StorageDecodeSizeArray(
   int *aCol, int nCol,            /* Array to populate */
   const u8 *aBlob, int nBlob      /* Record to read varints from */
 ){
   int i;
   int iOff = 0;
+
+  /* If the final varint is truncated, decoding it would read past the end
+  ** of the record. */
+  if( nBlob>0 && (aBlob[nBlob-1] & 0x80) ) return 1;
   for(i=0; i<nCol; i++){
     if( iOff>=nBlob ) return 1;
     iOff += fts5GetVarint32(&aBlob[iOff], aCol[i]);
@@ -1533,10 +1555,15 @@ int sqlite3Fts5StorageRowCount(Fts5Storage *p, i64 *pnRow){
 ** Flush any data currently held in-memory to disk.
 */
 int sqlite3Fts5StorageSync(Fts5Storage *p){
+  Fts5Config *pConfig = p->pConfig;
   int rc = SQLITE_OK;
-  i64 iLastRowid = sqlite3_last_insert_rowid(p->pConfig->db);
+  i64 iLastRowid = sqlite3_last_insert_rowid(pConfig->db);
+
+  if( pConfig->bInFlush ) return SQLITE_OK;
   if( p->bTotalsValid ){
+    pConfig->bInFlush = 1;
     rc = fts5StorageSaveTotals(p);
+    pConfig->bInFlush = 0;
     if( rc==SQLITE_OK ){
       p->bTotalsValid = 0;
     }
@@ -1544,7 +1571,7 @@ int sqlite3Fts5StorageSync(Fts5Storage *p){
   if( rc==SQLITE_OK ){
     rc = sqlite3Fts5IndexSync(p->pIndex);
   }
-  sqlite3_set_last_insert_rowid(p->pConfig->db, iLastRowid);
+  sqlite3_set_last_insert_rowid(pConfig->db, iLastRowid);
   return rc;
 }
 

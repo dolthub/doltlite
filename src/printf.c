@@ -12,6 +12,14 @@
 #include "sqliteInt.h"
 
 /*
+** Use strchrnul() if it is available.  Glibc provides it when _GNU_SOURCE
+** is defined, which sqliteInt.h does for GCC and clang.
+*/
+#if !defined(HAVE_STRCHRNUL) && defined(__GLIBC__) && defined(_GNU_SOURCE)
+# define HAVE_STRCHRNUL 1
+#endif
+
+/*
 ** Conversion types fall into various categories as defined by the
 ** following enumeration.
 */
@@ -777,19 +785,18 @@ void sqlite3_str_vappendf(
           length = width;
         }
 
+        zOut[length] = 0;
         if( zExtra==0 ){
           /* The result is being rendered directory into pAccum.  This
           ** is the common and fast case */
           assert( pAccum->nChar + length < SMXV(pAccum->nChar) );
           pAccum->nChar += length;
-          zOut[length] = 0;
           continue;
         }else{
           /* We were unable to render directly into pAccum because we
           ** couldn't allocate sufficient memory.  We need to memcpy()
           ** the rendering (or some prefix thereof) into the output
           ** buffer. */
-          bufpt[0] = 0;
           bufpt = zExtra;
           break;
         }

@@ -32,20 +32,30 @@
 static int execSql(sqlite3 *db, char **pzErrMsg, const char *zSql){
   sqlite3_stmt *pStmt;
   int rc;
+  int bSelect;            /* True if zSql is a SELECT statement */
 
   /* printf("SQL: [%s]\n", zSql); fflush(stdout); */
   rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
   if( rc!=SQLITE_OK ) return rc;
+  bSelect = sqlite3_strnicmp(zSql,"SELECT",6)==0;
   while( SQLITE_ROW==(rc = sqlite3_step(pStmt)) ){
     const char *zSubSql = (const char*)sqlite3_column_text(pStmt,0);
-    assert( sqlite3_strnicmp(zSql,"SELECT",6)==0 );
     /* The secondary SQL must be one of CREATE TABLE, CREATE INDEX,
     ** or INSERT.  Historically there have been attacks that first
     ** corrupt the sqlite_schema.sql field with other kinds of statements
     ** then run VACUUM to get those statements to execute at inappropriate
-    ** times. */
-    if( zSubSql
-     && (strncmp(zSubSql,"CRE",3)==0 || strncmp(zSubSql,"INS",3)==0)
+    ** times.  Only rows from a SELECT are run, so that rows returned by
+    ** a corrupt INSERT...RETURNING cannot cause unbounded recursion.
+    ** SQLite always writes the schema text of tables and indexes with
+    ** exactly these prefixes, so anything else, such as a CREATE TRIGGER
+    ** or a CREATE VIRTUAL TABLE, comes from a corrupt schema. */
+    if( bSelect
+     && zSubSql
+     && (strncmp(zSubSql,"CREATE TABLE ",13)==0
+         || strncmp(zSubSql,"CREATE INDEX ",13)==0
+         || strncmp(zSubSql,"CREATE UNIQUE INDEX ",20)==0
+         || strncmp(zSubSql,"INSERT INTO ",12)==0
+         || sqlite3FaultSim(601))
     ){
       rc = execSql(db, pzErrMsg, zSubSql);
       if( rc!=SQLITE_OK ) break;
@@ -189,8 +199,9 @@ void sqlite3Vacuum(Parse *pParse, Token *pNm, Expr *pInto){
     if( iDb<0 ) iDb = 0;
 #endif
   }
-  if( iDb!=1 ){
+  if( iDb!=1 || pInto!=0 ){
     int iIntoReg = 0;
+    if( iDb==1 && sqlite3OpenTempDatabase(pParse) ) goto build_vacuum_end;
     if( pInto && sqlite3ResolveSelfReference(pParse,0,0,pInto,0)==0 ){
       iIntoReg = ++pParse->nMem;
       sqlite3ExprCode(pParse, pInto, iIntoReg);
@@ -352,6 +363,7 @@ SQLITE_NOINLINE int sqlite3RunVacuum(
 
   zDbMain = db->aDb[iDb].zDbSName;
   pMain = db->aDb[iDb].pBt;
+  assert( pMain!=0 );
   isMemDb = sqlite3PagerIsMemdb(sqlite3BtreePager(pMain));
 
   /* Attach the temporary database as 'vacuum_XXXXXX'. The synchronous pragma
@@ -408,7 +420,12 @@ SQLITE_NOINLINE int sqlite3RunVacuum(
 #endif
   db->openFlags = saved_openFlags;
   if( rc!=SQLITE_OK ) goto end_of_vacuum;
-  assert( (db->nDb-1)==nDb );
+  if( db->nDb!=nDb+1 ){
+    /* The authorizer returned SQLITE_IGNORE for the ATTACH.  Fail as
+    ** for SQLITE_DENY. */
+    rc = SQLITE_AUTH;
+    goto end_of_vacuum;
+  }
   pDb = &db->aDb[nDb];
   assert( strcmp(pDb->zDbSName,zDbVacuum)==0 );
   pTemp = pDb->pBt;
@@ -596,6 +613,7 @@ end_of_vacuum:
   db->autoCommit = 1;
 
   if( pDb ){
+    sqlite3VtabRollback(db);
     sqlite3BtreeClose(pDb->pBt);
     pDb->pBt = 0;
     pDb->pSchema = 0;

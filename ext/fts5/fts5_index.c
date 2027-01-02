@@ -308,14 +308,6 @@ int sqlite3Fts5Corrupt() { return SQLITE_CORRUPT_VTAB; }
 #endif
 
 
-/*
-** Each time a blob is read from the %_data table, it is padded with this
-** many zero bytes. This makes it easier to decode the various record formats
-** without overreading if the records are corrupt.
-*/
-#define FTS5_DATA_ZERO_PADDING 8
-#define FTS5_DATA_PADDING 20
-
 typedef struct Fts5Data Fts5Data;
 typedef struct Fts5DlidxIter Fts5DlidxIter;
 typedef struct Fts5DlidxLvl Fts5DlidxLvl;
@@ -366,7 +358,6 @@ struct Fts5Index {
   /* Error state. */
   int rc;                         /* Current error code */
   int flushRc;
-  int bInSync;                    /* True while inside sqlite3Fts5IndexSync() */
 
   /* State used by the fts5DataXXX() functions. */
   sqlite3_blob *pReader;          /* RO incr-blob open on %_data table */
@@ -1109,6 +1100,7 @@ static void fts5StructureMakeWritable(int *pRc, Fts5Structure **pp){
       for(i=0; i<p->nLevel; i++){
         Fts5StructureLevel *pLvl = &pNew->aLevel[i];
         nByte = sizeof(Fts5StructureSegment) * pNew->aLevel[i].nSeg;
+        if( nByte==0 ) continue;  /* An empty level has no aSeg[] array */
         pLvl->aSeg = (Fts5StructureSegment*)sqlite3Fts5MallocZero(pRc, nByte);
         if( pLvl->aSeg==0 ){
           for(i=0; i<p->nLevel; i++){
@@ -1121,8 +1113,8 @@ static void fts5StructureMakeWritable(int *pRc, Fts5Structure **pp){
       }
       p->nRef--;
       pNew->nRef = 1;
+      *pp = pNew;
     }
-    *pp = pNew;
   }
 }
 
@@ -2298,6 +2290,12 @@ static void fts5SegIterNext_None(
       int nTerm = 0;
       int nList;
       sqlite3Fts5HashScanNext(p->pHash);
+      /* Advancing the scan finalizes the size field of the position list
+      ** just stepped over (see sqlite3Fts5HashScanEntry()), so it can no
+      ** longer be appended to. Clear the bDelete flag here for the same
+      ** reason it is cleared in fts5SegIterHashInit(): to prevent a
+      ** subsequent write from appending to a finalized posting. */
+      p->bDelete = 0;
       sqlite3Fts5HashScanEntry(p->pHash, &zTerm, &nTerm, &pList, &nList);
       if( pList==0 ) goto next_none_eof;
       pIter->pLeaf->p = (u8*)pList;
@@ -2375,6 +2373,8 @@ static void fts5SegIterNext(
     assert( (pIter->flags & FTS5_SEGITER_ONETERM) || pbNewTerm );
     if( 0==(pIter->flags & FTS5_SEGITER_ONETERM) ){
       sqlite3Fts5HashScanNext(p->pHash);
+      /* See the comment on the same assignment in fts5SegIterNext_None(). */
+      p->bDelete = 0;
       sqlite3Fts5HashScanEntry(p->pHash, &zTerm, &nTerm, &pList, &nList);
     }
     if( pList==0 ){
@@ -2530,7 +2530,7 @@ static void fts5SegIterReverse(Fts5Index *p, Fts5SegIter *pIter){
     pIter->iLeafPgno = pgnoLast;
     if( p->rc==SQLITE_OK ){
       iOff = fts5LeafFirstRowidOff(pLast);
-      if( iOff>pLast->szLeaf ){
+      if( iOff>=pLast->szLeaf ){
         FTS5_CORRUPT_ITER(p, pIter);
         return;
       }
@@ -3549,14 +3549,6 @@ struct PoslistCallbackCtx {
   int eState;                     /* See above */
 };
 
-typedef struct PoslistOffsetsCtx PoslistOffsetsCtx;
-struct PoslistOffsetsCtx {
-  Fts5Buffer *pBuf;               /* Append to this buffer */
-  Fts5Colset *pColset;            /* Restrict matches to this column */
-  int iRead;
-  int iWrite;
-};
-
 /*
 ** TODO: Make this more efficient!
 */
@@ -3568,36 +3560,63 @@ static int fts5IndexColsetTest(Fts5Colset *pColset, int iCol){
   return 0;
 }
 
+
+/*
+** pCtx->iRead and pCtx->iWrite hold the last column number read from the
+** input and written to the output, respectively. They carry the state
+** across calls, since a list may be split over more than one chunk.
+*/
+typedef struct PoslistOffsetsCtx PoslistOffsetsCtx;
+struct PoslistOffsetsCtx {
+  Fts5Buffer *pBuf;               /* Append to this buffer */
+  Fts5Colset *pColset;            /* Restrict matches to this column */
+  i64 iRead;                      /* Last column value read */
+  i64 iWrite;                     /* Last column value output */
+};
+
+/*
+** This is an fts5ChunkIterate() callback used by fts5SegiterPoslist() to
+** filter the position list of a detail=column table according to a
+** column-set. pContext points to a PoslistOffsetsCtx object.
+**
+** For a detail=column table, the "position list" is a list of the columns
+** in which the term appears. Each column number is stored as a varint
+** equal to 2 plus the difference between it and the previous column
+** number in the list (or 0, for the first entry). Each call to this
+** function processes one chunk (nChunk bytes at pChunk) of the list.
+*/
 static void fts5PoslistOffsetsCallback(
-  Fts5Index *pUnused, 
+  Fts5Index *p, 
   void *pContext, 
   const u8 *pChunk, int nChunk
 ){
   PoslistOffsetsCtx *pCtx = (PoslistOffsetsCtx*)pContext;
-  UNUSED_PARAM(pUnused);
   assert_nc( nChunk>=0 );
   if( nChunk>0 ){
+    int nCol = p->pConfig->nCol;
     int i = 0;
     while( i<nChunk ){
-      int iVal;
+      u32 iVal;
       i += fts5GetVarint32(&pChunk[i], iVal);
-      iVal += pCtx->iRead - 2;
-      pCtx->iRead = iVal;
-      if( fts5IndexColsetTest(pCtx->pColset, iVal) ){
-        fts5BufferSafeAppendVarint(pCtx->pBuf, iVal + 2 - pCtx->iWrite);
-        pCtx->iWrite = iVal;
+      pCtx->iRead += ((i64)iVal - 2);
+      if( i>nChunk || iVal<2 || pCtx->iRead>=nCol ){
+        FTS5_CORRUPT_IDX(p);
+        break;
+      }
+      if( fts5IndexColsetTest(pCtx->pColset, pCtx->iRead) ){
+        fts5BufferSafeAppendVarint(pCtx->pBuf, pCtx->iRead + 2 - pCtx->iWrite);
+        pCtx->iWrite = pCtx->iRead;
       }
     }
   }
 }
 
 static void fts5PoslistFilterCallback(
-  Fts5Index *pUnused,
+  Fts5Index *p,
   void *pContext, 
   const u8 *pChunk, int nChunk
 ){
   PoslistCallbackCtx *pCtx = (PoslistCallbackCtx*)pContext;
-  UNUSED_PARAM(pUnused);
   assert_nc( nChunk>=0 );
   if( nChunk>0 ){
     /* Search through to find the first varint with value 1. This is the
@@ -3620,6 +3639,10 @@ static void fts5PoslistFilterCallback(
       while( i<nChunk && pChunk[i]!=0x01 ){
         fts5IndexSkipVarint(pChunk, i);
       }
+      if( i>nChunk ){
+        FTS5_CORRUPT_IDX(p);
+        break;
+      }
       if( pCtx->eState ){
         fts5BufferSafeAppendBlob(pCtx->pBuf, &pChunk[iStart], i-iStart);
       }
@@ -3631,6 +3654,10 @@ static void fts5PoslistFilterCallback(
           pCtx->eState = 2;
         }else{
           fts5FastGetVarint32(pChunk, i, iCol);
+          if( i>nChunk ){
+            FTS5_CORRUPT_IDX(p);
+            break; 
+          }
           pCtx->eState = fts5IndexColsetTest(pCtx->pColset, iCol);
           if( pCtx->eState ){
             fts5BufferSafeAppendBlob(pCtx->pBuf, &pChunk[iStart], i-iStart);
@@ -3755,8 +3782,10 @@ static void fts5IndexExtractColset(
     int i = 0;
     int iCurrent = 0;
 
-    if( pColset->nCol>1 && sqlite3Fts5BufferSize(pRc, &pIter->poslist, nPos) ){
-      return;
+    if( pColset->nCol>1 ){
+      int nByte = nPos + FTS5_DATA_ZERO_PADDING;
+      if( sqlite3Fts5BufferSize(pRc, &pIter->poslist, nByte) ) return;
+      memset(&pIter->poslist.p[nPos], 0, FTS5_DATA_ZERO_PADDING);
     }
 
     while( 1 ){
@@ -3793,6 +3822,11 @@ static void fts5IndexExtractColset(
       if( iCurrent & 0x80 ){
         p--;
         p += fts5GetVarint32(p, iCurrent);
+      }
+      if( p>pEnd ){
+        /* The position list ends part way through a column number */
+        FTS5_CORRUPT_IDX(pIter->pIndex);
+        return;
       }
     }
   }
@@ -4491,6 +4525,7 @@ static void fts5WriteFlushLeaf(Fts5Index *p, Fts5SegWriter *pWriter){
 
   /* Set the szLeaf header field. */
   assert( 0==fts5GetU16(&pPage->buf.p[2]) );
+  assert_nc( pPage->buf.n<=0xFFFF );
   fts5PutU16(&pPage->buf.p[2], (u16)pPage->buf.n);
 
   if( pWriter->bFirstTermInPage ){
@@ -4580,6 +4615,11 @@ static void fts5WriteAppendTerm(
       int n = nTerm;
       if( pPage->term.n ){
         n = 1 + fts5PrefixCompress(nMin, pPage->term.p, pTerm);
+        if( n>nTerm ){
+          /* This occurs only if terms are out of order. */
+          FTS5_CORRUPT_IDX(p);
+          return;
+        }
       }
       fts5WriteBtreeTerm(p, pWriter, n, pTerm);
       if( p->rc!=SQLITE_OK ) return;
@@ -6067,6 +6107,8 @@ static void fts5FlushOneHash(Fts5Index *p){
 ** Flush any data stored in the in-memory hash tables to the database.
 */
 static void fts5IndexFlush(Fts5Index *p){
+  if( p->pConfig->bInFlush ) return;
+
   /* Unless it is empty, flush the hash table to disk */
   if( p->flushRc ){
     p->rc = p->flushRc;
@@ -6074,7 +6116,9 @@ static void fts5IndexFlush(Fts5Index *p){
   }
   if( p->nPendingData || p->nContentlessDelete ){
     assert( p->pHash );
+    p->pConfig->bInFlush = 1;
     fts5FlushOneHash(p);
+    p->pConfig->bInFlush = 0;
     if( p->rc==SQLITE_OK ){
       sqlite3Fts5HashClear(p->pHash);
       p->nPendingData = 0;
@@ -6430,7 +6474,7 @@ static void fts5MergePrefixLists(
   PrefixMerger aMerger[FTS5_MERGE_NLIST];
   PrefixMerger *pHead = 0;
   int i;
-  int nOut = 0;
+  i64 nOut = 0;
   Fts5Buffer out = {0, 0, 0};
   Fts5Buffer tmp = {0, 0, 0};
   i64 iLastRowid = 0;
@@ -6526,7 +6570,7 @@ static void fts5MergePrefixLists(
       /* WRITEPOSLISTSIZE */
       assert_nc( tmp.n+nTail<=nTmp );
       assert( tmp.n+nTail<=nTmp+nMerge*10 );
-      if( tmp.n+nTail>nTmp-FTS5_DATA_ZERO_PADDING ){
+      if( nTail<0 || tmp.n+nTail>nTmp-FTS5_DATA_ZERO_PADDING ){
         if( p->rc==SQLITE_OK ) FTS5_CORRUPT_IDX(p);
         break;
       }
@@ -7071,17 +7115,9 @@ int sqlite3Fts5IndexBeginWrite(Fts5Index *p, int bDelete, i64 iRowid){
 */
 int sqlite3Fts5IndexSync(Fts5Index *p){
   assert( p->rc==SQLITE_OK );
-  /* Flushing may run internal SQL statements (e.g. secure-delete updates of
-  ** the %_idx table). If such a statement opens a statement journal it
-  ** invokes the xSavepoint() method of this same table, which lands back
-  ** here before the outer flush has cleared the hash table. Without this
-  ** guard that recurses until the stack overflows. The outer flush is still
-  ** running and will write everything out, so the nested call is a no-op. */
-  if( p->bInSync ) return SQLITE_OK;
-  p->bInSync = 1;
+  assert( p->pConfig->bInFlush==0 );
   fts5IndexFlush(p);
   fts5IndexCloseReader(p);
-  p->bInSync = 0;
   return fts5IndexReturn(p);
 }
 
@@ -7407,10 +7443,12 @@ static void fts5IterSetOutputsTokendata(Fts5Iter *pIter){
         pT->aPoslistToIter = (int*)&pT->aPoslistReader[pT->nIter];
       }
 
-      /* Populate an iterator for each poslist that will be merged */
+      /* Populate an iterator for each poslist that will be merged. An
+      ** iterator at EOF may still hold rowid iRowid, but its poslist is
+      ** no longer valid, so skip it. */
       for(ii=0; ii<pT->nIter; ii++){
         Fts5Iter *p = pT->apIter[ii];
-        if( iRowid==p->base.iRowid ){
+        if( p->base.bEof==0 && iRowid==p->base.iRowid ){
           pT->aPoslistToIter[nReader] = ii;
           sqlite3Fts5PoslistReaderInit(
               p->base.pData, p->base.nData, &pT->aPoslistReader[nReader++]
@@ -7420,6 +7458,7 @@ static void fts5IterSetOutputsTokendata(Fts5Iter *pIter){
       }
 
       /* Ensure the output buffer is large enough */
+      assert( nReader==nHit );
       if( fts5BufferGrow(&pIter->pIndex->rc, &pIter->poslist, nByte+nHit*10) ){
         return;
       }
@@ -7536,6 +7575,13 @@ static Fts5Iter *fts5SetupTokendataIter(
   fts5IndexFlush(p);
   pStruct = fts5StructureRead(p);
 
+  /* Each iteration of this loop visits one index term that matches the
+  ** query term pToken/nToken. e.g. if the query term is "abc", then 
+  ** matching index terms might be "abc", "abc\0X", "abc\0Y" etc.
+  **
+  ** First iteration of this loop, pSmall is NULL. For the second and
+  ** subsequent iterations, it contains the previous matching index term.
+  */
   while( p->rc==SQLITE_OK ){
     Fts5Iter *pPrev = pSet ? pSet->apIter[pSet->nIter-1] : 0;
     Fts5Iter *pNew = 0;
@@ -7544,6 +7590,9 @@ static Fts5Iter *fts5SetupTokendataIter(
 
     int iLvl, iSeg, ii;
 
+    /* Allocate a multi-iter for the next matching index term. Set buffer
+    ** bSeek to contain the value to seek for - the next matching term is
+    ** equal to or greater to this string.  */
     pNew = fts5MultiIterAlloc(p, pStruct->nSegment);
     if( pSmall ){
       fts5BufferSet(&p->rc, &bSeek, pSmall->n, pSmall->p);
@@ -7556,13 +7605,27 @@ static Fts5Iter *fts5SetupTokendataIter(
       break;
     }
 
+    /* Now seek each segment-iterator in the new multi-iter to point to the
+    ** smallest term in its segment that is equal to or larger than bSeek. */
     pNewIter = &pNew->aSeg[0];
     pPrevIter = (pPrev ? &pPrev->aSeg[0] : 0);
-    for(iLvl=0; iLvl<pStruct->nLevel; iLvl++){
-      for(iSeg=pStruct->aLevel[iLvl].nSeg-1; iSeg>=0; iSeg--){
+    for(iLvl=0; iLvl<pStruct->nLevel && !p->rc; iLvl++){
+      for(iSeg=pStruct->aLevel[iLvl].nSeg-1; iSeg>=0 && !p->rc; iSeg--){
         Fts5StructureSegment *pSeg = &pStruct->aLevel[iLvl].aSeg[iSeg];
         int bDone = 0;
 
+        /* pPrevIter is the segment iterator for this segment from the
+        ** previous matching index term. It can be used for two optimizations:
+        **
+        ** (1) If it does not point to term pSmall, then it can be reused as
+        **     part of the current multi-iter, as it already points to the 
+        **     required key. 
+        **
+        ** (2) If its doclist extends off the end of the current leaf, then
+        **     the fts5SegIterSeekInit() call below may be very slow (if the
+        **     doclist is extremely large). fts5SegIterNextInit() does not
+        **     have this problem.
+        */
         if( pPrevIter ){
           if( fts5BufferCompare(pSmall, &pPrevIter->term) ){
             memcpy(pNewIter, pPrevIter, sizeof(Fts5SegIter));
@@ -7574,10 +7637,15 @@ static Fts5Iter *fts5SetupTokendataIter(
           }
         }
 
+        /* If neither of the optimizations above applied, then seek the 
+        ** segment iterator to the required term the usual wal.  */
         if( bDone==0 ){
           fts5SegIterSeekInit(p, bSeek.p, bSeek.n, flags, pSeg, pNewIter);
         }
 
+        /* Allocate tombstone array if required. If there is a pPrevIter then
+        ** we can just share its tombstone array, since it is the same
+        ** segment.  */
         if( pPrevIter ){
           if( pPrevIter->pTombArray ){
             pNewIter->pTombArray = pPrevIter->pTombArray;
@@ -7589,7 +7657,6 @@ static Fts5Iter *fts5SetupTokendataIter(
 
         pNewIter++;
         if( pPrevIter ) pPrevIter++;
-        if( p->rc ) break;
       }
     }
     fts5TokendataSetTermIfEof(pPrev, pSmall);
@@ -7623,6 +7690,12 @@ static Fts5Iter *fts5SetupTokendataIter(
 
     /* Append this iterator to the set and continue. */
     pSet = fts5AppendTokendataIter(p, pSet, pNew);
+
+    /* If we have landed on a term smaller than bSeek, then the index must
+    ** be corrupt (and this loop will never exit). So report corruption. */
+    if( p->rc==SQLITE_OK && fts5BufferCompare(pSmall, &bSeek)<0 ){
+      p->rc = FTS5_CORRUPT;
+    }
   }
 
   if( p->rc==SQLITE_OK && pSet ){
@@ -7902,9 +7975,17 @@ int sqlite3Fts5IterToken(
   int i2 = 0;
   int iTest = 0;
 
-  assert( pT || (pToken && pIter->nSeg>0) );
+  *ppOut = 0;
+  *pnOut = 0;
   if( pT==0 ){
-    int rc = fts5SetupPrefixIterTokendata(pIter, pToken, nToken);
+    /* If this is not a prefix iterator, then it is a tokendata=1 iterator
+    ** for a term that is not present in the index. This can only happen if 
+    ** the index is corrupt or inconsistent with an external content table.
+    ** There is no token to return in this case.  */
+    int rc;
+    if( pIter->nSeg==0 ) return SQLITE_OK;
+    assert( pToken );
+    rc = fts5SetupPrefixIterTokendata(pIter, pToken, nToken);
     if( rc!=SQLITE_OK ) return rc;
     pT = pIter->pTokenDataIter;
   }
@@ -7979,7 +8060,6 @@ int sqlite3Fts5IndexIterWriteTokendata(
   i64 iPos = (((i64)iCol)<<32) + iOff;
 
   assert( p->pConfig->eDetail!=FTS5_DETAIL_FULL );
-  assert( pIter->pTokenDataIter || pIter->nSeg>0 );
   if( pIter->nSeg>0 ){
     /* This is a prefix term iterator. */
     if( pT==0 ){
@@ -7991,7 +8071,11 @@ int sqlite3Fts5IndexIterWriteTokendata(
       fts5TokendataIterAppendMap(p, pT, pT->terms.n, nToken, iRowid, iPos);
       fts5BufferAppendBlob(&p->rc, &pT->terms, nToken, (const u8*)pToken);
     }
-  }else{
+  }else if( pT ){
+    /* This is a tokendata=1 iterator. pT may be NULL if the query term is not
+    ** present in the index at all. In that case the caller has found the token
+    ** in the document only because the index is corrupt, or because it is
+    ** inconsistent with an external content table. There is nothing to do.  */
     int ii;
     for(ii=0; ii<pT->nIter; ii++){
       Fts5Buffer *pTerm = &pT->apIter[ii]->aSeg[0].term;

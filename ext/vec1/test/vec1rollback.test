@@ -332,21 +332,23 @@ do_test 6.5 {
   db eval { INSERT INTO vs(cmd, arg) VALUES('rebuild', $mod2) }
   set nRow 0
   set first 1
-  db eval {
-    SELECT rowid, length(v) AS n
-    FROM vs($q, '{K:10, nprobe:1, streaming:1}')
-  } {
-    incr nRow
-    if {$first} {
-      set first 0
-      db eval {
-        ROLLBACK TO sp5;
-        RELEASE sp5;
+  set rc [catch {
+    db eval {
+      SELECT rowid, length(v) AS n
+      FROM vs($q, '{K:10, nprobe:1, streaming:1}')
+    } {
+      incr nRow
+      if {$first} {
+        set first 0
+        db eval {
+          ROLLBACK TO sp5;
+          RELEASE sp5;
+        }
       }
     }
-  }
-  expr {$nRow >= 1}
-} {1}
+  } msg]
+  list [expr {$nRow >= 1}] $rc $msg
+} {1 1 {abort due to ROLLBACK}}
 
 do_execsql_test 6.6 { PRAGMA integrity_check } {ok}
 

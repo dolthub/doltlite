@@ -160,12 +160,13 @@ int sqlite3_reset(sqlite3_stmt *pStmt){
 
 /*
 ** Set all the parameters in the compiled SQL statement to NULL.
+**
+** If any parameter has VAR_REPREP_ANY, then expire the statement as well.
 */
 int sqlite3_clear_bindings(sqlite3_stmt *pStmt){
   int i;
   int rc = SQLITE_OK;
   Vdbe *p = (Vdbe*)pStmt;
-  u32 maskSmallInt = 0;  /* Bitmask of bindings with value 0 or 1 */
 #if SQLITE_THREADSAFE
   sqlite3_mutex *mutex;
 #endif
@@ -187,19 +188,14 @@ int sqlite3_clear_bindings(sqlite3_stmt *pStmt){
 #endif
   for(i=0; i<p->nVar; i++){
     Mem *pVar = &p->aVar[i];
-    if( (pVar->flags & MEM_Int)!=0 && pVar->u.i>=0 && pVar->u.i<=1 ){
-      maskSmallInt |= i>=31 ? 0x80000000 : ((u32)1)<<i;
-    }
+    assert( (p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 || pVar->uTemp==0 );
+    if( pVar->uTemp & VAR_REPREP_ANY ) p->expired = 1;
     sqlite3VdbeMemRelease(pVar);
     pVar->flags = MEM_Null;
   }
 #ifdef DOLTLITE_PROLLY
   p->nBindTooBig = 0;
 #endif
-  assert( (p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 || p->expmask==0 );
-  if( (p->expmask&~p->smimask)!=0 || (p->smimask&maskSmallInt)!=0 ){
-    p->expired = 1;
-  }
   sqlite3_mutex_leave(mutex);
   return rc;
 }
@@ -687,6 +683,10 @@ void sqlite3_result_value(sqlite3_context *pCtx, sqlite3_value *pValue){
   pOut = pCtx->pOut;
   assert( sqlite3_mutex_held(pCtx->pOut->db->mutex) );
   sqlite3VdbeMemCopy(pOut, pValue);
+  if( (pOut->flags & (MEM_Null|MEM_Term))==(MEM_Null|MEM_Term) ){
+    /* Do not duplicate pointer values */
+    pOut->flags &= ~(MEM_Term|MEM_Subtype);
+  }
   sqlite3VdbeChangeEncoding(pOut, pCtx->enc);
   if( sqlite3VdbeMemTooBig(pOut) ){
     sqlite3_result_error_toobig(pCtx);
@@ -923,6 +923,7 @@ static int sqlite3Step(Vdbe *p){
       if( p->readOnly==0 ) db->nVdbeWrite++;
       if( p->bIsReader ) db->nVdbeRead++;
       p->pc = 0;
+      p->enc = ENC(db);
       p->eVdbeState = VDBE_RUN_STATE;
     }else
 
@@ -966,9 +967,19 @@ static int sqlite3Step(Vdbe *p){
   }else
 #endif /* SQLITE_OMIT_EXPLAIN */
   {
+    u8 bNoVtab = (p->prepFlags & SQLITE_PREPARE_NO_VTAB)!=0;
     db->nVdbeExec++;
+    db->nNoVtabExec += bNoVtab;
+    p->bInExec = 1;
     rc = sqlite3VdbeExec(p);
+    p->bInExec = 0;
+    db->nNoVtabExec -= bNoVtab;
     db->nVdbeExec--;
+  }
+
+  /* Do any schema reset that was deferred while bytecode was running */
+  if( db->bPendingSchemaReset && db->nVdbeExec==0 ){
+    sqlite3ResetOneSchema(db, -1, 0);
   }
 
   if( rc==SQLITE_ROW ){
@@ -1089,6 +1100,10 @@ int sqlite3_step(sqlite3_stmt *pStmt){
   }
   db = v->db;
   sqlite3_mutex_enter(db->mutex);
+
+  /* A statement that has already returned rows cannot be restarted */
+  if( v->pResultRow ) cnt = SQLITE_MAX_SCHEMA_RETRY;
+
   while( (rc = sqlite3Step(v))==SQLITE_SCHEMA
          && cnt++ < SQLITE_MAX_SCHEMA_RETRY ){
     int savedPc = v->pc;
@@ -1109,7 +1124,7 @@ int sqlite3_step(sqlite3_stmt *pStmt){
         v->rc = rc = sqlite3ApiExit(db, rc);
       } else {
         v->zErrMsg = 0;
-        v->rc = rc = SQLITE_NOMEM_BKPT;
+        v->rc = rc = sqlite3ApiExit(db, SQLITE_NOMEM_BKPT);
       }
       break;
     }
@@ -1121,7 +1136,7 @@ int sqlite3_step(sqlite3_stmt *pStmt){
       ** SQLITE_SCHEMA.   tag-20220401a  */
       v->minWriteFileFormat = 254;
     }
-    assert( v->expired==0 );
+    testcase( v->expired!=0 );
   }
   sqlite3_mutex_leave(db->mutex);
   return rc;
@@ -1887,8 +1902,8 @@ static int vdbeUnbind(Vdbe *p, unsigned int i){
   }
 #endif
 
-  /* If the bit corresponding to this variable in Vdbe.expmask is set, then
-  ** binding a new value to this variable invalidates the current query plan.
+  /* If the uTemp field of this variable is not zero, then binding a new
+  ** value to it might invalidate the current query plan.
   **
   ** IMPLEMENTATION-OF: R-57496-20354 If the specific value bound to a host
   ** parameter in the WHERE clause might influence the choice of query plan
@@ -1896,15 +1911,11 @@ static int vdbeUnbind(Vdbe *p, unsigned int i){
   ** as if there had been a schema change, on the first sqlite3_step() call
   ** following any change to the bindings of that parameter.
   */
-  assert( (p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 || p->expmask==0 );
-  assert( (p->expmask & p->smimask)==p->smimask );
-  if( p->expmask!=0 && (p->expmask & (i>=31 ? 0x80000000 : (u32)1<<i))!=0 ){
-    /* If the p->smimask bit is also set, then only expire the statement if
-    ** the value being clobbered was integer value 0 or 1. */
-    if( (p->smimask==0) 
-     || (p->smimask & (i>=31 ? 0x80000000 : (u32)1<<i))==0 
-     || ((pVar->flags & MEM_Int)!=0 && pVar->u.i>=0 && pVar->u.i<=1)
-    ){
+  assert( (p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 || pVar->uTemp==0 );
+  if( pVar->uTemp ){
+    /* The new value is not an integer, so with VAR_REPREP_SMALL, expire
+    ** only if the statement was prepared with integer 0 or 1. */
+    if( pVar->uTemp & (VAR_REPREP_ANY|VAR_REPREP_WAS01) ){
       p->expired = 1;
     }
   }
@@ -2047,20 +2058,17 @@ int sqlite3_bind_int64(sqlite3_stmt *pStmt, int i, sqlite_int64 iValue){
     return SQLITE_RANGE;
   }
   pVar = &p->aVar[i];
-  if( p->expmask!=0 ){
-    u32 expireMask = i>=32 ? 0x80000000 : (u32)1 << i;
-    assert( (p->expmask & p->smimask)==p->smimask );
-    if( (p->expmask & expireMask)!=0 ){
-      if( (p->smimask & expireMask)!=0 ){
-        /* If the smimask bit is set, only expire the prepared statement
-        ** if the value is changing to or from (0,1) and something else */
-        int sm1 = (pVar->flags & MEM_Int)!=0 && pVar->u.i>=0 && pVar->u.i<=1;
-        int sm2 = iValue>=0 && iValue<=1;
-        if( sm1!=sm2 ){
-          p->expired = 1;
-        }
-      }else if( (pVar->flags & MEM_Int)==0 || iValue!=pVar->u.i ){
-        /* Always expire if the smimask bit is clear */
+  assert( (p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 || pVar->uTemp==0 );
+  if( pVar->uTemp ){
+    if( pVar->uTemp & VAR_REPREP_ANY ){
+      if( (pVar->flags & MEM_Int)==0 || iValue!=pVar->u.i ){
+        p->expired = 1;
+      }
+    }else{
+      /* With VAR_REPREP_SMALL, expire only if the new value is integer 0
+      ** or 1 and the value at prepare time was not, or the reverse. */
+      int bWas01 = (pVar->uTemp & VAR_REPREP_WAS01)!=0;
+      if( (iValue>=0 && iValue<=1)!=bWas01 ){
         p->expired = 1;
       }
     }
@@ -2264,7 +2272,9 @@ int sqlite3TransferBindings(sqlite3_stmt *pFromStmt, sqlite3_stmt *pToStmt){
   assert( pTo->nVar==pFrom->nVar );
   sqlite3_mutex_enter(pTo->db->mutex);
   for(i=0; i<pFrom->nVar; i++){
+    u32 uTemp = pTo->aVar[i].uTemp;   /* Keep the VAR_REPREP_* flags */
     sqlite3VdbeMemMove(&pTo->aVar[i], &pFrom->aVar[i]);
+    pTo->aVar[i].uTemp = uTemp;
   }
 #ifdef DOLTLITE_PROLLY
   /* MemMove frees the destination value and leaves the source NULL, so a
@@ -2295,6 +2305,7 @@ int sqlite3TransferBindings(sqlite3_stmt *pFromStmt, sqlite3_stmt *pToStmt){
 int sqlite3_transfer_bindings(sqlite3_stmt *pFromStmt, sqlite3_stmt *pToStmt){
   Vdbe *pFrom = (Vdbe*)pFromStmt;
   Vdbe *pTo = (Vdbe*)pToStmt;
+  int i;
 #ifdef DOLTLITE_PROLLY
   if( pFrom->bAutoParam || pTo->bAutoParam ){
     int nFrom = pFrom->bAutoParam ? 0 : pFrom->nVar;
@@ -2306,13 +2317,9 @@ int sqlite3_transfer_bindings(sqlite3_stmt *pFromStmt, sqlite3_stmt *pToStmt){
   if( pFrom->nVar!=pTo->nVar ){
     return SQLITE_ERROR;
   }
-  assert( (pTo->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 || pTo->expmask==0 );
-  if( pTo->expmask ){
-    pTo->expired = 1;
-  }
-  assert( (pFrom->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 || pFrom->expmask==0 );
-  if( pFrom->expmask ){
-    pFrom->expired = 1;
+  for(i=0; i<pTo->nVar; i++){
+    if( pTo->aVar[i].uTemp ) pTo->expired = 1;
+    if( pFrom->aVar[i].uTemp ) pFrom->expired = 1;
   }
   return sqlite3TransferBindings(pFromStmt, pToStmt);
 }
@@ -2376,6 +2383,7 @@ int sqlite3_stmt_explain(sqlite3_stmt *pStmt, int eMode){
     rc = sqlite3Reprepare(v);
     if( rc ){
       v->explain = savedMode;
+      rc = sqlite3ApiExit(v->db, rc);
     }else{
       v->haveEqpOps = eMode==2;
     }
@@ -2524,6 +2532,50 @@ static UnpackedRecord *vdbeUnpackRecord(
 }
 
 /*
+** Set *ppValue to the default value of column iIdx of the table that
+** the pre-update hook is running against, or to NULL if that column has
+** no default.  This is the value of a column that is missing from a
+** record because the record was written before the column was added
+** by ALTER TABLE ADD COLUMN.
+**
+** Return SQLITE_OK on success, or an error code if the default value
+** cannot be computed.
+*/
+static int preupdateColumnDefault(
+  sqlite3 *db,                    /* Database connection */
+  PreUpdate *p,                   /* The current pre-update hook */
+  int iIdx,                       /* Index of the column in p->pTab */
+  sqlite3_value **ppValue         /* OUT: The default value */
+){
+  int rc = SQLITE_OK;
+  Column *pCol = &p->pTab->aCol[iIdx];
+  if( pCol->iDflt>0 ){
+    if( p->apDflt==0 ){
+      int nByte;
+      assert( sizeof(sqlite3_value*)*UMXV(p->pTab->nCol) < 0x7fffffff );
+      nByte = sizeof(sqlite3_value*)*p->pTab->nCol;
+      p->apDflt = (sqlite3_value**)sqlite3DbMallocZero(db, nByte);
+      if( p->apDflt==0 ) return SQLITE_NOMEM;
+    }
+    if( p->apDflt[iIdx]==0 ){
+      sqlite3_value *pVal = 0;
+      Expr *pDflt;
+      assert( p->pTab!=0 && IsOrdinaryTable(p->pTab) );
+      pDflt = p->pTab->u.tab.pDfltList->a[pCol->iDflt-1].pExpr;
+      rc = sqlite3ValueFromExpr(db, pDflt, ENC(db), pCol->affinity, &pVal);
+      if( rc==SQLITE_OK && pVal==0 ){
+        rc = SQLITE_CORRUPT_BKPT;
+      }
+      p->apDflt[iIdx] = pVal;
+    }
+    *ppValue = p->apDflt[iIdx];
+  }else{
+    *ppValue = (sqlite3_value *)columnNullValue();
+  }
+  return rc;
+}
+
+/*
 ** This function is called from within a pre-update callback to retrieve
 ** a field of the row currently being updated or deleted.
 */
@@ -2589,30 +2641,7 @@ int sqlite3_preupdate_old(sqlite3 *db, int iIdx, sqlite3_value **ppValue){
     if( iStore>=p->pUnpacked->nField ){
       /* This occurs when the table has been extended using ALTER TABLE
       ** ADD COLUMN. The value to return is the default value of the column. */
-      Column *pCol = &p->pTab->aCol[iIdx];
-      if( pCol->iDflt>0 ){
-        if( p->apDflt==0 ){
-          int nByte;
-          assert( sizeof(sqlite3_value*)*UMXV(p->pTab->nCol) < 0x7fffffff );
-          nByte = sizeof(sqlite3_value*)*p->pTab->nCol;
-          p->apDflt = (sqlite3_value**)sqlite3DbMallocZero(db, nByte);
-          if( p->apDflt==0 ) goto preupdate_old_out;
-        }
-        if( p->apDflt[iIdx]==0 ){
-          sqlite3_value *pVal = 0;
-          Expr *pDflt;
-          assert( p->pTab!=0 && IsOrdinaryTable(p->pTab) );
-          pDflt = p->pTab->u.tab.pDfltList->a[pCol->iDflt-1].pExpr;
-          rc = sqlite3ValueFromExpr(db, pDflt, ENC(db), pCol->affinity, &pVal);
-          if( rc==SQLITE_OK && pVal==0 ){
-            rc = SQLITE_CORRUPT_BKPT;
-          }
-          p->apDflt[iIdx] = pVal;
-        }
-        *ppValue = p->apDflt[iIdx];
-      }else{
-        *ppValue = (sqlite3_value *)columnNullValue();
-      }
+      rc = preupdateColumnDefault(db, p, iIdx, ppValue);
     }else if( p->pTab->aCol[iIdx].affinity==SQLITE_AFF_REAL ){
       if( pMem->flags & (MEM_Int|MEM_IntReal) ){
         testcase( pMem->flags & MEM_Int );
@@ -2736,7 +2765,10 @@ int sqlite3_preupdate_new(sqlite3 *db, int iIdx, sqlite3_value **ppValue){
     if( iIdx==p->pTab->iPKey ){
       sqlite3VdbeMemSetInt64(pMem, p->iKey2);
     }else if( iStore>=pUnpack->nField ){
-      pMem = (sqlite3_value *)columnNullValue();
+      /* The transfer optimization copied a record that was written before
+      ** ALTER TABLE ADD COLUMN.  Return the default value of the column. */
+      rc = preupdateColumnDefault(db, p, iIdx, &pMem);
+      if( rc!=SQLITE_OK ) goto preupdate_new_out;
     }else if( (p->pTab->aCol)
            && (p->pTab->aCol[iIdx].affinity==SQLITE_AFF_REAL)
            && (pMem->flags & (MEM_Int|MEM_IntReal))

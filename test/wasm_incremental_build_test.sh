@@ -50,7 +50,7 @@ touch -r "$tmp/copied-header.timestamp" "$copied_header"
 sleep 1
 touch "$source_file"
 
-make -C "$repo_dir/ext/wasm" emcc_opt=-Oz jswasm/sqlite3-node.mjs
+make -C "$repo_dir/ext/wasm" wasm.opt=-Oz jswasm/sqlite3-node.mjs
 
 if [ ! "$object_file" -nt "$tmp/object.timestamp" ]; then
   echo "FAIL: WASM object was not rebuilt after its source changed"

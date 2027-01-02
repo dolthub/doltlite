@@ -1203,4 +1203,80 @@ do_execsql_test json101-26.2 {
   SELECT json_valid(x'CC141761133117621332176313331764133437656565',8);
 } {0}
 
+# The JSON parser skips ordinary characters in a long string eight bytes
+# at a time.  Make sure special characters are still found.
+#
+do_execsql_test json101-27.1 {
+  SELECT json('"abcdefghijklmnopqrstuvwxyz"');
+} {{"abcdefghijklmnopqrstuvwxyz"}}
+do_execsql_test json101-27.2 {
+  SELECT json('"abcdefghijk\"lmnopqrstuvwxyz"');
+} {{"abcdefghijk\"lmnopqrstuvwxyz"}}
+do_execsql_test json101-27.3 {
+  SELECT json('"abcdefghijklm\\nopqrstuvwxyz"');
+} {{"abcdefghijklm\\nopqrstuvwxyz"}}
+do_execsql_test json101-27.4 {
+  SELECT json_valid('"abcdefghijklm'||char(10)||'nopqrstuvwxyz"'),
+         json_valid('"abcdefghijklm'||char(10)||'nopqrstuvwxyz"',2);
+} {0 1}
+do_execsql_test json101-27.5 {
+  SELECT json('[''abcdefghijk"lmnopqrstuvwxyz'']');
+} {{["abcdefghijk\"lmnopqrstuvwxyz"]}}
+do_execsql_test json101-27.6 {
+  SELECT json('"abcdéfghijk€lmnopqrstuvwxyz"');
+} {{"abcdéfghijk€lmnopqrstuvwxyz"}}
+do_execsql_test json101-27.7 {
+  SELECT json_error_position('"abcdefghijklmnopqrstuvwxyz');
+} {28}
+do_execsql_test json101-27.8 {
+  SELECT json('{"abcdefghij":"abcdefghijklmnopq''rstuvwxyz"}');
+} {{{"abcdefghij":"abcdefghijklmnopq'rstuvwxyz"}}}
+
+# Rendering JSONB as text handles small strings and numbers inside arrays
+# and objects specially.  Check the edge cases, including truncated blobs.
+#
+do_execsql_test json101-28.1 {
+  SELECT json(jsonb('{"a":1,"bb":"xyz","ccc":[2.5,"",-7,true,null,{}],"d":"abcdefghijk"}'));
+} {{{"a":1,"bb":"xyz","ccc":[2.5,"",-7,true,null,{}],"d":"abcdefghijk"}}}
+do_execsql_test json101-28.2 {
+  SELECT json(jsonb('["abcdefghijk","abcdefghijkl",12345678901,123456789012]'));
+} {{["abcdefghijk","abcdefghijkl",12345678901,123456789012]}}
+do_catchsql_test json101-28.3 {
+  SELECT json(x'2B00');
+} {1 {malformed JSON}}
+do_catchsql_test json101-28.4 {
+  SELECT json(x'3B17');
+} {1 {malformed JSON}}
+do_catchsql_test json101-28.5 {
+  SELECT json(x'3C1761');
+} {1 {malformed JSON}}
+do_catchsql_test json101-28.6 {
+  SELECT json(x'2B03');
+} {1 {malformed JSON}}
+
+# Bug 09469858b626c6b1 https://sqlite.org/bugs/info/09469858b626c6b1
+#
+# An OOM while json_each() copies a root path that is too long for the
+# cursor's inline buffer used to go unreported.  The root column of that
+# row and of later rows then read past the end of the buffer.  The query
+# must now either fail with an OOM or return the correct roots.
+#
+source $testdir/malloc_common.tcl
+reset_db
+do_execsql_test json101-29.0 {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, r TEXT);
+  INSERT INTO t VALUES(1, '$[' || hex(zeroblob(200)) || ']');
+  INSERT INTO t VALUES(2, '$[' || hex(zeroblob(300)) || ']');
+  SELECT t.id, j.root=t.r FROM t, json_each('[1]', t.r) AS j;
+} {1 1 2 1}
+faultsim_save_and_close
+do_faultsim_test json101-29.1 -faults oom-t* -prep {
+  faultsim_restore_and_reopen
+  execsql { SELECT count(*) FROM t }
+} -body {
+  execsql { SELECT t.id, j.root=t.r FROM t, json_each('[1]', t.r) AS j }
+} -test {
+  faultsim_test_result {0 {1 1 2 1}}
+}
+
 finish_test

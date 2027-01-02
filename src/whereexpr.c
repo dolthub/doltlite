@@ -224,6 +224,7 @@ static int isLikeOrGlob(
   ExprList *pList;           /* List of operands to the LIKE operator */
   u8 c;                      /* One character in z[] */
   int cnt;                   /* Number of non-wildcard prefix characters */
+  int iLast = 0;             /* Offset of the last character in the prefix */
   u8 wc[4];                  /* Wildcard characters */
   sqlite3 *db = pParse->db;  /* Database connection */
   sqlite3_value *pVal = 0;
@@ -264,6 +265,7 @@ static int isLikeOrGlob(
     ** different encoding. */
     cnt = 0;
     while( (c=z[cnt])!=0 && c!=wc[0] && c!=wc[1] && c!=wc[2] ){
+      int iThis = cnt;
       cnt++;
       if( c==wc[3] && z[cnt]>0 && z[cnt]<0x80 ){
         cnt++;
@@ -294,6 +296,16 @@ static int isLikeOrGlob(
           cnt = (int)(z2-z);
         }
       }
+      iLast = iThis;
+    }
+
+    /* In UTF16BE, do not let the prefix end with U+007F, escaped or not.
+    ** Incrementing it for the upper bound yields a 0x80 byte, which the
+    ** conversion to UTF16BE merges into any preceding multi-byte character,
+    ** giving an upper bound that is far too large. */
+    if( cnt>0 && z[cnt-1]==0x7f && ENC(db)==SQLITE_UTF16BE ){
+      cnt = iLast;
+      c = z[cnt];
     }
 
     /* The optimization is possible only if either (1a) the pattern does not
@@ -510,7 +522,9 @@ static int isAuxiliaryVtabOperator(
       assert( !ExprHasProperty(pExpr, EP_IntValue) );
       pMod = (sqlite3_module *)pVtab->pModule;
       if( pMod->xFindFunction!=0 ){
+        db->nSchemaLock++;
         i = pMod->xFindFunction(pVtab,2, pExpr->u.zToken, &xNotUsed, &pNotUsed);
+        db->nSchemaLock--;
         if( i>=SQLITE_INDEX_CONSTRAINT_FUNCTION ){
           *peOp2 = i;
           *ppRight = pList->a[1].pExpr;
@@ -1588,14 +1602,17 @@ exprAnalyze_restart:
   ** expression). The WhereTerm.u.x.iField variable identifies the index within
   ** the vector on the LHS that the virtual term represents.
   **
-  ** This only works if the RHS is a simple SELECT (not a compound) that does
-  ** not use window functions or a LIMIT clause.
+  ** This only works if the RHS is a simple SELECT or a multi-row VALUES
+  ** (not some other compound) that does not use window functions or a
+  ** LIMIT clause.
   */
   else if( pExpr->op==TK_IN
    && pTerm->u.x.iField==0
    && pExpr->pLeft->op==TK_VECTOR
    && ALWAYS( ExprUseXSelect(pExpr) )
-   && (pExpr->x.pSelect->pPrior==0 || (pExpr->x.pSelect->selFlags & SF_Values))
+   && (pExpr->x.pSelect->pPrior==0
+       || (pExpr->x.pSelect->selFlags & SF_MultiValue)!=0)
+       /* ^-- See bug 2026-12-28T13:02:48Z */
 #ifndef SQLITE_OMIT_WINDOWFUNC
    && pExpr->x.pSelect->pWin==0
 #endif

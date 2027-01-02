@@ -112,6 +112,13 @@ static void attachFunc(
   if( zFile==0 ) zFile = "";
   if( zName==0 ) zName = "";
 
+  /* The statement being prepared might hold pointers into db->aDb[] */
+  if( db->pParse ){
+    zErrDyn = sqlite3MPrintf(db, "cannot ATTACH database while another "
+                                 "statement is being prepared");
+    goto attach_error;
+  }
+
 #ifndef SQLITE_OMIT_DESERIALIZE
 # define REOPEN_AS_MEMDB(db)  (db->init.reopenMemdb)
 #else
@@ -232,6 +239,7 @@ static void attachFunc(
     zErrDyn = sqlite3MPrintf(db, "database is already attached");
   }else if( rc==SQLITE_OK ){
     Pager *pPager;
+    sqlite3BtreeEnter(pNew->pBt);
     pNew->pSchema = sqlite3SchemaGet(db, pNew->pBt);
     if( !pNew->pSchema ){
       rc = SQLITE_NOMEM_BKPT;
@@ -240,7 +248,6 @@ static void attachFunc(
         "attached databases must use the same text encoding as main database");
       rc = SQLITE_ERROR;
     }
-    sqlite3BtreeEnter(pNew->pBt);
     pPager = sqlite3BtreePager(pNew->pBt);
     sqlite3PagerLockingMode(pPager, db->dfltLockMode);
     sqlite3BtreeSecureDelete(pNew->pBt,
@@ -341,6 +348,11 @@ static void detachFunc(
   UNUSED_PARAMETER(NotUsed);
 
   if( zName==0 ) zName = "";
+  if( db->pParse ){
+    sqlite3_snprintf(sizeof(zErr),zErr, "cannot DETACH database while "
+                                        "another statement is being prepared");
+    goto detach_error;
+  }
   for(i=0; i<db->nDb; i++){
     pDb = &db->aDb[i];
     if( pDb->pBt==0 ) continue;

@@ -455,7 +455,7 @@ do_test auth-1.52 {
     return SQLITE_OK
   }
   catchsql {SELECT * FROM t2}
-} {0 {}}
+} {1 {not authorized}}
 do_test auth-1.53 {
   proc auth {code arg1 arg2 arg3 arg4 args} {
     if {$code=="SQLITE_SELECT"} {
@@ -2695,8 +2695,184 @@ do_test auth-9.3 {
   SQLITE_SELECT {} {} {} {} \
   SQLITE_READ t1 x main {} \
   SQLITE_READ t2 x main {} \
+  SQLITE_READ t1 x main {} \
+  SQLITE_READ t2 x main {} \
   SQLITE_READ t2 y2 main {} \
 ]
+
+# Bug 620e34ae0e2cfa68 and OSS Scanner report bug 08.
+# Each term of the coalesce() for a FULL JOIN USING column must be checked
+# by the authorizer, even if the last table in the join is a subquery.
+#
+set ::authargs [list]
+do_execsql_test auth-9.4 {
+  SELECT x FROM t1 FULL JOIN (SELECT NULL AS x WHERE 0) USING(x);
+} {1}
+do_test auth-9.5 {
+  set ::authargs
+} [list \
+  SQLITE_SELECT {} {} {} {} \
+  SQLITE_READ t1 x main {} \
+  SQLITE_READ t1 x main {} \
+  SQLITE_SELECT {} {} {} {} \
+]
+proc auth {op args} {
+  foreach {a b c d} $args break
+  if {$op=="SQLITE_READ" && $a=="t1" && $b=="x"} { return $::authres }
+  return SQLITE_OK
+}
+set ::authres SQLITE_DENY
+foreach {tn sql} {
+  6 {SELECT x FROM t1 FULL JOIN (SELECT NULL AS x) USING(x)}
+  7 {WITH c(x) AS (VALUES(NULL)) SELECT x FROM t1 NATURAL FULL JOIN c}
+  8 {SELECT * FROM t1 NATURAL FULL JOIN (SELECT 1 AS x, 2 AS y1 WHERE 0)}
+  9 {SELECT x FROM t1 FULL JOIN (t2 FULL JOIN (SELECT 5 AS x) USING(x))
+       USING(x)}
+  10 {SELECT x FROM t2 FULL JOIN t1 USING(x)
+        FULL JOIN (SELECT 5 AS x WHERE 0) USING(x)}
+} {
+  do_catchsql_test auth-9.$tn $sql {1 {access to t1.x is prohibited}}
+}
+set ::authres SQLITE_IGNORE
+do_execsql_test auth-9.11 {
+  SELECT x FROM t1 FULL JOIN (SELECT NULL AS x WHERE 0) USING(x);
+} {{}}
+
+# OSS Scanner report bug 09.
+# The equality constraint that implements USING or NATURAL JOIN reads
+# the join column of each table, so the authorizer must be asked about
+# those reads.  Otherwise a join can be used to test guesses at the values
+# in a column that the authorizer denies.
+#
+proc auth {op args} {
+  foreach {a b c d} $args break
+  if {$op=="SQLITE_READ" && $a=="t2" && $b=="x" && $d!="v9"} {
+    return $::authres
+  }
+  return SQLITE_OK
+}
+do_execsql_test auth-9.12 {
+  CREATE VIEW v9 AS SELECT y1 FROM t1 JOIN t2 USING(x);
+}
+set ::authres SQLITE_DENY
+foreach {tn sql} {
+  13 {SELECT y1 FROM t1 JOIN t2 USING(x)}
+  14 {SELECT y1 FROM t1 NATURAL JOIN t2}
+  15 {SELECT 1 FROM (SELECT 99 AS x) JOIN t2 USING(x)}
+  16 {SELECT 1 FROM t2 JOIN (SELECT 99 AS x) USING(x)}
+  17 {WITH c(x) AS (VALUES(99)) SELECT 1 FROM c NATURAL JOIN t2}
+  18 {SELECT 1 FROM t2 AS a JOIN t2 AS b USING(x)}
+} {
+  do_catchsql_test auth-9.$tn $sql {1 {access to t2.x is prohibited}}
+}
+do_execsql_test auth-9.19 {
+  SELECT y1 FROM v9;
+} {}
+set ::authres SQLITE_IGNORE
+do_execsql_test auth-9.20 {
+  SELECT count(*) FROM (SELECT 99 AS x) JOIN t2 USING(x);
+} {0}
+
+#-------------------------------------------------------------------------
+# Bug 2026-12-28T10:51:51Z sqlite.org/bugs/forumpost/2026-12-28T10:51:51Z
+# A subquery that the authorizer ignores with SQLITE_IGNORE behaves as a
+# SELECT that returns no rows.
+#
+db auth {}
+do_execsql_test auth-10.0 {
+  CREATE TABLE t10(a,b,c);
+  INSERT INTO t10 VALUES(7,8,9);
+  CREATE TABLE u10(x);
+  INSERT INTO u10 VALUES(1),(3);
+  CREATE VIEW v10 AS SELECT x FROM u10;
+  CREATE VIEW v10ua AS SELECT x FROM u10 UNION ALL SELECT x+10 FROM u10;
+}
+proc auth10 {code args} {
+  if {$code=="SQLITE_SELECT"} {
+    incr ::nselect
+    if {$::nselect==$::nignore} {return SQLITE_IGNORE}
+  }
+  return SQLITE_OK
+}
+db auth auth10
+
+# SQLITE_IGNORE on a SELECT is treated as SQLITE_DENY.  The statement
+# fails and changes nothing.
+#
+foreach {tn n sql} {
+  1 1 {UPDATE t10 SET b=(SELECT x FROM u10)||'z'}
+  2 1 {UPDATE t10 SET b=EXISTS(SELECT x FROM u10)}
+  3 1 {UPDATE t10 SET b=(a IN (SELECT x FROM u10))}
+  4 1 {UPDATE t10 SET b=(a NOT IN (SELECT x FROM u10))}
+  5 1 {UPDATE t10 SET (b,c)=(SELECT x,x FROM u10)}
+  6 1 {INSERT INTO t10 SELECT x,x,x FROM u10}
+  7 1 {INSERT INTO t10 SELECT * FROM t10}
+} {
+  db auth {}
+  execsql {DELETE FROM t10; INSERT INTO t10 VALUES(7,8,9)}
+  db auth auth10
+  set ::nselect 0
+  set ::nignore $n
+  do_test auth-10.$tn {
+    set r [catch {execsql $sql}]
+    db auth {}
+    lappend r [execsql {SELECT * FROM t10}]
+    db auth auth10
+    set r
+  } {1 {7 8 9}}
+}
+foreach {tn n sql res} {
+  11 2 {SELECT 1, (SELECT x FROM u10)} {1 {not authorized}}
+  12 2 {SELECT 1, EXISTS(SELECT 1 FROM u10)} {1 {not authorized}}
+  13 2 {SELECT a FROM t10 WHERE a NOT IN (SELECT x FROM u10)}
+       {1 {not authorized}}
+  14 2 {WITH c AS MATERIALIZED (SELECT x FROM u10) SELECT * FROM c, c AS d}
+       {1 {not authorized}}
+  15 2 {SELECT x FROM u10 UNION SELECT a FROM t10} {1 {not authorized}}
+  16 2 {SELECT (a,b)=(SELECT x,x FROM u10) FROM t10} {1 {not authorized}}
+  17 1 {SELECT * FROM t10} {1 {not authorized}}
+  18 2 {SELECT * FROM (SELECT x FROM u10)} {1 {not authorized}}
+  19 2 {WITH c AS (SELECT x FROM u10) SELECT * FROM c} {1 {not authorized}}
+  20 2 {SELECT a FROM t10 WHERE EXISTS(SELECT 1 FROM u10 WHERE x<a)}
+       {1 {not authorized}}
+  21 2 {SELECT * FROM v10} {1 {not authorized}}
+  22 1 {SELECT x FROM u10 UNION ALL SELECT a FROM t10} {1 {not authorized}}
+  23 2 {SELECT x FROM u10 UNION ALL SELECT a FROM t10} {1 {not authorized}}
+  24 3 {SELECT x FROM u10 UNION ALL SELECT a FROM t10} {1 {not authorized}}
+} {
+  db cache flush
+  set ::nselect 0
+  set ::nignore $n
+  do_catchsql_test auth-10.$tn $sql $res
+}
+
+# The count-of-view optimization does not hide a view from the
+# authorizer.
+#
+proc auth10v {code a1 a2 a3 a4 args} {
+  if {$code=="SQLITE_SELECT" && $a4=="v10ua"} {return $::auth10v}
+  return SQLITE_OK
+}
+db auth auth10v
+foreach {tn rc res} {
+  1 SQLITE_OK     {0 4}
+  2 SQLITE_DENY   {1 {not authorized}}
+  3 SQLITE_IGNORE {1 {not authorized}}
+} {
+  set ::auth10v $rc
+  db cache flush
+  do_catchsql_test auth-10.30.$tn {SELECT count(*) FROM v10ua} $res
+}
+
+# An authorizer that allows the view does not disable the optimization.
+#
+set ::auth10v SQLITE_OK
+db cache flush
+do_test auth-10.30.4 {
+  string match {*SCALAR SUBQUERY*} \
+     [db eval {EXPLAIN QUERY PLAN SELECT count(*) FROM v10ua}]
+} 1
+db auth {}
 
 rename proc {}
 rename proc_real proc

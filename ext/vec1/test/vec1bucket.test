@@ -192,31 +192,64 @@ do_execsql_test 3.3 {
 } [list [expr {$nVec/2}] ok]
 
 #-------------------------------------------------------------------------
+# For a cosine-distance IVF model, the 'distance' column diagnostic must
+# report the bucket the row is actually stored in. The stored row is
+# normalized before bucket selection, so the diagnostic must normalize too.
+# Centroids are overwritten with c0=(1,0) and c1=(0,0.1). Normalized
+# [0.01,0] is closest to c0, while the raw vector is closest to c1.
+#
+do_execsql_test 4.0 {
+  CREATE VIRTUAL TABLE v4 USING vec1(x);
+  WITH training(x) AS (
+    VALUES
+      (vec1_from_json('[1,0]')),  (vec1_from_json('[0,1]')),
+      (vec1_from_json('[-1,0]')), (vec1_from_json('[0,-1]')),
+      (vec1_from_json('[1,1]')),  (vec1_from_json('[-1,1]')),
+      (vec1_from_json('[1,-1]')), (vec1_from_json('[-1,-1]'))
+  ), model(m) AS (
+    SELECT vec1_train(x, '{nbucket:2,codesize:0,distance:"cos",nthread:1}')
+      FROM training
+  ), controlled(m) AS (
+    SELECT CAST(substr(m,1,24) ||
+                x'0000803F0000000000000000CDCCCC3D' AS BLOB)
+      FROM model
+  )
+  INSERT INTO v4(cmd,arg) SELECT 'rebuild',m FROM controlled;
+  INSERT INTO v4(rowid,x) VALUES(1,vec1_from_json('[0.01,0]'));
+}
+
+do_execsql_test 4.1 {
+  SELECT json_extract(distance,'$.bucket'), 
+         (SELECT vector FROM v4_base WHERE id=1)
+  FROM v4 WHERE rowid=1;
+} {0 0}
+
+#-------------------------------------------------------------------------
 # Verify vec1DistanceStats (SELECT distance FROM v) reports the transformed
 # bucket and coarse_error for cosine and OPQ models, matching the actual
 # bucket stored in %_base / %_idx.
 #
-do_test 4.0 {
+do_test 5.0 {
   db eval {
-    CREATE VIRTUAL TABLE v4 USING vec1(v);
+    CREATE VIRTUAL TABLE v4_cos USING vec1(v);
     WITH s(i) AS (
       VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<600
     )
-    INSERT INTO v4(rowid, v)
+    INSERT INTO v4_cos(rowid, v)
       SELECT i, random_vector(16, CASE WHEN i%2=0 THEN 100.0 ELSE 0.01 END)
       FROM s;
-    INSERT INTO v4(cmd, arg) VALUES('rebuild', (
-      SELECT vec1_train(v, '{nbucket:8, distance:"cos"}') FROM v4
+    INSERT INTO v4_cos(cmd, arg) VALUES('rebuild', (
+      SELECT vec1_train(v, '{nbucket:8, distance:"cos"}') FROM v4_cos
     ));
   }
-  model2tbl v4_centroids v4
+  model2tbl v4_cos_centroids v4_cos
 
   set nMismatch 0
   set nErrBad 0
   db eval {
-    SELECT v4.rowid AS rid, v4.v AS vec, v4.distance AS dist,
-           v4_base.vector AS actual_bucket
-    FROM v4 JOIN v4_base ON v4.rowid = v4_base.id
+    SELECT v4_cos.rowid AS rid, v4_cos.v AS vec, v4_cos.distance AS dist,
+           v4_cos_base.vector AS actual_bucket
+    FROM v4_cos JOIN v4_cos_base ON v4_cos.rowid = v4_cos_base.id
   } {
     set rep_bucket [db one {SELECT json_extract($dist, '$.bucket')}]
     set rep_err    [db one {SELECT json_extract($dist, '$.coarse_error')}]
@@ -228,22 +261,21 @@ do_test 4.0 {
     foreach x $vals { set norm2 [expr {$norm2 + $x*$x}] }
     set norm [expr {sqrt($norm2)}]
     set nvals [lmap x $vals {expr {$x / $norm}}]
-    set cent [db one {SELECT coarse FROM v4_centroids WHERE ibucket=$actual_bucket}]
+    set cent [db one {SELECT coarse FROM v4_cos_centroids WHERE ibucket=$actual_bucket}]
     binary scan $cent f* cvals
     set d2 0.0
     foreach a $nvals b $cvals { set d2 [expr {$d2 + ($a-$b)*($a-$b)}] }
-    set exp_err [expr {sqrt($d2)}]
-    if {abs($rep_err - $exp_err) > 1e-4} {
+    if {abs($rep_err - $d2) > 1e-4} {
       incr nErrBad
     }
   }
   list $nMismatch $nErrBad
 } {0 0}
 
-do_test 4.1 {
+do_test 5.1 {
   set T_opq [db one {
     SELECT vec1_train(v, '{nbucket:8, codesize:8, opq:true, distance:"cos"}')
-    FROM v4
+    FROM v4_cos
   }]
   db eval {
     CREATE VIRTUAL TABLE v5 USING vec1(v);
@@ -267,10 +299,10 @@ do_test 4.1 {
   set nMismatch
 } 0
 
-do_test 4.2 {
+do_test 5.2 {
   set T_opq_l2 [db one {
     SELECT vec1_train(v, '{nbucket:8, codesize:8, opq:true}')
-    FROM v4
+    FROM v4_cos
   }]
   db eval {
     CREATE VIRTUAL TABLE v6 USING vec1(v);
@@ -292,5 +324,4 @@ do_test 4.2 {
   }
   set nMismatch
 } 0
-
 finish_test

@@ -233,7 +233,7 @@ void sqlite3AlterRenameTable(
 
   /* figure out how many UTF-8 characters are in zName */
   zTabName = pTab->zName;
-  nTabName = sqlite3Utf8CharLen(zTabName, -1);
+  nTabName = sqlite3Utf8CharLen(zTabName);
 
   /* Rewrite all CREATE TABLE, INDEX, TRIGGER or VIEW statements in
   ** the schema to use the new table name, and update the tbl_name and
@@ -1169,8 +1169,12 @@ static void renameColumnJoinCheck(
     }
     if( k>=pUsing->nId ) continue;
     for(j=0; j<i; j++){
+      /* A table with no columns comes from a CTE that failed to resolve,
+      ** such as a CTE that refers to itself. */
       pLeft = pSrc->a[j].pSTab;
-      if( pLeft && sqlite3ColumnIndex(pLeft, zOld)>=0 ) break;
+      if( pLeft && pLeft->nCol>0 && sqlite3ColumnIndex(pLeft, zOld)>=0 ){
+        break;
+      }
     }
     if( pItem->pSTab==pCtx->pTab || pLeft==pCtx->pTab ){
       int isNat = pItem->fg.isSynthUsing;
@@ -2356,7 +2360,6 @@ static void renameTableTest(
     u64 flags = db->flags;
     if( bNoDQS ) db->flags &= ~(SQLITE_DqsDML|SQLITE_DqsDDL);
     rc = renameParseSql(&sParse, zDb, db, zInput, bTemp);
-    db->flags = flags;
     if( rc==SQLITE_OK ){
       if( isLegacy==0 && sParse.pNewTable && IsView(sParse.pNewTable) ){
         NameContext sNC;
@@ -2380,6 +2383,7 @@ static void renameTableTest(
         }
       }
     }
+    db->flags = flags;
 
     if( rc!=SQLITE_OK && zWhen && !sqlite3WritableSchema(db) ){
       /* Output case A */
@@ -3070,7 +3074,8 @@ static int alterFindCol(Parse *pParse, Table *pTab, Token *pCol, int *piCol){
     const char *zDb = db->aDb[sqlite3SchemaToIndex(db, pTab->pSchema)].zDbSName;
     const char *zCol = pTab->aCol[iCol].zCnName;
     if( sqlite3AuthCheck(pParse, SQLITE_ALTER_TABLE, zDb, pTab->zName, zCol) ){
-      pTab = 0;
+      iCol = -1;
+      rc = SQLITE_AUTH;
     }
   }
 #endif
@@ -3391,10 +3396,8 @@ static void checkTypeFunc(
   sqlite3_stmt *pStmt = 0;
   char *zSql;
   int rc;
-
 #ifndef SQLITE_OMIT_AUTHORIZATION
   sqlite3_xauth xAuth = db->xAuth;
-  db->xAuth = 0;
 #endif
 
   (void)NotUsed;
@@ -3406,6 +3409,9 @@ static void checkTypeFunc(
     sqlite3_result_error_nomem(ctx);
     return;
   }
+#ifndef SQLITE_OMIT_AUTHORIZATION
+  db->xAuth = 0;
+#endif
   rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
   sqlite3DbFree(db, zSql);
   if( rc==SQLITE_OK ){

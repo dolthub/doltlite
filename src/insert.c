@@ -518,7 +518,7 @@ static int autoIncBegin(
      || NEVER(IsVirtual(pSeqTab))
      || pSeqTab->nCol!=2
     ){
-      pParse->nErr++;
+      sqlite3ParseErrorIncr(pParse);
       pParse->rc = SQLITE_CORRUPT_SEQUENCE;
       return 0;
     }
@@ -724,10 +724,13 @@ void sqlite3MultiValuesEnd(Parse *pParse, Select *pVal){
 /*
 ** Return true if all expressions in the expression-list passed as the
 ** only argument are both constant and have no affinity.
+**
+** Names have not been resolved yet, so treat an IS or IS NOT operator
+** as not constant, in case "true" or "false" is really a column name.
 */
 static int exprListIsNoAffinity(Parse *pParse, ExprList *pRow){
   int ii;
-  if( sqlite3ExprListIsConstant(pParse, pRow, 0)==0 ) return 0;
+  if( sqlite3ExprListIsConstant(pParse, pRow)==0 ) return 0;
   for(ii=0; ii<pRow->nExpr; ii++){
     Expr *pExpr = pRow->a[ii].pExpr;
     assert( pExpr->op!=TK_RAISE );
@@ -813,7 +816,7 @@ Select *sqlite3MultiValues(Parse *pParse, Select *pLeft, ExprList *pRow){
 
   if( pParse->bHasWith                   /* condition (a) above */
    || pParse->db->init.busy              /* condition (b) above */
-   || sqlite3ExprListIsConstant(pParse, pRow, 1)==0   /* condition (c) above */
+   || sqlite3ExprListIsConstant(pParse, pRow)==0      /* condition (c) above */
    || (pLeft->pSrc->nSrc==0 &&
        exprListIsNoAffinity(pParse,pLeft->pEList)==0) /* condition (d) above */
    || exprListHasCollate(pRow)                        /* condition (e) above */
@@ -1367,19 +1370,25 @@ void sqlite3Insert(
   */
   if( pColumn==0 && nColumn>0 ){
     ipkColumn = pTab->iPKey;
-#ifndef SQLITE_OMIT_GENERATED_COLUMNS
-    if( ipkColumn>=0 && (pTab->tabFlags & TF_HasGenerated)!=0 ){
+    if( ipkColumn>=0 && (pTab->tabFlags & (TF_HasGenerated|TF_HasHidden))!=0 ){
       testcase( pTab->tabFlags & TF_HasVirtual );
       testcase( pTab->tabFlags & TF_HasStored );
+#ifdef SQLITE_ENABLE_HIDDEN_COLUMNS
+      testcase( pTab->tabFlags & TF_HasHidden );
+#endif
       for(i=ipkColumn-1; i>=0; i--){
-        if( pTab->aCol[i].colFlags & COLFLAG_GENERATED ){
+        if( pTab->aCol[i].colFlags & COLFLAG_NOINSERT ){
           testcase( pTab->aCol[i].colFlags & COLFLAG_VIRTUAL );
           testcase( pTab->aCol[i].colFlags & COLFLAG_STORED );
+#ifdef SQLITE_ENABLE_HIDDEN_COLUMNS
+          testcase( pTab->aCol[i].colFlags & COLFLAG_HIDDEN );
+#else
+          assert( (pTab->aCol[i].colFlags & COLFLAG_HIDDEN)==0 );
+#endif
           ipkColumn--;
         }
       }
     }
-#endif
 
     /* Make sure the number of columns in the source data matches the number
     ** of columns to be inserted into the table.
@@ -1643,6 +1652,14 @@ void sqlite3Insert(
         pTab, regCols-pTab->nCol-1, onError, endOfLoop);
 
     sqlite3ReleaseTempRange(pParse, regCols, pTab->nCol+1);
+
+    /* RETURNING on a view reads the original registers.  Apply the view
+    ** column affinities to them, as is done for a table, so that every
+    ** RETURNING expression sees the same value.  The INSTEAD OF trigger
+    ** has already run and still sees the unconverted values. */
+    if( isView && pParse->bReturning ){
+      sqlite3TableAffinity(v, pTab, regRowid+1);
+    }
   }
 
   if( !isView ){
@@ -1718,6 +1735,11 @@ void sqlite3Insert(
       sqlite3VdbeAddOp4(v, OP_VUpdate, 1, pTab->nCol+2, regIns, pVTab, P4_VTAB);
       sqlite3VdbeChangeP5(v, onError==OE_Default ? OE_Abort : onError);
       sqlite3MayAbort(pParse);
+      if( pTrigger ){
+        /* The only trigger possible here is RETURNING.  Give it the
+        ** column values with table affinity applied. */
+        sqlite3TableAffinity(v, pTab, regData);
+      }
     }else
 #endif
     {
@@ -2888,7 +2910,11 @@ void sqlite3GenerateConstraintChecks(
     }
     if( regTrigCnt ){
       int addrBypass;  /* Jump destination to bypass recheck logic */
+      int addrCkEnd;   /* First opcode after the conflict check code */
+      int lblConflict; /* The copied check jumps here on a conflict */
 
+      addrCkEnd = addrConflictCk + nConflictCk;
+      lblConflict = sqlite3VdbeMakeLabel(pParse);
       sqlite3VdbeAddOp2(v, OP_AddImm, regTrigCnt, 1); /* incr trigger cnt */
       addrBypass = sqlite3VdbeAddOp0(v, OP_Goto);  /* Bypass recheck */
       VdbeComment((v, "bypass recheck"));
@@ -2906,7 +2932,8 @@ void sqlite3GenerateConstraintChecks(
       }
       /* Copy the constraint check code from above, except change
       ** the constraint-ok jump destination to be the address of
-      ** the next retest block */
+      ** the next retest block.  A jump to the end of the check code
+      ** means a conflict, so point it at the abort below. */
       while( nConflictCk>0 ){
         VdbeOp x;    /* Conflict check opcode to copy */
         /* The sqlite3VdbeAddOp4() call might reallocate the opcode array.
@@ -2917,19 +2944,22 @@ void sqlite3GenerateConstraintChecks(
           int p2;      /* New P2 value for copied conflict check opcode */
           const char *zP4;
           if( sqlite3OpcodeProperty[x.opcode]&OPFLG_JUMP ){
-            p2 = lblRecheckOk;
+            p2 = x.p2==addrCkEnd ? lblConflict : lblRecheckOk;
           }else{
             p2 = x.p2;
           }
           zP4 = x.p4type==P4_INT32 ? SQLITE_INT_TO_PTR(x.p4.i) : x.p4.z;
           sqlite3VdbeAddOp4(v, x.opcode, x.p1, p2, x.p3, zP4, x.p4type);
           sqlite3VdbeChangeP5(v, x.p5);
-          VdbeCoverageIf(v, p2!=x.p2);
+          VdbeCoverageIf(v, p2==x.p2);
+          VdbeCoverageIf(v, p2==lblConflict);
+          VdbeCoverageIf(v, p2==lblRecheckOk);
         }
         nConflictCk--;
         addrConflictCk++;
       }
       /* If the retest fails, issue an abort */
+      sqlite3VdbeResolveLabel(v, lblConflict);
       sqlite3UniqueConstraint(pParse, OE_Abort, pIdx);
 
       sqlite3VdbeJumpHere(v, addrBypass); /* Terminate the recheck bypass */
@@ -3288,7 +3318,10 @@ int sqlite3_xferopt_count;
 ** for index pDest in an insert transfer optimization.  The rules
 ** for a compatible index:
 **
-**    *   The index is over the same set of columns
+**    *   The index is over the same set of columns, in the same order,
+**        including the columns that follow the key (the PRIMARY KEY
+**        columns of a WITHOUT ROWID table or the other columns of its
+**        PRIMARY KEY index), since those determine the record layout
 **    *   The same DESC and ASC markings occurs on all columns
 **    *   The same onError processing (OE_Abort, OE_Ignore, etc)
 **    *   The same collating sequence on each column
@@ -3304,7 +3337,10 @@ static int xferCompatibleIndex(Index *pDest, Index *pSrc){
   if( pDest->onError!=pSrc->onError ){
     return 0;   /* Different conflict resolution strategies */
   }
-  for(i=0; i<pSrc->nKeyCol; i++){
+  if( IsPrimaryKeyIndex(pDest)!=IsPrimaryKeyIndex(pSrc) ){
+    return 0;
+  }
+  for(i=0; i<pSrc->nColumn; i++){
     if( pSrc->aiColumn[i]!=pDest->aiColumn[i] ){
       return 0;   /* Different columns indexed */
     }
@@ -3627,7 +3663,11 @@ static int xferOptimization(
     return 0;  /* xfer opt does not play well with PRAGMA count_changes */
   }
 #ifndef SQLITE_OMIT_AUTHORIZATION
-  if( db->xAuth ){
+  /* Verify that the source table may be read.  Skip this for VACUUM,
+  ** which copies the content of every table unchanged, and which would
+  ** otherwise fall back to a copy that sets IGNOREd columns to NULL.
+  */
+  if( db->xAuth && (db->mDbFlags & DBFLAG_Vacuum)==0 ){
     int iDb = sqlite3SchemaToIndex(db, pSrc->pSchema);
     if( sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0) ) return 0;
     for(i=0; i<pSrc->nCol; i++){

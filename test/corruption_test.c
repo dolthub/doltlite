@@ -2754,7 +2754,7 @@ static void test_explicit_txn_deferred_verify(void){
   rc = sqlite3_exec(db, "DELETE FROM t WHERE id > 0;", 0, 0, 0);
   check("dv_corr_same_rc", rc==SQLITE_CORRUPT_INDEX || (rc&0xff)==SQLITE_CORRUPT);
   check("dv_corr_same_extrc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
-  check("dv_corr_same_rb", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+  check("dv_corr_same_rb", sqlite3_get_autocommit(db)==1);
   sqlite3_close(db);
   db = 0;
 
@@ -2767,7 +2767,7 @@ static void test_explicit_txn_deferred_verify(void){
   rc = sqlite3_exec(db, "DELETE FROM t WHERE id > 0;", 0, 0, 0);
   check("dv_corr_disk_rc", rc==SQLITE_CORRUPT_INDEX || (rc&0xff)==SQLITE_CORRUPT);
   check("dv_corr_disk_extrc", sqlite3_extended_errcode(db)==SQLITE_CORRUPT_INDEX);
-  check("dv_corr_disk_rb", dlExecSql(db, "ROLLBACK;")==SQLITE_OK);
+  check("dv_corr_disk_rb", sqlite3_get_autocommit(db)==1);
   sqlite3_close(db);
   db = 0;
   dlTestRemoveDb(path);

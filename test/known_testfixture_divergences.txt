@@ -5052,6 +5052,8 @@ filefmt filefmt-2.2.2 class=intentional  # SQLite page-header/format bytes; CTLD
 # catalog (name) order and print canonical CREATE text; the prompt is
 # "doltlite> " (SQLITE_PS1 override).
 shellB shellB-shell-prompt.clitest class=intentional  # doltlite prompt template
+shellB shellB-vacuum01.clitest class=intentional  # doltlite VACUUM compacts the chunk store rather than replaying sqlite_schema under fault-sim 601
+shell5 shell5-10.1 class=intentional  # MVCC snapshot isolation: open read transaction on another connection does not block .import commit
 
 bind bind-1.8 class=intentional  # shared rowid allocation does not restart after DELETE
 bind bind-1.9 class=intentional  # shared rowid allocation does not restart after DELETE
@@ -5298,3 +5300,32 @@ doltlite_cli_sql clisql-misc004-2100 class=unsupported issue=1837  # shared-cach
 doltlite_cli_sql clisql-misc004-2110 class=unsupported issue=1837  # shared-cache table locks
 doltlite_cli_sql clisql-misc005-130 class=intentional  # the hostile virtual sqlite_stat1 is never queried, so the statement succeeds instead of raising the expected error
 doltlite_cli_sql clisql-misc005-220 class=intentional  # sqlite_stat1 is a reserved name in an attached database, so the hostile schema never forms
+doltlite_cli_sql clisql-dump-220 class=intentional issue=1852  # canonical adoption: .dump emits shadow tables in catalog (name) order
+doltlite_cli_sql clisql-misc001-415 class=unsupported issue=947  # .recover uses sqlite_dbpage raw page access; chunk store has no SQLite pages
+doltlite_cli_sql clisql-misc001-416 class=unsupported issue=947  # .recover uses sqlite_dbpage raw page access; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-100 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-200 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-300 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-310 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-400 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-500 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-800 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-900 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-1000 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-btree01-1100 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-misc005-1300 class=intentional  # schema reload reconnects fts5 content table and reports the more specific 'recursively defined fts5 content table' error
+doltlite_cli_sql clisql-misc005-2300 class=intentional  # .open --new initializes a chunk-store manifest header, so the target path is non-empty when VACUUM temp INTO runs
+doltlite_cli_sql clisql-misc005-2310 class=intentional  # .open --new initializes a chunk-store manifest header, so the target path is non-empty when VACUUM temp INTO runs
+doltlite_cli_sql clisql-misc005-2320 class=intentional  # .open --new initializes a chunk-store manifest header, so the target path is non-empty when VACUUM temp INTO runs
+doltlite_cli_sql clisql-misc005-2600 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc005-2620 class=unsupported issue=2508  # dbstat requires SQLite page layout
+doltlite_cli_sql clisql-misc007-810 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-misc007-820 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-misc007-1000 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-misc007-1310 class=intentional  # doltlite VACUUM compacts the chunk store rather than rewriting a writable_schema-corrupted schema table
+doltlite_cli_sql clisql-misc007-1400 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-misc007-1410 class=unsupported issue=947  # sqlite_dbpage raw page corruption; chunk store has no SQLite pages
+doltlite_cli_sql clisql-misc007-1700 class=intentional  # locked to UTF-8: PRAGMA encoding='UTF-16le' is a no-op
+doltlite_cli_sql clisql-misc007-1710 class=intentional  # locked to UTF-8: PRAGMA encoding='UTF-16le' is a no-op
+doltlite_cli_sql clisql-misc007-3000 class=intentional  # schema commit reloads sqlite_schema and rejects the pre-existing trigger on newly-shadowed f5_stat
+vtabrecurse vtabrecurse-7.4 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema rollback

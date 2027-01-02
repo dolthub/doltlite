@@ -676,9 +676,11 @@ void sqlite3WindowUpdate(
     pWin->eEnd = p->eEnd;
     pWin->eFrmType = p->eFrmType;
     pWin->eExclude = p->eExclude;
-  }else{
-    sqlite3WindowChain(pParse, pWin, pList);
+    pWin->zBase = sqlite3DbStrDup(pParse->db, p->zBase);
   }
+
+  if( sqlite3WindowChain(pParse, pWin, pList) ) return;
+
   if( (pWin->eFrmType==TK_RANGE)
    && (pWin->pStart || pWin->pEnd)
    && (pWin->pOrderBy==0 || pWin->pOrderBy->nExpr!=1)
@@ -744,6 +746,37 @@ struct WindowRewrite {
 };
 
 /*
+** Return the index of the column of the sub-select expression list
+** p->pSub that holds the value of expression pExpr, appending a new
+** column if required. Or, if bSubtype is true, of the column that holds 
+** the subtype of pExpr. Return -1 if an OOM occurs.
+*/
+static int windowSubColumn(
+  Parse *pParse,
+  struct WindowRewrite *p,
+  Expr *pExpr,
+  int bSubtype
+){
+  Expr *pDup;
+  if( p->pSub ){
+    int i;
+    for(i=0; i<p->pSub->nExpr; i++){
+      Expr *pE = p->pSub->a[i].pExpr;
+      if( bSubtype ){
+        if( pE->op!=TK_SUBTYPE ) continue;
+        pE = pE->pLeft;
+      }
+      if( 0==sqlite3ExprCompare(0, pE, pExpr, -1) ) return i;
+    }
+  }
+  pDup = sqlite3ExprDup(pParse->db, pExpr, 0);
+  if( pDup && pDup->op==TK_AGG_FUNCTION ) pDup->op = TK_FUNCTION;
+  if( bSubtype ) pDup = sqlite3PExpr(pParse, TK_SUBTYPE, pDup, 0);
+  p->pSub = sqlite3ExprListAppend(pParse, p->pSub, pDup);
+  return p->pSub ? p->pSub->nExpr-1 : -1;
+}
+
+/*
 ** Callback function used by selectWindowRewriteEList(). If necessary,
 ** this function appends to the output expression-list and updates
 ** expression (*ppExpr) in place.
@@ -796,40 +829,62 @@ static int selectWindowRewriteExprCb(Walker *pWalker, Expr *pExpr){
     case TK_IF_NULL_ROW:
     case TK_AGG_FUNCTION:
     case TK_COLUMN: {
-      int iCol = -1;
-      if( pParse->db->mallocFailed ) return WRC_Abort;
-      if( p->pSub ){
-        int i;
-        for(i=0; i<p->pSub->nExpr; i++){
-          if( 0==sqlite3ExprCompare(0, p->pSub->a[i].pExpr, pExpr, -1) ){
-            iCol = i;
-            break;
-          }
-        }
+      sqlite3 *db = pParse->db;
+      int iCol;
+      int iSubCol = -1;
+      int bSubtype;
+      if( db->mallocFailed ) return WRC_Abort;
+
+      /* If pExpr is an argument to a function that uses subtypes, and
+      ** pExpr may itself return a value with a subtype, then the subtype
+      ** must be carried through the sub-select and the ephemeral table
+      ** used to buffer its rows, as records do not store subtypes.
+      ** Do this by adding a second column to the sub-select that
+      ** returns the subtype of pExpr as an integer, and having the outer
+      ** query restore it using a TK_SUBTYPE node.
+      ** Bug sqlite.org/bugs/forumpost/afc4ab67b1. */
+      bSubtype = ExprHasProperty(pExpr, EP_SubtArg)
+              && sqlite3ExprCanReturnSubtype(pParse, pExpr);
+
+      iCol = windowSubColumn(pParse, p, pExpr, 0);
+      if( bSubtype && !db->mallocFailed ){
+        iSubCol = windowSubColumn(pParse, p, pExpr, 1);
       }
-      if( iCol<0 ){
-        Expr *pDup = sqlite3ExprDup(pParse->db, pExpr, 0);
-        if( pDup && pDup->op==TK_AGG_FUNCTION ) pDup->op = TK_FUNCTION;
-        p->pSub = sqlite3ExprListAppend(pParse, p->pSub, pDup);
-      }
-      if( p->pSub ){
+      if( db->mallocFailed ) return WRC_Abort;
+      /*     v----- ALWAYS() due to the mallocFailed check on previous line */
+      if( ALWAYS(p->pSub) ){
         int f = pExpr->flags & (EP_Collate|EP_OuterON|EP_InnerON);
         int iJoin = pExpr->w.iJoin;
 
         assert( ExprHasProperty(pExpr, EP_Static)==0 );
         ExprSetProperty(pExpr, EP_Static);
-        sqlite3ExprDelete(pParse->db, pExpr);
+        sqlite3ExprDelete(db, pExpr);
         ExprClearProperty(pExpr, EP_Static);
         memset(pExpr, 0, sizeof(Expr));
 
         pExpr->op = TK_COLUMN;
-        pExpr->iColumn = (iCol<0 ? p->pSub->nExpr-1: iCol);
+        pExpr->iColumn = iCol;
         pExpr->iTable = p->pWin->iEphCsr;
         pExpr->y.pTab = p->pTab;
         pExpr->flags = f;
         if( (f & (EP_OuterON|EP_InnerON)) ) pExpr->w.iJoin = iJoin;
+
+        if( bSubtype ){
+          /* Transform pExpr to TK_SUBTYPE(<value>, <subtype>) */
+          Expr *pVal = sqlite3ExprDup(db, pExpr, 0);
+          Expr *pSubtype = sqlite3ExprDup(db, pExpr, 0);
+          Expr *pNew;
+          if( pSubtype ) pSubtype->iColumn = iSubCol;
+          pNew = sqlite3PExpr(pParse, TK_SUBTYPE, pVal, pSubtype);
+          if( pNew==0 ) return WRC_Abort;
+          memcpy(pExpr, pNew, sizeof(Expr));
+          sqlite3DbFree(db, pNew);
+          pExpr->flags |= f;
+          assert( (f & (EP_OuterON|EP_InnerON))==0 );
+          return WRC_Prune;
+        }
       }
-      if( pParse->db->mallocFailed ) return WRC_Abort;
+      assert( db->mallocFailed==0 ); /* Due to prior mallocFailed check above */
       break;
     }
 
@@ -899,6 +954,20 @@ static void selectWindowRewriteEList(
 }
 
 /*
+** If pExpr, ignoring any COLLATE and likely() operators, is an integer
+** constant, change it into a NULL.
+*/
+static void windowIntToNull(Expr *pExpr){
+  int iDummy;
+  Expr *pSub = sqlite3ExprSkipCollateAndLikely(pExpr);
+  if( sqlite3ExprIsInteger(pSub, &iDummy, 0, 0) ){
+    pSub->op = TK_NULL;
+    pSub->flags &= ~(EP_IntValue|EP_IsTrue|EP_IsFalse);
+    pSub->u.zToken = 0;
+  }
+}
+
+/*
 ** Append a copy of each expression in expression-list pAppend to
 ** expression list pList. Return a pointer to the result list.
 */
@@ -918,16 +987,7 @@ static ExprList *exprListAppendList(
         sqlite3ExprDelete(db, pDup);
         break;
       }
-      if( bIntToNull ){
-        int iDummy;
-        Expr *pSub;
-        pSub = sqlite3ExprSkipCollateAndLikely(pDup);
-        if( sqlite3ExprIsInteger(pSub, &iDummy, 0, 0) ){
-          pSub->op = TK_NULL;
-          pSub->flags &= ~(EP_IntValue|EP_IsTrue|EP_IsFalse);
-          pSub->u.zToken = 0;
-        }
-      }
+      if( bIntToNull ) windowIntToNull(pDup);
       pList = sqlite3ExprListAppend(pParse, pList, pDup);
       if( pList ) pList->a[nInit+i].fg.sortFlags = pAppend->a[i].fg.sortFlags;
     }
@@ -1011,6 +1071,16 @@ int sqlite3WindowRewrite(Parse *pParse, Select *p){
       w.xSelectCallback2 = sqlite3WalkerDepthDecrease;
       w.walkerDepth = 0;
       sqlite3WalkExprList(&w, p->pOrderBy);
+    }
+
+    /* Change integer constants in the GROUP BY clause into NULLs, so that
+    ** they are not taken as column numbers when the GROUP BY is moved into
+    ** the sub-select.  */
+    if( pGroupBy ){
+      int i;
+      for(i=0; i<pGroupBy->nExpr; i++){
+        windowIntToNull(pGroupBy->a[i].pExpr);
+      }
     }
 
     p->pSrc = 0;
@@ -1287,41 +1357,65 @@ Window *sqlite3WindowAssemble(
 }
 
 /*
-** Window *pWin has just been created from a WINDOW clause. Token pBase
-** is the base window. Earlier windows from the same WINDOW clause are
-** stored in the linked list starting at pWin->pNextWin. This function
-** either updates *pWin according to the base specification, or else
-** leaves an error in pParse.
+** Window pWin is to be used as the OVER() clause for some windowing 
+** function in the current query. Windows from the WINDOW clause of the
+** same query are stored in linked list pList. This function updates
+** according to any chained window specifications and return SQLITE_OK, or 
+** else leaves an error in pParse and returns SQLITE_ERROR.
 */
-void sqlite3WindowChain(Parse *pParse, Window *pWin, Window *pList){
-  if( pWin->zBase ){
+int sqlite3WindowChain(Parse *pParse, Window *pWin, Window *pList){
+  Window *p = pList;
+
+  /* Count the number of windows in the SELECT statement. If we follow a
+  ** chain longer than this, then it must be recursive - an error. */
+  int nMax = 1;
+  while( p ){
+    nMax++;
+    p = p->pNextWin;
+  }
+
+  while( pWin->zBase ){
+    int n = 0;
     sqlite3 *db = pParse->db;
-    Window *pExist = windowFind(pParse, pList, pWin->zBase);
-    if( pExist ){
+    p = pWin;
+    while( p->zBase ){
       const char *zErr = 0;
+      Window *pExist = windowFind(pParse, pList, p->zBase);
+      if( pExist==0 ) return SQLITE_ERROR;
+      if( pExist->zBase ){
+        p = pExist;
+        if( (++n)>nMax ){
+          sqlite3ErrorMsg(pParse, "recursive window chain");
+          return SQLITE_ERROR;
+        }
+        continue;
+      }
+
       /* Check for errors */
-      if( pWin->pPartition ){
+      if( p->pPartition ){
         zErr = "PARTITION clause";
-      }else if( pExist->pOrderBy && pWin->pOrderBy ){
+      }else if( pExist->pOrderBy && p->pOrderBy ){
         zErr = "ORDER BY clause";
       }else if( pExist->bImplicitFrame==0 ){
         zErr = "frame specification";
       }
       if( zErr ){
         sqlite3ErrorMsg(pParse,
-            "cannot override %s of window: %s", zErr, pWin->zBase
+            "cannot override %s of window: %s", zErr, p->zBase
         );
+        return SQLITE_ERROR;
       }else{
-        pWin->pPartition = sqlite3ExprListDup(db, pExist->pPartition, 0);
+        p->pPartition = sqlite3ExprListDup(db, pExist->pPartition, 0);
         if( pExist->pOrderBy ){
-          assert( pWin->pOrderBy==0 );
-          pWin->pOrderBy = sqlite3ExprListDup(db, pExist->pOrderBy, 0);
+          assert( p->pOrderBy==0 );
+          p->pOrderBy = sqlite3ExprListDup(db, pExist->pOrderBy, 0);
         }
-        sqlite3DbFree(db, pWin->zBase);
-        pWin->zBase = 0;
+        sqlite3DbFree(db, p->zBase);
+        p->zBase = 0;
       }
     }
   }
+  return SQLITE_OK;
 }
 
 /*
@@ -1687,6 +1781,7 @@ static void windowAggStep(
   Parse *pParse = p->pParse;
   Vdbe *v = sqlite3GetVdbe(pParse);
   Window *pWin;
+  int iSkip = bInverse ? p->regSkipInv : p->regSkipStep;
   for(pWin=pMWin; pWin; pWin=pWin->pNextWin){
     FuncDef *pFunc = pWin->pWFunc;
     int regArg;
@@ -1694,7 +1789,6 @@ static void windowAggStep(
     int i;
     int addrIf = 0;
     int addrSkip = 0;
-    int iSkip;
 
     assert( bInverse==0 || pWin->eStart!=TK_UNBOUNDED );
 
@@ -1773,10 +1867,10 @@ static void windowAggStep(
         sqlite3VdbeAddOp4(v, OP_CollSeq, 0,0,0, (const char*)pColl, P4_COLLSEQ);
       }
       sqlite3MayAbort(pParse);
-      iSkip = bInverse ? p->regSkipInv : p->regSkipStep;
       if( iSkip ){
-        /* Rows that are in no frame must not reach xStep or xInverse. */
-        addrSkip = sqlite3VdbeAddOp3(v, OP_IfPos, iSkip, 0, 1);
+        /* Rows that are in no frame must not reach xStep or xInverse.
+        ** The counter is decremented once per row, after the loop. */
+        addrSkip = sqlite3VdbeAddOp3(v, OP_IfPos, iSkip, 0, 0);
         VdbeCoverage(v);
       }
       sqlite3VdbeAddOp3(v, bInverse? OP_AggInverse : OP_AggStep,
@@ -1790,6 +1884,12 @@ static void windowAggStep(
     }
 
     if( addrIf ) sqlite3VdbeJumpHere(v, addrIf);
+  }
+  if( iSkip ){
+    /* Decrement the count of rows to skip, if it is still positive.
+    ** This happens for every row, whether or not it passes FILTER. */
+    sqlite3VdbeAddOp3(v, OP_IfPos, iSkip, sqlite3VdbeCurrentAddr(v)+1, 1);
+    VdbeCoverage(v);
   }
 }
 

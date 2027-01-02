@@ -480,6 +480,18 @@ void sqlite3OsDoltliteRequestDirSync(sqlite3_file*);
 #  define _XOPEN_SOURCE 600
 #endif
 
+/* If SQLITE_EXTRA_BOUNDS_CHECKING is defined, additional bounds checks
+** are inserted that help automated theorem provers prove that the code
+** is correct.  The code for these extra bounds checks cannot be 100% MC/DC
+** tested, since as far as anybody knows, the bounds are never violated.
+** The extra code exists purely to assist theorem provers.
+**
+** SQLITE_DEBUG implies SQLITE_EXTRA_BOUNDS_CHECKING
+*/
+#if defined(SQLITE_DEBUG) && !defined(SQLITE_EXTRA_BOUNDS_CHECKING)
+# define SQLITE_EXTRA_BOUNDS_CHECKING 1
+#endif
+
 /*
 ** NDEBUG and SQLITE_DEBUG are opposites.  It should always be true that
 ** defined(NDEBUG)==!defined(SQLITE_DEBUG).  If this is not currently true,
@@ -685,6 +697,9 @@ void sqlite3OsDoltliteRequestDirSync(sqlite3_file*);
 #include <assert.h>
 #include <stddef.h>
 #include <ctype.h>
+#ifndef SQLITE_OMIT_FLOATING_POINT
+#include <math.h>
+#endif
 
 /*
 ** Use a macro to replace memcpy() if compiled with SQLITE_INLINE_MEMCPY.
@@ -706,6 +721,7 @@ void sqlite3OsDoltliteRequestDirSync(sqlite3_file*);
 # define double sqlite_int64
 # define float sqlite_int64
 # define fabs(X) ((X)<0?-(X):(X))
+# define signbit(X) ((X)<0)
 # define sqlite3IsOverflow(X) 0
 # define INFINITY (9223372036854775807LL)
 # ifndef SQLITE_BIG_DBL
@@ -719,6 +735,16 @@ void sqlite3OsDoltliteRequestDirSync(sqlite3_file*);
 #ifndef SQLITE_BIG_DBL
 # define SQLITE_BIG_DBL (1e99)
 #endif
+
+/* The signbit() function is missing from older Microsoft compilers
+** See tag-20261215-01 */
+#if (defined(_MSC_VER) && _MSC_VER<1900) || SQLITE_TEST_BUILTIN_SIGNBIT
+# undef signbit
+# define signbit sqlite3Signbit
+  int sqlite3Signbit(double);
+#endif
+
+
 
 /*
 ** OMIT_TEMPDB is set to 1 if SQLITE_OMIT_TEMPDB is defined, or 0
@@ -1598,7 +1624,7 @@ struct Schema {
 ** The number of different kinds of things that can be limited
 ** using the sqlite3_limit() interface.
 */
-#define SQLITE_N_LIMIT (SQLITE_LIMIT_CTES+1)
+#define SQLITE_N_LIMIT (SQLITE_LIMIT_RECURSION+1)
 
 /*
 ** Lookaside malloc is a set of fixed-size buffers that can be used
@@ -1738,6 +1764,14 @@ struct DoltliteNoRules {
 #endif
 
 /*
+** The largest page number that can ever be valid. Unlike
+** SQLITE_MAX_PAGE_COUNT, this may not be changed at compile-time. A
+** database, wal or journal file that contains a page number larger
+** than this is corrupt.
+*/
+#define SQLITE_MAX_PGNO 0xfffffffe /* 4294967294 */
+
+/*
 ** Each database connection is an instance of the following structure.
 */
 struct sqlite3 {
@@ -1805,6 +1839,11 @@ struct sqlite3 {
   u8 aLastRowidSortKey[64];
 #endif
   int nVdbeExec;                /* Number of nested calls to VdbeExec() */
+  int nNoVtabExec;              /* Number of those for SQLITE_PREPARE_NO_VTAB */
+#if SQLITE_MAX_RECURSION>0
+  int nPrepare;                 /* Number of nested calls to prepare() */
+  int mxRecursion;              /* Highwater mark for recursion depth */
+#endif
   int nVDestroy;                /* Number of active OP_VDestroy operations */
   int nExtension;               /* Number of loaded extensions */
   void **aExtension;            /* Array of shared library handles */
@@ -2002,16 +2041,17 @@ struct sqlite3 {
 #define DBFLAG_SchemaKnownOk  0x0010  /* Schema is known to be valid */
 #define DBFLAG_InternalFunc   0x0020  /* Allow use of internal functions */
 #define DBFLAG_EncodingFixed  0x0040  /* No longer possible to change enc. */
+#define DBFLAG_Closing        0x0080  /* sqlite3_close() is in progress */
 #ifdef DOLTLITE_PROLLY
-#define DBFLAG_VacuumOrig     0x0080  /* Open the VACUUM target as orig-format */
-#define DBFLAG_InternalDml    0x0100  /* Running DML the user did not write */
-#define DBFLAG_MergeSchemaAdd 0x0200
-#define DBFLAG_RebasePlan     0x0400  /* Internal CREATE of the rebase plan */
-#define DBFLAG_MaterializeDefault 0x0800
-#define DBFLAG_DoltliteDump   0x1000
-#define DBFLAG_MergeIndexNoUnique 0x2000 /* Defer UNIQUE check during merge index build */
-#define DBFLAG_CanonicalInternalDml 0x4000
-#define DBFLAG_DoltliteModulesDropped 0x8000 /* sqlite3_drop_modules() was called */
+#define DBFLAG_VacuumOrig     0x0100  /* Open the VACUUM target as orig-format */
+#define DBFLAG_InternalDml    0x0200  /* Running DML the user did not write */
+#define DBFLAG_MergeSchemaAdd 0x0400
+#define DBFLAG_RebasePlan     0x0800  /* Internal CREATE of the rebase plan */
+#define DBFLAG_MaterializeDefault 0x1000
+#define DBFLAG_DoltliteDump   0x2000
+#define DBFLAG_MergeIndexNoUnique 0x4000 /* Defer UNIQUE check during merge index build */
+#define DBFLAG_CanonicalInternalDml 0x8000
+#define DBFLAG_DoltliteModulesDropped 0x10000 /* sqlite3_drop_modules() was called */
 #endif
 
 /*
@@ -2304,7 +2344,7 @@ struct FuncDestructor {
   {nArg, SQLITE_FUNC_BUILTIN|SQLITE_UTF8|(nc*SQLITE_FUNC_NEEDCOLL)|f, \
    SQLITE_INT_TO_PTR(arg), 0, xStep,xFinal,xValue,xInverse,#zName, {0}}
 #define INTERNAL_FUNCTION(zName, nArg, xFunc) \
-  {nArg, SQLITE_FUNC_BUILTIN|\
+  {nArg, SQLITE_FUNC_BUILTIN|SQLITE_FUNC_DIRECT|\
    SQLITE_FUNC_INTERNAL|SQLITE_UTF8|SQLITE_FUNC_CONSTANT, \
    0, 0, xFunc, 0, 0, 0, #zName, {0} }
 
@@ -2415,6 +2455,7 @@ struct Column {
 #define COLFLAG_BUSY      0x0100   /* Blocks recursion on GENERATED columns */
 #define COLFLAG_HASCOLL   0x0200   /* Has collating sequence name in zCnName */
 #define COLFLAG_NOEXPAND  0x0400   /* Omit this column when expanding "*" */
+#define COLFLAG_NOTTEXT   0x0800   /* TEXT affinity but might be a number */
 #define COLFLAG_GENERATED 0x0060   /* Combo: _STORED, _VIRTUAL */
 #define COLFLAG_NOINSERT  0x0062   /* Combo: _HIDDEN, _STORED, _VIRTUAL */
 
@@ -2546,6 +2587,30 @@ struct VTable {
 #define SQLITE_VTABRISK_Normal       1
 #define SQLITE_VTABRISK_High         2
 
+/* 
+** Each Table object contains a hash for column name (in Table.aHx).
+** Increasing the size of this hash helps column lookups by name run
+** faster, at the cost of increasing the size of each Table object.
+** So there is a trade-off.  The following compile-time option can be
+** used to adjust that trade-off on individual builds.  The range is
+** bounded between 8 and 256.  The column name cache is disabled if
+** the value is less than 8.  For best results, the value should be 
+** a power of two.
+**
+** Prior to 3.56.0 (2026-12-08) the value was hard-coded at 16.
+*/
+#ifndef SQLITE_TABLE_COLUMN_HASH_SZ
+# define SQLITE_TABLE_COLUMN_HASH_SZ 256
+#endif
+#if SQLITE_TABLE_COLUMN_HASH_SZ>256
+# undef SQLITE_TABLE_COLUMN_HASH_SZ
+# define SQLITE_TABLE_COLUMN_HASH_SZ 256
+#endif
+#if SQLITE_TABLE_COLUMN_HASH_SZ<8
+# undef SQLITE_TABLE_COLUMN_HASH_SZ
+# define SQLITE_TABLE_COLUMN_HASH_SZ 0
+#endif
+
 /*
 ** The schema for each SQL table, virtual table, and view is represented
 ** in memory by an instance of the following structure.
@@ -2588,7 +2653,10 @@ struct Table {
   } u;
   Trigger *pTrigger;   /* List of triggers on this object */
   Schema *pSchema;     /* Schema that contains this table */
-  u8 aHx[16];          /* Column aHt[K%sizeof(aHt)] might have hash K */
+#if SQLITE_TABLE_COLUMN_HASH_SZ
+  u8 aHx[SQLITE_TABLE_COLUMN_HASH_SZ];    /* Column aHt[K%sizeof(aHt)] might
+                                          ** have hash K */
+#endif
 };
 
 /*
@@ -3877,20 +3945,22 @@ struct Select {
 **                     each index record in this case.
 */
 #define SRT_Exists       1  /* Store 1 if the result is not empty */
-#define SRT_Discard      2  /* Do not save the results anywhere */
-#define SRT_DistFifo     3  /* Like SRT_Fifo, but unique results only */
-#define SRT_DistQueue    4  /* Like SRT_Queue, but unique results only */
+#define SRT_DistFifo     2  /* Like SRT_Fifo, but unique results only */
+#define SRT_DistQueue    3  /* Like SRT_Queue, but unique results only */
 
 /* The DISTINCT clause is ignored for all of the above.  Not that
 ** IgnorableDistinct() implies IgnorableOrderby() */
 #define IgnorableDistinct(X) ((X->eDest)<=SRT_DistQueue)
 
-#define SRT_Queue        5  /* Store result in an queue */
-#define SRT_Fifo         6  /* Store result as data with an automatic rowid */
+#define SRT_Queue        4  /* Store result in an queue */
+#define SRT_Fifo         5  /* Store result as data with an automatic rowid */
 
 /* The ORDER BY clause is ignored for all of the above */
 #define IgnorableOrderby(X) ((X->eDest)<=SRT_Fifo)
 
+/* The DISTINCT and ORDER BY clauses are honored for SRT_Discard, since
+** they determine which rows are computed when there is a LIMIT. */
+#define SRT_Discard      6  /* Do not save the results anywhere */
 #define SRT_Output       7  /* Output each row of result */
 #define SRT_Mem          8  /* Store result in a memory cell */
 #define SRT_Set          9  /* Store results as keys in an index */
@@ -4071,17 +4141,19 @@ struct Parse {
   bft colNamesSet :1;  /* TRUE after OP_ColumnName has been issued to pVdbe */
   bft bHasWith :1;     /* True if statement contains WITH */
   bft okConstFactor:1; /* OK to factor out constants */
+  bft bClrSubtype :1;  /* Clear subtypes of new row values. See iSelfTab */
   bft checkSchema :1;  /* Causes schema cookie check after an error */
   bft usesAinc :1;     /* True if pAinc is valid */
+  bft bCorrelFrom :1;  /* Has a correlated subquery in a FROM clause */
   int nRangeReg;       /* Size of the temporary register block */
   int iRangeReg;       /* First register in temporary register block */
-  int nErr;            /* Number of errors seen */
+  u32 nErr;            /* Number of errors seen */
   int nTab;            /* Number of previously allocated VDBE cursors */
   int nMem;            /* Number of memory cells used so far */
   int szOpAlloc;       /* Bytes of memory space allocated for Vdbe.aOp[] */
   int iSelfTab;        /* Table associated with an index on expr, or negative
                        ** of the base register during check-constraint eval */
-  int nNestSel;        /* Number of nested SELECT statements and/or VIEWs */
+  int nNestSel;        /* Nesting depth of SELECTs, VIEWs, or generated cols */
   int nLabel;          /* The *negative* of the number of labels used */
   int nLabelAlloc;     /* Number of slots in aLabel */
   int *aLabel;         /* Space to hold the labels */
@@ -4092,6 +4164,7 @@ struct Parse {
   yDbMask cookieMask;  /* Bitmask of schema verified databases */
   int nMaxArg;         /* Max args to xUpdate and xFilter vtab methods */
   int nSelect;         /* Number of SELECT stmts. Counter for Select.selId */
+  int nAliasSel;       /* SELECTs copied by alias expansion */
 #ifndef SQLITE_OMIT_PROGRESS_CALLBACK
   u32 nProgressSteps;  /* xProgress steps taken during sqlite3_prepare() */
 #endif
@@ -4103,6 +4176,8 @@ struct Parse {
   TriggerPrg *pTriggerPrg;  /* Linked list of coded triggers */
   ParseCleanup *pCleanup;   /* List of cleanup operations to run after parse */
   Trigger *pTrigCoded;      /* Trigger whose sub-program is being coded */
+  u8 *aVarRep;              /* VAR_REPREP_* flags for each parameter */
+  int nVarRep;              /* Number of entries in aVarRep[] */
 #ifdef DOLTLITE_PROLLY
   struct DoltliteNonlocalUse *pNonlocalUse; /* Tables reached by a rule */
   Table *pDlWriteTab;  /* Table a top-level UPDATE writes */
@@ -4548,6 +4623,7 @@ struct Sqlite3Config {
   int iOnceResetThreshold;          /* When to reset OP_Once counters */
   u32 szSorterRef;                  /* Min size in bytes to use sorter-refs */
   unsigned int iPrngSeed;           /* Alternative fixed seed for the PRNG */
+  unsigned int mxHash;              /* Maximum number of hash table entries */
   /* vvvv--- must be last ---vvv */
 #if 0
   sqlite3_int64 aTune[SQLITE_NTUNE]; /* Tuning parameters */
@@ -4706,6 +4782,7 @@ struct CteUse {
   int iCur;              /* Ephemeral table holding the materialization */
   LogEst nRowEst;        /* Estimated number of rows in the table */
   u8 eM10d;              /* The MATERIALIZED flag */
+  u8 bNoOrderBy;         /* True if materialized without an ORDER BY */
 };
 
 
@@ -4808,7 +4885,7 @@ void sqlite3WindowUpdate(Parse*, Window*, Window*, FuncDef*);
 Window *sqlite3WindowDup(sqlite3 *db, Expr *pOwner, Window *p);
 Window *sqlite3WindowListDup(sqlite3 *db, Window *p);
 void sqlite3WindowFunctions(void);
-void sqlite3WindowChain(Parse*, Window*, Window*);
+int sqlite3WindowChain(Parse*, Window*, Window*);
 Window *sqlite3WindowAssemble(Parse*, Window*, ExprList*, ExprList*, Token*);
 #else
 # define sqlite3WindowDelete(a,b)
@@ -5173,6 +5250,7 @@ int doltliteVcInterruptDeferred(sqlite3*, Vdbe*);
 #endif
 void sqlite3ProgressCheck(Parse*);
 void sqlite3ErrorMsg(Parse*, const char*, ...);
+void sqlite3ParseErrorIncr(Parse*);
 int sqlite3ErrorToParser(sqlite3*,int);
 void sqlite3Dequote(char*);
 void sqlite3DequoteExpr(Expr*);
@@ -5261,7 +5339,7 @@ int sqlite3TableColumnToIndex(Index*, int);
   i16 sqlite3TableColumnToStorage(Table*, i16);
   i16 sqlite3StorageColumnToTable(Table*, i16);
 #endif
-void sqlite3StartTable(Parse*,Token*,Token*,int,int,int,int);
+void sqlite3StartTable(Parse*,Token*,Token*,int,int,Token*,int);
 #if SQLITE_ENABLE_HIDDEN_COLUMNS
   void sqlite3ColumnPropertiesFromName(Table*, Column*);
 #else
@@ -5459,7 +5537,7 @@ int sqlite3ExprIsConstantOrFunction(Expr*, u8);
 int sqlite3ExprIsConstantOrGroupBy(Parse*, Expr*, ExprList*);
 int sqlite3ExprIsTableConstant(Expr*,int,int);
 int sqlite3ExprIsSingleTableConstraint(Expr*,const SrcList*,int,int);
-int sqlite3ExprListIsConstant(Parse *pParse, ExprList *pList, int bNoIs);
+int sqlite3ExprListIsConstant(Parse*, ExprList*);
 int sqlite3ExprContainsSubquery(Expr*);
 int sqlite3ExprIsInteger(const Expr*, int*, Parse*, int);
 int sqlite3ExprCanBeNull(const Expr*);
@@ -5593,9 +5671,9 @@ int sqlite3GetInt32(const char *, int*);
 int sqlite3GetUInt32(const char*, u32*);
 int sqlite3Atoi(const char*);
 #ifndef SQLITE_OMIT_UTF16
-int sqlite3Utf16ByteLen(const void *pData, int nByte, int nChar);
+int sqlite3Utf16ByteLen(const void *pData, int nByte, int nUtf8);
 #endif
-int sqlite3Utf8CharLen(const char *pData, int nByte);
+int sqlite3Utf8CharLen(const char *pData);
 u32 sqlite3Utf8Read(const u8**);
 int sqlite3Utf8ReadLimited(const u8*, int, u32*);
 LogEst sqlite3LogEst(u64);
@@ -5638,6 +5716,7 @@ int sqlite3IndexAffinityOk(const Expr *pExpr, char idx_affinity);
 char sqlite3TableColumnAffinity(const Table*,int);
 char sqlite3ExprAffinity(const Expr *pExpr);
 int sqlite3ExprDataType(const Expr *pExpr);
+int sqlite3ExprTextMayBeNumeric(const Expr *pExpr);
 int sqlite3Atoi64(const char*, i64*, int, u8);
 int sqlite3DecOrHexToI64(const char*, i64*);
 void sqlite3ErrorWithMsg(sqlite3*, int, const char*,...);
@@ -5854,6 +5933,7 @@ void sqlite3AlterSetNotNull(Parse*, SrcList*, Token*, Token*);
 i64 sqlite3GetToken(const unsigned char *, int *);
 void sqlite3NestedParse(Parse*, const char*, ...);
 void sqlite3ExpirePreparedStatements(sqlite3*, int);
+void sqlite3ExpireRunningStatements(sqlite3*);
 void sqlite3ExpireStmtsUsingSchema(sqlite3*, int, Vdbe*);
 void sqlite3CodeRhsOfIN(Parse*, Expr*, int, int);
 int sqlite3CodeSubselect(Parse*, Expr*);
@@ -5986,6 +6066,7 @@ void sqlite3AutoLoadExtensions(sqlite3*);
 
 #ifdef SQLITE_OMIT_VIRTUALTABLE
 #  define sqlite3VtabClear(D,T)
+#  define sqlite3VtabDisconnectAll(T)
 #  define sqlite3VtabSync(X,Y) SQLITE_OK
 #  define sqlite3VtabRollback(X)
 #  define sqlite3VtabCommit(X)
@@ -5999,6 +6080,7 @@ void sqlite3AutoLoadExtensions(sqlite3*);
 #else
    void sqlite3VtabClear(sqlite3 *db, Table*);
    void sqlite3VtabDisconnect(sqlite3 *db, Table *p);
+   void sqlite3VtabDisconnectAll(Table *p);
    int sqlite3VtabSync(sqlite3 *db, Vdbe*);
    int sqlite3VtabRollback(sqlite3 *db);
    int sqlite3VtabCommit(sqlite3 *db);
@@ -6053,6 +6135,7 @@ int sqlite3VtabCallCreate(sqlite3*, int, const char *, char **);
 int sqlite3VtabCallConnect(Parse*, Table*);
 int sqlite3VtabCallDestroy(sqlite3*, int, const char *);
 int sqlite3VtabBegin(sqlite3 *, VTable *);
+int sqlite3VtabInTrans(sqlite3 *, VTable *);
 
 FuncDef *sqlite3VtabOverloadFunction(sqlite3 *,FuncDef*, int nArg, Expr*);
 void sqlite3VtabUsesAllSchemas(Parse*);
@@ -6291,6 +6374,7 @@ int sqlite3DbstatRegister(sqlite3*);
 int sqlite3ExprVectorSize(const Expr *pExpr);
 int sqlite3ExprIsVector(const Expr *pExpr);
 Expr *sqlite3VectorFieldSubexpr(Expr*, int);
+Expr *sqlite3VectorFieldCollExpr(Expr*, int);
 Expr *sqlite3ExprForVectorField(Parse*,Expr*,int,int);
 void sqlite3VectorErrorMsg(Parse*, Expr*);
 
@@ -6298,7 +6382,8 @@ void sqlite3VectorErrorMsg(Parse*, Expr*);
 const char **sqlite3CompileOptions(int *pnOpt);
 #endif
 
-#if SQLITE_OS_UNIX && defined(SQLITE_OS_KV_OPTIONAL)
+#if (SQLITE_OS_UNIX || SQLITE_OS_OTHER) && defined(SQLITE_OS_KV_OPTIONAL)
+/* Used by the ext/wasm build */
 int sqlite3KvvfsInit(void);
 #endif
 

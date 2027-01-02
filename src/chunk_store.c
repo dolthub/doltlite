@@ -282,7 +282,7 @@ int chunkStoreProbeFile(
     rc = chunkStorePathIsDirectory(pVfs, zFilename, &isDir);
     if( rc!=SQLITE_OK || isDir ) return rc;
   }
-#if defined(__APPLE__) && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+#if SQLITE_OS_UNIX && defined(__APPLE__) && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
   if( pKeep && bKnownExists && (vfsFlags & SQLITE_OPEN_NOFOLLOW)==0
    && pVfs->zName && strcmp(pVfs->zName, "unix")==0 ){
     size_t nFn = strlen(zFilename);

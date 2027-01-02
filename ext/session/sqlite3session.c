@@ -1465,6 +1465,22 @@ static int sessionBufferGrow(SessionBuffer *p, i64 nByte, int *pRc){
   return (*pRc!=SQLITE_OK);
 }
 
+/*
+** Ensure that there is room in the buffer to append nByte bytes of data.
+** If not, use sqlite3_realloc() to grow the buffer so that there is.
+**
+** If successful, return zero. Otherwise, if an OOM condition is encountered,
+** set *pRc to SQLITE_NOMEM and return non-zero. If an OOM condition is
+** encountered, also free the buffer and zero the SessionBuffer structure.
+*/
+static int sessionBufferGrowOrFree(SessionBuffer *p, i64 nByte, int *pRc){
+  if( sessionBufferGrow(p, nByte, pRc) ){
+    sqlite3_free(p->aBuf);
+    memset(p, 0, sizeof(SessionBuffer));
+    return 1;
+  }
+  return 0;
+}
 
 /*
 ** This function is a no-op if *pRc is other than SQLITE_OK when it is 
@@ -1513,6 +1529,52 @@ static void sessionAppendPrintf(
 }
 
 /*
+** Argument zDflt is the text of a column default value, as returned by
+** "PRAGMA table_xinfo". Append an SQL expression with the same value to
+** buffer p.
+**
+** This is usually just a copy of zDflt. The exception is an identifier, as
+** in "DEFAULT abc" or "DEFAULT [abc]". A DEFAULT clause interprets it as a
+** string, but an expression would interpret it as a column name.
+*/
+static void sessionAppendDflt(
+  SessionBuffer *p,               /* Buffer to append to */
+  const char *zDflt,              /* Text of default value */
+  int *pRc                        /* IN/OUT: Error code */
+){
+  /* Unquoted words that are not interpreted as strings */
+  static const char *azWord[] = {
+    "null", "true", "false", "current_date", "current_time",
+    "current_timestamp"
+  };
+  int bId;                        /* True if zDflt is an identifier */
+  int ii;
+
+  if( zDflt[0]=='"' || zDflt[0]=='[' || zDflt[0]=='`' ){
+    bId = 1;
+  }else{
+    for(ii=0; sqlite3IsIdChar((u8)zDflt[ii]); ii++){}
+    bId = (zDflt[ii]=='\0' && !sqlite3Isdigit(zDflt[0]));
+    for(ii=0; bId && ii<ArraySize(azWord); ii++){
+      if( sqlite3_stricmp(zDflt, azWord[ii])==0 ) bId = 0;
+    }
+  }
+
+  if( bId ){
+    char *zId = sqlite3_mprintf("%s", zDflt);
+    if( zId==0 ){
+      if( *pRc==SQLITE_OK ) *pRc = SQLITE_NOMEM;
+    }else{
+      sqlite3Dequote(zId);
+      sessionAppendPrintf(p, pRc, "%Q", zId);
+      sqlite3_free(zId);
+    }
+  }else{
+    sessionAppendStr(p, zDflt, pRc);
+  }
+}
+
+/*
 ** Prepare a statement against database handle db that SELECTs a single
 ** row containing the default values for each column in table pTab. For
 ** example, if pTab is declared as:
@@ -1537,8 +1599,11 @@ static int sessionPrepareDfltStmt(
   sessionAppendPrintf(&sql, &rc, "SELECT");
   for(ii=0; ii<pTab->nCol; ii++){
     const char *zDflt = pTab->azDflt[ii] ? pTab->azDflt[ii] : "NULL";
-    sessionAppendPrintf(&sql, &rc, "%s%s", zSep, zDflt);
-    zSep = ", ";
+    sessionAppendStr(&sql, zSep, &rc);
+    sessionAppendDflt(&sql, zDflt, &rc);
+
+    /* The newline is required in case zDflt ends with a "--" comment. */
+    zSep = "\n, ";
   }
   if( rc==SQLITE_OK ){
     rc = sqlite3_prepare_v2(db, (const char*)sql.aBuf, -1, ppStmt, 0);
@@ -2073,8 +2138,16 @@ static char *sessionExprComparePK(
 
   for(i=0; i<nCol; i++){
     if( abPK[i] ){
-      zRet = sqlite3_mprintf("%z%s\"%w\".\"%w\".\"%w\"=\"%w\".\"%w\".\"%w\"",
-          zRet, zSep, zDb1, zTab, azCol[i], zDb2, zTab, azCol[i]
+      /* Rows match only if their PRIMARY KEY values are identical (same
+      ** type and same bytes), as when changesets are generated.  The
+      ** plain "=" term is retained so that the PK index may be used. */
+      zRet = sqlite3_mprintf(
+          "%z%s\"%w\".\"%w\".\"%w\"=\"%w\".\"%w\".\"%w\""
+          " AND typeof(\"%w\".\"%w\".\"%w\")=typeof(\"%w\".\"%w\".\"%w\")"
+          " AND \"%w\".\"%w\".\"%w\"=\"%w\".\"%w\".\"%w\" COLLATE BINARY",
+          zRet, zSep, zDb1, zTab, azCol[i], zDb2, zTab, azCol[i],
+          zDb1, zTab, azCol[i], zDb2, zTab, azCol[i],
+          zDb1, zTab, azCol[i], zDb2, zTab, azCol[i]
       );
       zSep = " AND ";
       if( zRet==0 ) break;
@@ -2098,9 +2171,13 @@ static char *sessionExprCompareOther(
   for(i=0; i<nCol; i++){
     if( abPK[i]==0 ){
       bHave = 1;
+      /* A column differs unless the values are identical, ignoring the
+      ** collating sequence of the column. */
       zRet = sqlite3_mprintf(
-          "%z%s\"%w\".\"%w\".\"%w\" IS NOT \"%w\".\"%w\".\"%w\"",
-          zRet, zSep, zDb1, zTab, azCol[i], zDb2, zTab, azCol[i]
+          "%z%s\"%w\".\"%w\".\"%w\" IS NOT \"%w\".\"%w\".\"%w\" COLLATE BINARY"
+          " OR typeof(\"%w\".\"%w\".\"%w\")<>typeof(\"%w\".\"%w\".\"%w\")",
+          zRet, zSep, zDb1, zTab, azCol[i], zDb2, zTab, azCol[i],
+          zDb1, zTab, azCol[i], zDb2, zTab, azCol[i]
       );
       zSep = " OR ";
       if( zRet==0 ) break;
@@ -2923,6 +3000,7 @@ static int sessionSelectStmt(
   SessionBuffer nooptest = {0, 0, 0};
   SessionBuffer pkfield = {0, 0, 0};
   SessionBuffer pkvar = {0, 0, 0};
+  SessionBuffer exact = {0, 0, 0};
 
   sessionAppendStr(&nooptest, ", 1", &rc);
 
@@ -2948,6 +3026,10 @@ static int sessionSelectStmt(
         zSep = ", ";
         sessionAppendIdent(&pkfield, azCol[i], &rc);
         sessionAppendPrintf(&pkvar, &rc, "?%d", i+1);
+        sessionAppendPrintf(&exact, &rc,
+            " AND typeof(\"%w\")=typeof(?%d) AND \"%w\"=?%d COLLATE BINARY",
+            azCol[i], i+1, azCol[i], i+1
+        );
       }else{
         sessionAppendPrintf(&nooptest, &rc, 
             " AND (?%d OR ?%d IS \"%w\".\"%w\")", i+1+nCol, i+1, zTab, azCol[i]
@@ -2956,11 +3038,20 @@ static int sessionSelectStmt(
     }
   }
 
+  /* If pzErrmsg is NULL, this statement is being prepared to generate
+  ** a changeset. In that case, only match rows for which the PRIMARY KEY
+  ** values are identical (same type and same bytes) to those bound, not
+  ** merely equal under the IS operator. Otherwise, changing a PRIMARY KEY
+  ** to an equal value (e.g. 'Ab' to 'ab' under NOCASE, or 2.0 to 2) would
+  ** cause the changes recorded for the old and new keys to both match
+  ** the new row. The IS terms are retained so that the PK index may still
+  ** be used.  */
   if( rc==SQLITE_OK ){
     zSql = sqlite3_mprintf(
-        "SELECT %s%s FROM %Q.%Q WHERE (%s) IS (%s)",
+        "SELECT %s%s FROM %Q.%Q WHERE (%s) IS (%s)%s",
         (char*)cols.aBuf, (bIgnoreNoop ? (char*)nooptest.aBuf : ""), 
-        zDb, zTab, (char*)pkfield.aBuf, (char*)pkvar.aBuf
+        zDb, zTab, (char*)pkfield.aBuf, (char*)pkvar.aBuf,
+        ((pzErrmsg==0 && exact.aBuf) ? (char*)exact.aBuf : "")
     );
     if( zSql==0 ) rc = SQLITE_NOMEM;
   }
@@ -3002,6 +3093,7 @@ static int sessionSelectStmt(
   sqlite3_free(nooptest.aBuf);
   sqlite3_free(pkfield.aBuf);
   sqlite3_free(pkvar.aBuf);
+  sqlite3_free(exact.aBuf);
   sqlite3_free(cols.aBuf);
   return rc;
 }
@@ -3494,7 +3586,7 @@ static void sessionDiscardData(SessionInput *pIn){
 **
 ** Return an SQLite error code if an error occurs, or SQLITE_OK otherwise.
 */
-static int sessionInputBuffer(SessionInput *pIn, int nByte){
+static int sessionInputBuffer(SessionInput *pIn, i64 nByte){
   int rc = SQLITE_OK;
   if( pIn->xInput ){
     while( !pIn->bEof && (pIn->iNext+nByte)>=pIn->nData && rc==SQLITE_OK ){
@@ -3790,7 +3882,7 @@ static int sessionChangesetReadTblhdr(sqlite3_changeset_iter *p){
       p->in.iNext += nVarint;
       nByte = p->nCol * sizeof(sqlite3_value*) * 2 + nCopy;
       p->tblhdr.nBuf = 0;
-      sessionBufferGrow(&p->tblhdr, nByte, &rc);
+      sessionBufferGrowOrFree(&p->tblhdr, nByte, &rc);
     }else{
       rc = SQLITE_CORRUPT_BKPT;
     }
@@ -3923,6 +4015,14 @@ static int sessionChangesetNextOne(
     if( p->op!=SQLITE_DELETE ){
       p->rc = sessionReadRecord(&p->in, p->nCol, 0, apNew, pbEmpty);
       if( p->rc!=SQLITE_OK ) return p->rc;
+
+      /* All fields of an INSERT record must be defined. If any are not,
+      ** the changeset is corrupt.  */
+      if( p->op==SQLITE_INSERT ){
+        for(i=0; i<p->nCol; i++){
+          if( apNew[i]==0 ) return (p->rc = SQLITE_CORRUPT_BKPT);
+        }
+      }
     }
 
     if( (p->bPatchset || p->bInvert) && p->op==SQLITE_UPDATE ){
@@ -4959,6 +5059,18 @@ static int sessionConflictHandler(
   assert( SQLITE_CHANGESET_CONFLICT+1==SQLITE_CHANGESET_CONSTRAINT );
   assert( SQLITE_CHANGESET_DATA+1==SQLITE_CHANGESET_NOTFOUND );
 
+  if( p->bDeferConstraints && eType==SQLITE_CHANGESET_CONFLICT ){
+    /* Instead of invoking the conflict handler, append the change blob
+    ** to the SessionApplyCtx.constraints buffer. It is retried after
+    ** all other changes to the table have been applied, as a later
+    ** change may remove the cause of the conflict.  */
+    u8 *aBlob = &pIter->in.aData[pIter->in.iCurrent];
+    int nBlob = pIter->in.iNext - pIter->in.iCurrent;
+    rc = SQLITE_OK;
+    sessionAppendBlob(&p->constraints, aBlob, nBlob, &rc);
+    return rc;
+  }
+
   /* Bind the new.* PRIMARY KEY values to the SELECT statement. */
   if( pbReplace ){
     rc = sessionSeekToRow(pIter, p);
@@ -4977,15 +5089,8 @@ static int sessionConflictHandler(
     }
     rc = sqlite3_reset(p->pSelect);
   }else if( rc==SQLITE_OK ){
-    if( p->bDeferConstraints && eType==SQLITE_CHANGESET_CONFLICT ){
-      /* Instead of invoking the conflict handler, append the change blob
-      ** to the SessionApplyCtx.constraints buffer. */
-      u8 *aBlob = &pIter->in.aData[pIter->in.iCurrent];
-      int nBlob = pIter->in.iNext - pIter->in.iCurrent;
-      sessionAppendBlob(&p->constraints, aBlob, nBlob, &rc);
-      return rc;
-    }else if( p->bIgnoreNoop==0 || op!=SQLITE_DELETE 
-           || eType==SQLITE_CHANGESET_CONFLICT 
+    if( p->bIgnoreNoop==0 || op!=SQLITE_DELETE 
+     || eType==SQLITE_CHANGESET_CONFLICT 
     ){
       /* No other row with the new.* primary key. */
       res = xConflict(pCtx, eType+1, pIter);
@@ -5713,7 +5818,6 @@ static int sessionChangesetApply(
   sqlite3_mutex_enter(sqlite3_db_mutex(db));
   if( flags & SQLITE_CHANGESETAPPLY_FKNOACTION ){
     db->flags |= ((u64)SQLITE_FkNoAction);
-    db->aDb[0].pSchema->schema_cookie -= 32;
   }
 
   pIter->in.bNoDiscard = 1;
@@ -5896,7 +6000,6 @@ static int sessionChangesetApply(
   if( (flags & SQLITE_CHANGESETAPPLY_FKNOACTION) && savedFlag==0 ){
     assert( db->flags & SQLITE_FkNoAction );
     db->flags &= ~((u64)SQLITE_FkNoAction);
-    db->aDb[0].pSchema->schema_cookie -= 32;
   }
 
   assert( rc!=SQLITE_OK || sApply.zErr==0 );
@@ -6934,6 +7037,8 @@ int sqlite3changeset_concat(
   sqlite3_changegroup *pGrp;
   int rc;
 
+  *pnOut = 0;
+  *ppOut = 0;
   rc = sqlite3changegroup_new(&pGrp);
   if( rc==SQLITE_OK ){
     rc = sqlite3changegroup_add(pGrp, nLeft, pLeft);

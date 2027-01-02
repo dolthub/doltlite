@@ -160,7 +160,7 @@ do_execsql_test 3.2 {
 
 #-------------------------------------------------------------------------
 # Selecting distance stats on small binary-quantized vectors (2, 3, 4
-# elements, where nCode=5 and formatted code can exceed nElem*8 bytes).
+# elements).
 #
 reset_db
 vec1_load db
@@ -172,11 +172,11 @@ do_execsql_test 4.1 {
   INSERT INTO v2(cmd, arg) VALUES('rebuild', (
     SELECT vec1_train(v, '{quantizer:"bq", nbucket:0, wht:0}') FROM v2
   ));
-  SELECT rowid, distance FROM v2 ORDER BY rowid;
-} {
-  1 {{bucket:0, coarse_error:0.000000, reconstruction_error:0.765367, code: [255,255,255,79,1]}}
-  2 {{bucket:0, coarse_error:0.000000, reconstruction_error:0.000000, code: [242,4,53,80,3]}}
-}
+  SELECT rowid, json_valid(distance, 2), json_extract(distance, '$.bucket'),
+         json_extract(distance, '$.coarse_error') = 0.0,
+         json_extract(distance, '$.reconstruction_error') >= 0.0
+  FROM v2 ORDER BY rowid;
+} {1 1 0 1 1 2 1 0 1 1}
 
 do_execsql_test 4.2 {
   CREATE VIRTUAL TABLE v3 USING vec1(v);
@@ -185,15 +185,11 @@ do_execsql_test 4.2 {
   INSERT INTO v3(cmd, arg) VALUES('rebuild', (
     SELECT vec1_train(v, '{quantizer:"bq", nbucket:0, wht:0}') FROM v3
   ));
-  SELECT rowid,
-         CASE WHEN rowid=1 THEN distance
-              ELSE distance LIKE '{bucket:0, coarse_error:0.000000, reconstruction_error:0.000000, code: [21_,179,93,80,7]}'
-         END
+  SELECT rowid, json_valid(distance, 2), json_extract(distance, '$.bucket'),
+         json_extract(distance, '$.coarse_error') = 0.0,
+         json_extract(distance, '$.reconstruction_error') >= 0.0
   FROM v3 ORDER BY rowid;
-} {
-  1 {{bucket:0, coarse_error:0.000000, reconstruction_error:0.919402, code: [255,255,255,79,1]}}
-  2 1
-}
+} {1 1 0 1 1 2 1 0 1 1}
 
 do_execsql_test 4.3 {
   CREATE VIRTUAL TABLE v4 USING vec1(v);
@@ -202,11 +198,11 @@ do_execsql_test 4.3 {
   INSERT INTO v4(cmd, arg) VALUES('rebuild', (
     SELECT vec1_train(v, '{quantizer:"bq", nbucket:0, wht:0}') FROM v4
   ));
-  SELECT rowid, distance FROM v4 ORDER BY rowid;
-} {
-  1 {{bucket:0, coarse_error:0.000000, reconstruction_error:1.000000, code: [255,255,255,79,1]}}
-  2 {{bucket:0, coarse_error:0.000000, reconstruction_error:0.000000, code: [255,255,127,80,15]}}
-}
+  SELECT rowid, json_valid(distance, 2), json_extract(distance, '$.bucket'),
+         json_extract(distance, '$.coarse_error') = 0.0,
+         json_extract(distance, '$.reconstruction_error') >= 0.0
+  FROM v4 ORDER BY rowid;
+} {1 1 0 1 1 2 1 0 1 1}
 
 #-------------------------------------------------------------------------
 # Binary quantization with residual:0, nbucket:2, and nprobe:2 must

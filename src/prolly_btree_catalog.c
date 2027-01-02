@@ -112,6 +112,14 @@ static int hasActiveSchemaProgram(Btree *pBtree){
 }
 
 int rollbackNeedsSchemaReset(Btree *pBtree){
+  /* While another statement is being prepared, SQLite blocks every opcode that
+  ** mutates the in-memory Schema; a failed nested DDL only wrote uncommitted
+  ** catalog/master state that restoreFromCommitted() already undid, so do not
+  ** arm db->bPendingSchemaReset and abort the outer prepare. */
+  if( pBtree->db && pBtree->db->pParse!=0
+   && (pBtree->db->mDbFlags & DBFLAG_SchemaChange)==0 ){
+    return 0;
+  }
   return pBtree->bSchemaChangedTxn
       || pBtree->bMasterRootChangedTxn
       || (pBtree->db

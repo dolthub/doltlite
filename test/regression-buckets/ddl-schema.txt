@@ -300,3 +300,5 @@ vtabrhs1
 altercons3
 schemareset
 shadowname
+autoindex6
+vtabrecurse

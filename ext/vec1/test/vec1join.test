@@ -62,7 +62,7 @@ do_test 1.5 {
   } msg]
   catch { db eval {ROLLBACK} }
   list $rc $msg
-} {1 {constraint failed}}
+} {1 {vec1: unsupported trigger, view or foreign key on shadow table of "v1"}}
 
 do_execsql_test 1.6 {
   DROP TRIGGER tr_idx_fail;

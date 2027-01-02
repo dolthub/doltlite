@@ -45,6 +45,7 @@ fts5corrupt9
 fts5corruptA
 fts5corruptB
 fts5corruptC
+fts5corruptD
 fts5corruptbig
 fts5delete
 fts5detail

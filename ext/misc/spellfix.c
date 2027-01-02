@@ -10,6 +10,22 @@
 **
 *************************************************************************
 **
+**      >>>>>  LEGACY ONLY <<<<<<
+**
+** This module is not maintained, other than to fix memory errors and/or
+** other vulnerabilities.  Claimed errors in the result will not be
+** addressed, unless the complainant can demonstrate that they are
+** actually using this code in a real-world application.  Corner-case
+** errors from AI-generated test cases will not be addressed.
+**
+** This code was originally written for NDS many years ago.  There are
+** no plans to use it or deliver it in any official public release of
+** SQLite.  Anyone actually using this module has had no problem with
+** it (to judge by the absence of bug reports from real-world use cases)
+** and so we are not going to risk breaking something by fixing AI-bugs.
+**
+************************************************************************
+**
 ** This module implements the spellfix1 VIRTUAL TABLE that can be used
 ** to search a large vocabulary for close matches.  See separate
 ** documentation (http://sqlite.org/spellfix1.html) for details.
@@ -745,6 +761,11 @@ static EditDist3Cost *editDist3CostSort(EditDist3Cost *pList){
 
 /*
 ** Load all edit-distance weights from a table.
+**
+** The new weights are loaded into a separate object and only replace
+** the content of p after the load query has finished.  This matters
+** because the load query might itself invoke editdist3() and so reload
+** or use the same configuration object.
 */
 static int editDist3ConfigLoad(
   EditDist3Config *p,      /* The edit distance configuration to load */
@@ -756,6 +777,9 @@ static int editDist3ConfigLoad(
   char *zSql;
   int iLangPrev = -9999;
   EditDist3Lang *pLang = 0;
+  EditDist3Config sNew;    /* The new configuration being loaded */
+
+  memset(&sNew, 0, sizeof(sNew));
 
   zSql = sqlite3_mprintf("SELECT iLang, cFrom, cTo, iCost"
                          " FROM \"%w\" WHERE iLang>=0 ORDER BY iLang", zTable);
@@ -763,7 +787,6 @@ static int editDist3ConfigLoad(
   rc = sqlite3_prepare(db, zSql, -1, &pStmt, 0);
   sqlite3_free(zSql);
   if( rc ) return rc;
-  editDist3ConfigClear(p);
   while( sqlite3_step(pStmt)==SQLITE_ROW ){
     int iLang = sqlite3_column_int(pStmt, 0);
     const char *zFrom = (const char*)sqlite3_column_text(pStmt, 1);
@@ -779,11 +802,11 @@ static int editDist3ConfigLoad(
     if( iCost>=10000 ) continue;  /* Costs above 10K are considered infinite */
     if( pLang==0 || iLang!=iLangPrev ){
       EditDist3Lang *pNew;
-      pNew = sqlite3_realloc64(p->a, ((i64)p->nLang+1)*sizeof(p->a[0]));
+      pNew = sqlite3_realloc64(sNew.a, ((i64)sNew.nLang+1)*sizeof(sNew.a[0]));
       if( pNew==0 ){ rc = SQLITE_NOMEM; break; }
-      p->a = pNew;
-      pLang = &p->a[p->nLang];
-      p->nLang++;
+      sNew.a = pNew;
+      pLang = &sNew.a[sNew.nLang];
+      sNew.nLang++;
       pLang->iLang = iLang;
       pLang->iInsCost = 100;
       pLang->iDelCost = 100;
@@ -816,9 +839,14 @@ static int editDist3ConfigLoad(
   if( rc==SQLITE_OK ) rc = rc2;
   if( rc==SQLITE_OK ){
     int iLang;
-    for(iLang=0; iLang<p->nLang; iLang++){
-      p->a[iLang].pCost = editDist3CostSort(p->a[iLang].pCost);
+    for(iLang=0; iLang<sNew.nLang; iLang++){
+      sNew.a[iLang].pCost = editDist3CostSort(sNew.a[iLang].pCost);
     }
+    editDist3ConfigClear(p);
+    p->nLang = sNew.nLang;
+    p->a = sNew.a;
+  }else{
+    editDist3ConfigClear(&sNew);
   }
   return rc;
 }
@@ -1275,12 +1303,14 @@ static const unsigned char sqlite3Utf8Trans1[] = {
 ** Return the value of the first UTF-8 character in the string.
 */
 static int utf8Read(const unsigned char *z, int n, int *pSize){
-  int c, i;
+  unsigned int c;
+  int i;
 
   /* All callers to this routine (in the current implementation)
   ** always have n>0. */
   if( n==0 ){
-    c = i = 0;
+    c = 0;
+    i = 0;
   }else{
     c = z[0];
     i = 1;
@@ -1289,10 +1319,11 @@ static int utf8Read(const unsigned char *z, int n, int *pSize){
       while( i<n && (z[i] & 0xc0)==0x80 ){
         c = (c<<6) + (0x3f & z[i++]);
       }
+      if( c>0x10ffff ) c = 0xfffd;
     }
   }
   *pSize = i;
-  return c;
+  return (int)c;
 }
 
 /*
@@ -2761,7 +2792,7 @@ static int spellfix1Column(
   }
   switch( i ){
     case SPELLFIX_COL_WORD: {
-      sqlite3_result_text(ctx, pCur->a[pCur->iRow].zWord, -1, SQLITE_STATIC);
+      sqlite3_result_text(ctx, pCur->a[pCur->iRow].zWord, -1, SQLITE_TRANSIENT);
       break;
     }
     case SPELLFIX_COL_RANK: {
@@ -2805,7 +2836,7 @@ static int spellfix1Column(
       break;
     }
     case SPELLFIX_COL_PHONEHASH: {
-      sqlite3_result_text(ctx, pCur->a[pCur->iRow].zHash, -1, SQLITE_STATIC);
+      sqlite3_result_text(ctx, pCur->a[pCur->iRow].zHash, -1, SQLITE_TRANSIENT);
       break;
     }
     case SPELLFIX_COL_TOP: {
